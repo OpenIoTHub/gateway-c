@@ -1,0 +1,348 @@
+/*
+ * mDNS 浏览器的单元测试：用手工构造的 DNS 报文验证查询生成、应答解析（含名字压缩）、
+ * 结果字段与转义规则。不依赖真实网络。
+ */
+#include "oih/oih_mdns.h"
+#include "test_common.h"
+
+static const char *oih_json_str_or(const cJSON *o, const char *key)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(o, key);
+    return cJSON_IsString(it) ? it->valuestring : "<missing>";
+}
+
+/* ---------------- 构造 DNS 报文 ---------------- */
+
+typedef struct {
+    uint8_t buf[1500];
+    size_t len;
+} pkt_t;
+
+static void put8(pkt_t *p, uint8_t v)
+{
+    REQUIRE(p->len + 1 <= sizeof(p->buf));
+    p->buf[p->len++] = v;
+}
+
+static void put16(pkt_t *p, uint16_t v)
+{
+    put8(p, (uint8_t)(v >> 8));
+    put8(p, (uint8_t)v);
+}
+
+static void put32(pkt_t *p, uint32_t v)
+{
+    put16(p, (uint16_t)(v >> 16));
+    put16(p, (uint16_t)v);
+}
+
+/* 以 NULL 结尾的标签列表；ptr >= 0 时以压缩指针结尾，否则以根标签结尾。返回名字的起始偏移。 */
+static size_t put_name(pkt_t *p, const char *const *labels, int ptr)
+{
+    size_t start = p->len;
+    int i;
+    for (i = 0; labels && labels[i]; i++) {
+        size_t n = strlen(labels[i]);
+        put8(p, (uint8_t)n);
+        REQUIRE(p->len + n <= sizeof(p->buf));
+        memcpy(p->buf + p->len, labels[i], n);
+        p->len += n;
+    }
+    if (ptr >= 0) {
+        put16(p, (uint16_t)(0xC000 | ptr));
+    } else {
+        put8(p, 0);
+    }
+    return start;
+}
+
+static void begin_response(pkt_t *p, uint16_t an, uint16_t ar)
+{
+    memset(p, 0, sizeof(*p));
+    put16(p, 0);      /* ID */
+    put16(p, 0x8400); /* 应答 + 权威 */
+    put16(p, 0);
+    put16(p, an);
+    put16(p, 0);
+    put16(p, ar);
+}
+
+/* 写 RR 头（名字已写好之后），返回 RDLENGTH 字段的位置 */
+static size_t rr_header(pkt_t *p, uint16_t type, uint32_t ttl)
+{
+    size_t pos;
+    put16(p, type);
+    put16(p, 0x8001); /* IN + cache-flush */
+    put32(p, ttl);
+    pos = p->len;
+    put16(p, 0);
+    return pos;
+}
+
+static void rr_end(pkt_t *p, size_t rdlen_pos)
+{
+    size_t rdlen = p->len - rdlen_pos - 2;
+    p->buf[rdlen_pos] = (uint8_t)(rdlen >> 8);
+    p->buf[rdlen_pos + 1] = (uint8_t)rdlen;
+}
+
+static const char *const k_service[] = { "_http", "_tcp", "local", NULL };
+static const char *const k_instance[] = { "My Web.Site", NULL };
+static const char *const k_host[] = { "host-1", NULL };
+
+/* PTR 应答 + 附加段里的 SRV / TXT / A / AAAA，名字大量使用压缩指针 */
+static void build_full_response(pkt_t *p, bool with_addrs)
+{
+    size_t svc, inst, host, rd, local;
+
+    begin_response(p, 1, with_addrs ? 4 : 2);
+    /* 应答：_http._tcp.local PTR <实例>._http._tcp.local */
+    svc = put_name(p, k_service, -1);
+    local = svc + 6 + 5; /* "local" 标签的偏移 */
+    rd = rr_header(p, 12, 120);
+    inst = put_name(p, k_instance, (int)svc);
+    rr_end(p, rd);
+    /* SRV：目标 host-1.local，端口 8080 */
+    put_name(p, NULL, (int)inst);
+    rd = rr_header(p, 33, 120);
+    put16(p, 0);
+    put16(p, 0);
+    put16(p, 8080);
+    host = put_name(p, k_host, (int)local);
+    rr_end(p, rd);
+    /* TXT：两个字符串，第二个含引号与非 ASCII */
+    put_name(p, NULL, (int)inst);
+    rd = rr_header(p, 16, 4500);
+    put8(p, 6);
+    memcpy(p->buf + p->len, "path=/", 6);
+    p->len += 6;
+    put8(p, 6);
+    memcpy(p->buf + p->len, "k=\"v\"\xE4", 6);
+    p->len += 6;
+    rr_end(p, rd);
+    if (with_addrs) {
+        static const uint8_t v6[16] = { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        put_name(p, NULL, (int)host);
+        rd = rr_header(p, 1, 120);
+        put8(p, 192);
+        put8(p, 168);
+        put8(p, 1);
+        put8(p, 5);
+        rr_end(p, rd);
+        put_name(p, NULL, (int)host);
+        rd = rr_header(p, 28, 120);
+        memcpy(p->buf + p->len, v6, 16);
+        p->len += 16;
+        rr_end(p, rd);
+    }
+}
+
+/* ---------------- 用例 ---------------- */
+
+static void test_query(void)
+{
+    static const uint8_t expect[] = { 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, '_', 'h', 't', 't', 'p', 4, '_',
+                                      't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l', 0, 0, 12, 0, 1 };
+    oih_mdns_t *m = oih_mdns_new("_http._tcp", "local");
+    uint8_t buf[256];
+    size_t n;
+
+    REQUIRE(m != NULL);
+    n = oih_mdns_build_query(m, false, buf, sizeof(buf));
+    CHECK(n == sizeof(expect) && memcmp(buf, expect, sizeof(expect)) == 0);
+    n = oih_mdns_build_query(m, true, buf, sizeof(buf));
+    CHECK(n == sizeof(expect) && buf[n - 2] == 0x80 && buf[n - 1] == 0x01); /* QU 位 */
+    CHECK(oih_mdns_build_query(m, false, buf, 20) == 0);                    /* 缓冲不足 */
+    CHECK(oih_mdns_build_followup(m, false, buf, sizeof(buf)) == 0);        /* 还没有实例 */
+    oih_mdns_free(m);
+
+    CHECK(oih_mdns_new("", "local") == NULL);
+    CHECK(oih_mdns_new(NULL, "local") == NULL);
+    /* domain 为空按 local 处理 */
+    m = oih_mdns_new("_ipp._tcp", "");
+    REQUIRE(m != NULL);
+    n = oih_mdns_build_query(m, false, buf, sizeof(buf));
+    CHECK(n == 12 + 1 + 4 + 1 + 4 + 1 + 5 + 1 + 4);
+    oih_mdns_free(m);
+}
+
+static void test_full_response(void)
+{
+    oih_mdns_t *m = oih_mdns_new("_http._tcp", "local");
+    pkt_t p;
+    cJSON *arr = cJSON_CreateArray();
+    const cJSON *it, *text;
+
+    REQUIRE(m && arr);
+    build_full_response(&p, true);
+    oih_mdns_input(m, p.buf, p.len);
+    oih_mdns_input(m, p.buf, p.len); /* 重复的应答不产生重复结果 */
+    CHECK(oih_mdns_append_results(m, arr) == 1);
+    it = cJSON_GetArrayItem(arr, 0);
+    REQUIRE(it != NULL);
+    /* 与 miekg/dns 一致的转义：空格与点加反斜杠 */
+    CHECK(strcmp(oih_json_str_or(it, "name"), "My\\ Web\\.Site") == 0);
+    CHECK(strcmp(oih_json_str_or(it, "type"), "_http._tcp") == 0);
+    CHECK(strcmp(oih_json_str_or(it, "domain"), "local") == 0);
+    CHECK(strcmp(oih_json_str_or(it, "hostname"), "host-1.local.") == 0);
+    CHECK(cJSON_GetObjectItemCaseSensitive(it, "port")->valuedouble == 8080);
+    CHECK(cJSON_GetObjectItemCaseSensitive(it, "ttl")->valuedouble == 120);
+    text = cJSON_GetObjectItemCaseSensitive(it, "text");
+    CHECK(cJSON_GetArraySize(text) == 2);
+    CHECK(strcmp(cJSON_GetArrayItem(text, 0)->valuestring, "path=/") == 0);
+    CHECK(strcmp(cJSON_GetArrayItem(text, 1)->valuestring, "k=\\\"v\\\"\\228") == 0);
+    text = cJSON_GetObjectItemCaseSensitive(it, "addripv4");
+    CHECK(cJSON_GetArraySize(text) == 1 && strcmp(cJSON_GetArrayItem(text, 0)->valuestring, "192.168.1.5") == 0);
+    text = cJSON_GetObjectItemCaseSensitive(it, "addripv6");
+    CHECK(cJSON_GetArraySize(text) == 1 && strcmp(cJSON_GetArrayItem(text, 0)->valuestring, "fe80::1") == 0);
+    cJSON_Delete(arr);
+    oih_mdns_free(m);
+}
+
+/* 应答分几次到达：缺 SRV 时补查 SRV+TXT，缺地址时补查 A+AAAA；没有地址的实例不返回 */
+static void test_followups(void)
+{
+    oih_mdns_t *m = oih_mdns_new("_http._tcp", "local");
+    pkt_t p;
+    uint8_t q[512];
+    size_t n, svc, rd, inst;
+    cJSON *arr = cJSON_CreateArray();
+    int i;
+
+    REQUIRE(m && arr);
+    /* 只有 PTR */
+    begin_response(&p, 1, 0);
+    svc = put_name(&p, k_service, -1);
+    rd = rr_header(&p, 12, 60);
+    inst = put_name(&p, k_instance, (int)svc);
+    rr_end(&p, rd);
+    (void)inst;
+    oih_mdns_input(m, p.buf, p.len);
+    CHECK(oih_mdns_append_results(m, arr) == 0);
+
+    /* 补查：两个问题（SRV=33、TXT=16），名字是实例全名 */
+    n = oih_mdns_build_followup(m, false, q, sizeof(q));
+    CHECK(n > 12 && oih_get_be16(q + 4) == 2);
+    CHECK(q[12] == 11 && memcmp(q + 13, "My Web.Site", 11) == 0);
+    CHECK(oih_get_be16(q + n - 4) == 16 && oih_get_be16(q + n - 2) == 1);
+
+    /* SRV/TXT 到达但没有地址：改为补查主机的 A / AAAA */
+    build_full_response(&p, false);
+    oih_mdns_input(m, p.buf, p.len);
+    CHECK(oih_mdns_append_results(m, arr) == 0);
+    n = oih_mdns_build_followup(m, false, q, sizeof(q));
+    CHECK(n > 12 && oih_get_be16(q + 4) == 2);
+    CHECK(q[12] == 6 && memcmp(q + 13, "host-1", 6) == 0);
+    CHECK(oih_get_be16(q + n - 4) == 28);
+    /* 补查次数有上限 */
+    for (i = 0; i < 10; i++) {
+        n = oih_mdns_build_followup(m, false, q, sizeof(q));
+    }
+    CHECK(n == 0);
+
+    build_full_response(&p, true);
+    oih_mdns_input(m, p.buf, p.len);
+    CHECK(oih_mdns_append_results(m, arr) == 1);
+    CHECK(oih_mdns_build_followup(m, false, q, sizeof(q)) == 0);
+    cJSON_Delete(arr);
+    oih_mdns_free(m);
+}
+
+/* 服务类型枚举：只有 PTR，名字是类型全名 */
+static void test_enumerate(void)
+{
+    static const char *const enum_name[] = { "_services", "_dns-sd", "_udp", "local", NULL };
+    static const char *const ipp[] = { "_ipp", "_tcp", NULL };
+    oih_mdns_t *m = oih_mdns_new("_services._dns-sd._udp", "local");
+    pkt_t p;
+    size_t q, rd;
+    cJSON *arr = cJSON_CreateArray();
+    const cJSON *it;
+    uint8_t buf[64];
+
+    REQUIRE(m && arr);
+    begin_response(&p, 2, 0);
+    q = put_name(&p, enum_name, -1);
+    rd = rr_header(&p, 12, 4500);
+    put_name(&p, k_service, -1);
+    rr_end(&p, rd);
+    put_name(&p, NULL, (int)q);
+    rd = rr_header(&p, 12, 4500);
+    put_name(&p, ipp, (int)(q + 10 + 8 + 5)); /* 指向 "local" */
+    rr_end(&p, rd);
+    oih_mdns_input(m, p.buf, p.len);
+    CHECK(oih_mdns_append_results(m, arr) == 2);
+    it = cJSON_GetArrayItem(arr, 0);
+    CHECK(strcmp(oih_json_str_or(it, "name"), "_http._tcp.local") == 0);
+    CHECK(strcmp(oih_json_str_or(it, "type"), "_services._dns-sd._udp") == 0);
+    CHECK(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(it, "addripv4")));
+    it = cJSON_GetArrayItem(arr, 1);
+    CHECK(strcmp(oih_json_str_or(it, "name"), "_ipp._tcp.local") == 0);
+    CHECK(oih_mdns_build_followup(m, false, buf, sizeof(buf)) == 0);
+    cJSON_Delete(arr);
+    oih_mdns_free(m);
+}
+
+/* 畸形报文：不崩溃、不产生结果（越界由 sanitizer 构建把关） */
+static void test_malformed(void)
+{
+    oih_mdns_t *m = oih_mdns_new("_http._tcp", "local");
+    pkt_t p;
+    cJSON *arr = cJSON_CreateArray();
+    size_t i, full_len;
+    uint8_t copy[1500];
+
+    REQUIRE(m && arr);
+    /* 查询报文（QR=0）被忽略 */
+    build_full_response(&p, true);
+    p.buf[2] = 0;
+    oih_mdns_input(m, p.buf, p.len);
+    CHECK(oih_mdns_append_results(m, arr) == 0);
+
+    /* 任意截断 */
+    build_full_response(&p, true);
+    full_len = p.len;
+    for (i = 0; i < full_len; i++) {
+        oih_mdns_t *t = oih_mdns_new("_http._tcp", "local");
+        REQUIRE(t != NULL);
+        oih_mdns_input(t, p.buf, i);
+        oih_mdns_free(t);
+    }
+    /* 逐字节破坏 */
+    for (i = 12; i < full_len; i++) {
+        oih_mdns_t *t = oih_mdns_new("_http._tcp", "local");
+        REQUIRE(t != NULL);
+        memcpy(copy, p.buf, full_len);
+        copy[i] ^= 0xFF;
+        oih_mdns_input(t, copy, full_len);
+        copy[i] = 0xC0; /* 伪造压缩指针 */
+        oih_mdns_input(t, copy, full_len);
+        oih_mdns_free(t);
+    }
+    /* 指向自身的压缩指针（死循环防护） */
+    begin_response(&p, 1, 0);
+    put16(&p, 0xC00C);
+    put16(&p, 12);
+    put16(&p, 1);
+    put32(&p, 1);
+    put16(&p, 2);
+    put16(&p, 0xC00C);
+    oih_mdns_input(m, p.buf, p.len);
+    /* 计数与实际内容不符 */
+    begin_response(&p, 50, 50);
+    oih_mdns_input(m, p.buf, p.len);
+    CHECK(oih_mdns_append_results(m, arr) == 0);
+    cJSON_Delete(arr);
+    oih_mdns_free(m);
+}
+
+int main(void)
+{
+    test_init();
+    RUN(test_query);
+    RUN(test_full_response);
+    RUN(test_followups);
+    RUN(test_enumerate);
+    RUN(test_malformed);
+    TEST_MAIN_END();
+}

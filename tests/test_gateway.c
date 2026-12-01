@@ -1,0 +1,994 @@
+/*
+ * 网关核心的端到端单元测试：进程内用 C 实现一个"假服务器 + 访问端"
+ * （yamux Client 角色 + 控制消息），驱动真正的网关核心走完：
+ * 登录、Ping、TCP/UDP 转发、拨号失败关流、CheckStatus、各子服务、工作连接、嵌套会话、
+ * 两种 P2P 流程、断线重连、DeleteGatewayJwt、停止。
+ * 与 Go 实现的互通另由 tests/interop 验证。
+ */
+#include "oih/oih_gateway.h"
+#include "oih/oih_msg.h"
+#include "pty_helper.h"
+#include "test_common.h"
+
+/* ---------------- 内网目标：TCP 回显 / UDP 回显 ---------------- */
+
+typedef struct {
+    oih_sock_t *listener;
+    oih_thread_t *thread;
+    oih_mutex_t *mx;
+    oih_cond_t *cond;
+    int active;
+} tcp_echo_t;
+
+typedef struct {
+    tcp_echo_t *srv;
+    oih_sock_t *conn;
+} tcp_echo_conn_t;
+
+static void tcp_echo_conn_thread(void *p)
+{
+    tcp_echo_conn_t a = *(tcp_echo_conn_t *)p;
+    uint8_t buf[8192];
+    free(p);
+    for (;;) {
+        int n = oih_sock_recv(a.conn, buf, sizeof(buf), -1);
+        if (n <= 0 || oih_sock_send(a.conn, buf, (size_t)n, 0) != n) {
+            break;
+        }
+    }
+    oih_sock_shutdown(a.conn);
+    oih_sock_close(a.conn);
+    oih_mutex_lock(a.srv->mx);
+    a.srv->active--;
+    oih_cond_broadcast(a.srv->cond);
+    oih_mutex_unlock(a.srv->mx);
+}
+
+static void tcp_echo_thread(void *p)
+{
+    tcp_echo_t *e = (tcp_echo_t *)p;
+    for (;;) {
+        oih_sock_t *c = oih_sock_tcp_accept(e->listener, -1, NULL);
+        tcp_echo_conn_t *a;
+        if (!c) {
+            break;
+        }
+        a = (tcp_echo_conn_t *)malloc(sizeof(*a));
+        REQUIRE(a != NULL);
+        a->srv = e;
+        a->conn = c;
+        oih_mutex_lock(e->mx);
+        e->active++;
+        oih_mutex_unlock(e->mx);
+        REQUIRE(oih_thread_detached(tcp_echo_conn_thread, a, 0) == OIH_OK);
+    }
+}
+
+static void tcp_echo_start(tcp_echo_t *e, uint16_t *port)
+{
+    memset(e, 0, sizeof(*e));
+    e->mx = oih_mutex_new();
+    e->cond = oih_cond_new();
+    REQUIRE(e->mx && e->cond);
+    e->listener = test_listen(port);
+    e->thread = oih_thread_create(tcp_echo_thread, e, 0);
+    REQUIRE(e->thread != NULL);
+}
+
+static void tcp_echo_stop(tcp_echo_t *e)
+{
+    oih_sock_shutdown(e->listener);
+    oih_thread_join(e->thread);
+    oih_sock_close(e->listener);
+    oih_mutex_lock(e->mx);
+    while (e->active > 0) {
+        oih_cond_wait(e->cond, e->mx);
+    }
+    oih_mutex_unlock(e->mx);
+    oih_pal_sleep_ms(20);
+    oih_mutex_free(e->mx);
+    oih_cond_free(e->cond);
+}
+
+/* UDP 服务：mode 0 回显；mode 1 服务器的 UDP API（回 "ip:port"） */
+typedef struct {
+    oih_sock_t *sock;
+    oih_thread_t *thread;
+    int mode;
+} udp_srv_t;
+
+static void udp_srv_thread(void *p)
+{
+    udp_srv_t *u = (udp_srv_t *)p;
+    uint8_t buf[2048];
+    for (;;) {
+        oih_addr_t from;
+        int n = oih_sock_recvfrom(u->sock, buf, sizeof(buf), &from, -1);
+        if (n < 0) {
+            break;
+        }
+        if (u->mode == 1) {
+            char text[64];
+            oih_addr_str(&from, text, sizeof(text));
+            oih_sock_sendto(u->sock, text, strlen(text), &from);
+        } else {
+            oih_sock_sendto(u->sock, buf, (size_t)n, &from);
+        }
+    }
+}
+
+static void udp_srv_start(udp_srv_t *u, int mode, uint16_t *port)
+{
+    oih_addr_t lo, bound;
+    REQUIRE(oih_addr_parse("127.0.0.1", 0, &lo) == OIH_OK);
+    u->mode = mode;
+    u->sock = oih_sock_udp_open(OIH_AF_INET, &lo, 0);
+    REQUIRE(u->sock != NULL);
+    REQUIRE(oih_sock_local_addr(u->sock, &bound) == OIH_OK);
+    *port = bound.port;
+    u->thread = oih_thread_create(udp_srv_thread, u, 0);
+    REQUIRE(u->thread != NULL);
+}
+
+static void udp_srv_stop(udp_srv_t *u)
+{
+    oih_sock_shutdown(u->sock);
+    oih_thread_join(u->thread);
+    oih_sock_close(u->sock);
+}
+
+/* ---------------- 假服务器 ---------------- */
+
+static char g_token[2048];
+static char g_run_id[] = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+static oih_sock_t *g_listener;
+static uint16_t g_server_port, g_udp_api_port, g_echo_port, g_udp_echo_port;
+
+static oih_mutex_t *g_cb_mx;
+static int g_deleted_calls;
+static char g_deleted_run_id[64];
+
+static int on_delete_token(const char *run_id, void *user)
+{
+    (void)user;
+    oih_mutex_lock(g_cb_mx);
+    g_deleted_calls++;
+    snprintf(g_deleted_run_id, sizeof(g_deleted_run_id), "%s", run_id);
+    oih_mutex_unlock(g_cb_mx);
+    return 0;
+}
+
+static void make_token(void)
+{
+    char json[512], b64[1024];
+    size_t i, n;
+
+    snprintf(json, sizeof(json),
+             "{\"RunId\":\"%s\",\"Host\":\"127.0.0.1\",\"TcpPort\":%u,\"KcpPort\":%u,\"TlsPort\":0,\"GrpcPort\":0,"
+             "\"UDPApiPort\":%u,\"KCPApiPort\":0,\"Permission\":[\"gateway\"],\"Txts\":{},\"nbf\":1,\"exp\":4102444800}",
+             g_run_id, (unsigned)g_server_port, (unsigned)g_server_port, (unsigned)g_udp_api_port);
+    REQUIRE(oih_b64_encode((const uint8_t *)json, strlen(json), b64, sizeof(b64)) > 0);
+    n = strlen(b64);
+    while (n > 0 && b64[n - 1] == '=') {
+        b64[--n] = '\0';
+    }
+    for (i = 0; i < n; i++) {
+        if (b64[i] == '+') {
+            b64[i] = '-';
+        } else if (b64[i] == '/') {
+            b64[i] = '_';
+        }
+    }
+    snprintf(g_token, sizeof(g_token), "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.%s.c2ln", b64);
+}
+
+/* 接受网关的一条连接并读取它的首条消息。
+ * scanPort 用例扫描的端口区间可能恰好包含本监听端口，留下"连上就断"的连接：跳过它们。 */
+static oih_stream_t *accept_gateway_conn(const char *expect_type, oih_msg_t *m, int timeout_ms)
+{
+    uint64_t deadline = oih_pal_now_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        uint64_t now = oih_pal_now_ms();
+        oih_sock_t *c;
+        oih_stream_t *io;
+        int rc;
+
+        if (now >= deadline) {
+            return NULL;
+        }
+        c = oih_sock_tcp_accept(g_listener, (int)(deadline - now), NULL);
+        if (!c) {
+            return NULL;
+        }
+        io = oih_stream_from_sock(c, 0);
+        REQUIRE(io != NULL);
+        rc = oih_msg_read(io, m, 5000);
+        if (rc == OIH_OK && oih_msg_is(m, expect_type)) {
+            return io;
+        }
+        if (rc == OIH_OK) {
+            fprintf(stderr, "unexpected first message %s (wanted %s)\n", m->type, expect_type);
+            g_failures++;
+            oih_msg_free(m);
+        }
+        oih_stream_destroy(io);
+    }
+}
+
+/* 等待网关登录，返回建立在主连接上的 yamux Client 会话 */
+static oih_yamux_t *accept_login(int timeout_ms)
+{
+    oih_msg_t m;
+    oih_stream_t *conn = accept_gateway_conn(OIH_MT_GATEWAY_LOGIN, &m, timeout_ms);
+    oih_yamux_config_t cfg;
+    oih_yamux_t *mux;
+
+    if (!conn) {
+        return NULL;
+    }
+    CHECK(strcmp(oih_msg_str(&m, "Token", ""), g_token) == 0);
+    CHECK(strcmp(oih_msg_str(&m, "Os", ""), oih_pal_os()) == 0);
+    CHECK(strcmp(oih_msg_str(&m, "Arch", ""), oih_pal_arch()) == 0);
+    CHECK(strcmp(oih_msg_str(&m, "Version", ""), "9.9.9-test") == 0);
+    CHECK(oih_msg_bool(&m, "DisableMuxer", true) == false);
+    oih_msg_free(&m);
+    oih_yamux_config_init(&cfg);
+    cfg.client = true;
+    mux = oih_yamux_create(conn, &cfg);
+    REQUIRE(mux != NULL);
+    return mux;
+}
+
+/* 在会话上开一条流并写入首条消息 */
+static oih_stream_t *request(oih_yamux_t *mux, const char *type, cJSON *body)
+{
+    oih_yamux_stream_t *st = oih_yamux_open(mux);
+    oih_stream_t *io;
+    int rc;
+    REQUIRE(st != NULL);
+    io = oih_yamux_stream_io(st);
+    rc = oih_msg_write(io, type, body);
+    if (body) {
+        cJSON_Delete(body);
+    }
+    REQUIRE(rc == OIH_OK);
+    return io;
+}
+
+static cJSON *connect_body(const char *ip, int port)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "TargetIP", ip);
+    cJSON_AddNumberToObject(o, "TargetPort", port);
+    return o;
+}
+
+static cJSON *service_body(const char *type, const char *config)
+{
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", type);
+    cJSON_AddStringToObject(o, "Config", config);
+    return o;
+}
+
+/* 请求—应答式调用：返回应答消息（调用者 oih_msg_free），并确认随后流被关闭 */
+static bool call(oih_yamux_t *mux, const char *type, cJSON *body, const char *expect_type, oih_msg_t *resp)
+{
+    oih_stream_t *io = request(mux, type, body);
+    uint8_t b;
+    bool ok = oih_msg_read(io, resp, 15000) == OIH_OK && oih_msg_is(resp, expect_type);
+    if (ok) {
+        CHECK(io->read(io, &b, 1, 5000) == 0); /* 网关应答后关流 */
+    }
+    oih_stream_destroy(io);
+    return ok;
+}
+
+static bool echo_check(oih_stream_t *io, size_t size, uint32_t seed)
+{
+    uint8_t *out = (uint8_t *)malloc(size), *in = (uint8_t *)malloc(size);
+    size_t off = 0;
+    bool ok = true;
+    REQUIRE(out && in);
+    test_fill(out, size, seed);
+    /* 分块写、分块读，避免两端缓冲同时写满 */
+    while (off < size && ok) {
+        size_t chunk = size - off > 8192 ? 8192 : size - off;
+        ok = io->write(io, out + off, chunk) == (int)chunk &&
+             oih_stream_read_full(io, in + off, chunk, 10000) == OIH_OK;
+        off += chunk;
+    }
+    ok = ok && memcmp(in, out, size) == 0;
+    free(out);
+    free(in);
+    return ok;
+}
+
+static bool ping(oih_yamux_t *mux)
+{
+    oih_msg_t resp;
+    bool ok = call(mux, OIH_MT_PING, NULL, OIH_MT_PONG, &resp);
+    if (ok) {
+        oih_msg_free(&resp);
+    }
+    return ok;
+}
+
+static bool tcp_echo_via(oih_yamux_t *mux, size_t size, uint32_t seed)
+{
+    oih_stream_t *io = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    bool ok = echo_check(io, size, seed);
+    oih_stream_destroy(io);
+    return ok;
+}
+
+/* ---------------- 用例 ---------------- */
+
+static void test_forwarding(oih_yamux_t *mux)
+{
+    oih_stream_t *io;
+    uint8_t buf[256];
+    uint16_t dead;
+    oih_sock_t *l;
+    uint64_t t0;
+    int i;
+
+    CHECK(ping(mux));
+    CHECK(tcp_echo_via(mux, 11, 1));
+    CHECK(tcp_echo_via(mux, 300000, 2));
+
+    /* 目标主机名解析（localhost） */
+    io = request(mux, OIH_MT_CONNECT_TCP, connect_body("localhost", g_echo_port));
+    CHECK(echo_check(io, 100, 3));
+    oih_stream_destroy(io);
+
+    /* 目标端口未监听：网关必须关流，访问端立即读到 EOF */
+    l = test_listen(&dead);
+    oih_sock_shutdown(l);
+    oih_sock_close(l);
+    io = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", dead));
+    t0 = oih_pal_now_ms();
+    CHECK(io->read(io, buf, sizeof(buf), 10000) == 0);
+    CHECK(oih_pal_now_ms() - t0 < 5000);
+    oih_stream_destroy(io);
+
+    /* 访问端先关闭：目标连接随之关闭（回显服务的连接线程全部退出，由 tcp_echo_stop 验证） */
+    io = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(echo_check(io, 10, 4));
+    oih_stream_destroy(io);
+
+    /* UDP：每次写入作为一个报文，回来的报文原样写入流 */
+    io = request(mux, OIH_MT_CONNECT_UDP, connect_body("127.0.0.1", g_udp_echo_port));
+    for (i = 0; i < 5; i++) {
+        char payload[64];
+        int n = snprintf(payload, sizeof(payload), "oih-udp-%d-payload", i);
+        CHECK(io->write(io, payload, (size_t)n) == n);
+        CHECK(oih_stream_read_full(io, buf, (size_t)n, 5000) == OIH_OK);
+        CHECK(memcmp(buf, payload, (size_t)n) == 0);
+    }
+    oih_stream_destroy(io);
+
+    /* 不支持的消息（SSH）与协议外的类型：关流 */
+    {
+        cJSON *o = connect_body("127.0.0.1", 22);
+        cJSON_AddStringToObject(o, "UserName", "u");
+        cJSON_AddStringToObject(o, "PassWord", "p");
+        io = request(mux, OIH_MT_CONNECT_SSH, o);
+        CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+        oih_stream_destroy(io);
+    }
+    {
+        static const uint8_t bogus[] = { 0, 0, 0, 12, 'm', 'o', 'd', 'e', 'l', 's', '.', 'B', 'o', 'g', 'u', 's',
+                                         0, 0, 0, 2,  '{', '}' };
+        oih_yamux_stream_t *st = oih_yamux_open(mux);
+        REQUIRE(st != NULL);
+        io = oih_yamux_stream_io(st);
+        CHECK(io->write(io, bogus, sizeof(bogus)) == (int)sizeof(bogus));
+        CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+        oih_stream_destroy(io);
+    }
+}
+
+static void test_check_status(oih_yamux_t *mux)
+{
+    oih_msg_t resp;
+    char addr[64];
+    uint16_t dead;
+    oih_sock_t *l;
+    cJSON *o;
+
+    snprintf(addr, sizeof(addr), "127.0.0.1:%u", (unsigned)g_echo_port);
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", "tcp");
+    cJSON_AddStringToObject(o, "Addr", addr);
+    CHECK(call(mux, OIH_MT_CHECK_STATUS_REQUEST, o, OIH_MT_CHECK_STATUS_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+
+    l = test_listen(&dead);
+    oih_sock_shutdown(l);
+    oih_sock_close(l);
+    snprintf(addr, sizeof(addr), "127.0.0.1:%u", (unsigned)dead);
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", "tcp");
+    cJSON_AddStringToObject(o, "Addr", addr);
+    CHECK(call(mux, OIH_MT_CHECK_STATUS_REQUEST, o, OIH_MT_CHECK_STATUS_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", 0) != 0);
+    CHECK(strlen(oih_msg_str(&resp, "Message", "")) > 0);
+    oih_msg_free(&resp);
+
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", "udp");
+    cJSON_AddStringToObject(o, "Addr", "127.0.0.1:9");
+    CHECK(call(mux, OIH_MT_CHECK_STATUS_REQUEST, o, OIH_MT_CHECK_STATUS_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", "bogus");
+    cJSON_AddStringToObject(o, "Addr", "127.0.0.1:1");
+    CHECK(call(mux, OIH_MT_CHECK_STATUS_REQUEST, o, OIH_MT_CHECK_STATUS_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    CHECK(strcmp(oih_msg_str(&resp, "Message", ""), "type not support") == 0);
+    oih_msg_free(&resp);
+
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", "tcp");
+    cJSON_AddStringToObject(o, "Addr", "no-port-here");
+    CHECK(call(mux, OIH_MT_CHECK_STATUS_REQUEST, o, OIH_MT_CHECK_STATUS_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    oih_msg_free(&resp);
+}
+
+static void test_services(oih_yamux_t *mux)
+{
+    oih_msg_t resp;
+    cJSON *j, *cur;
+    char cfg[160];
+    bool found;
+    const cJSON *it;
+
+    /* 未知类型 */
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("NoSuchService", ""), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    CHECK(strcmp(oih_msg_str(&resp, "Msg", ""), "Failed") == 0);
+    CHECK(strcmp(oih_msg_str(&resp, "Result", ""), "Unknown service type") == 0);
+    oih_msg_free(&resp);
+
+    /* GetSystemStatus：字段名与 Go 版一致 */
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("GetSystemStatus", ""), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    CHECK(strcmp(oih_msg_str(&resp, "Msg", ""), "Success") == 0);
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    CHECK(cJSON_IsObject(j));
+    if (j) {
+        const cJSON *hosts = cJSON_GetObjectItemCaseSensitive(j, "hosts");
+        const cJSON *mems = cJSON_GetObjectItemCaseSensitive(j, "mems");
+        static const char *const host_keys[] = { "uptime", "bootTime", "procs", "os", "platform",
+                                                 "platformVersion", "kernelArch", "kernelVersion" };
+        static const char *const mem_keys[] = { "total", "available", "used", "free",
+                                                "usedPercent", "buffers", "shared", "cached" };
+        size_t i;
+        CHECK(cJSON_IsObject(hosts) && cJSON_IsObject(mems));
+        for (i = 0; i < sizeof(host_keys) / sizeof(host_keys[0]); i++) {
+            CHECK(cJSON_GetObjectItemCaseSensitive(hosts, host_keys[i]) != NULL);
+        }
+        for (i = 0; i < sizeof(mem_keys) / sizeof(mem_keys[0]); i++) {
+            CHECK(cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(mems, mem_keys[i])));
+        }
+        CHECK(cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(j, "cpus")));
+        CHECK(cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(j, "ios")));
+        CHECK(cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(j, "disks")));
+        CHECK(cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(j, "code")));
+        CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(j, "message")));
+        CHECK(strcmp(oih_json_str(hosts, "os", ""), "") != 0);
+        cJSON_Delete(j);
+    }
+    oih_msg_free(&resp);
+
+    /* scanPort：结果包含回显端口，不包含没监听的端口 */
+    snprintf(cfg, sizeof(cfg), "{\"Host\":\"127.0.0.1\",\"StartPort\":%d,\"EndPort\":%d}", g_echo_port - 2,
+             g_echo_port + 2);
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("scanPort", cfg), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    CHECK(cJSON_IsArray(j));
+    found = false;
+    cJSON_ArrayForEach(it, j)
+    {
+        CHECK(cJSON_IsNumber(it));
+        if (cJSON_IsNumber(it) && (int)it->valuedouble == g_echo_port) {
+            found = true;
+        }
+    }
+    CHECK(found);
+    cJSON_Delete(j);
+    oih_msg_free(&resp);
+
+    /* scanPort：空区间与非法配置 */
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("scanPort", "{\"Host\":\"127.0.0.1\",\"StartPort\":9,\"EndPort\":3}"),
+               OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0 && strcmp(oih_msg_str(&resp, "Result", ""), "[]") == 0);
+    oih_msg_free(&resp);
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("scanPort", "not json"), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    oih_msg_free(&resp);
+
+    /* mDNSFind：返回 MDNSResult 数组，含本机注册的服务。
+     * 浏览的是真实网络，结果里还会有别人的服务，所以断言“包含”而不是精确条数。 */
+    CHECK(call(mux, OIH_MT_NEW_SERVICE,
+               service_body("mDNSFind", "{\"Service\":\"_http._tcp\",\"Domain\":\"local\",\"Second\":1}"),
+               OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    CHECK(cJSON_IsArray(j));
+    it = NULL;
+    for (cur = j ? j->child : NULL; cur; cur = cur->next) {
+        if (strcmp(oih_json_str(cur, "name", ""), "unit-test-service") == 0) {
+            it = cur;
+            break;
+        }
+    }
+    CHECK(it != NULL);
+    CHECK(strcmp(oih_json_str(it, "type", ""), "_http._tcp") == 0);
+    CHECK(strcmp(oih_json_str(it, "domain", ""), "local") == 0);
+    CHECK(strcmp(oih_json_str(it, "hostname", ""), "localhost") == 0);
+    CHECK(oih_json_int(it, "port", 0) == 8080);
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(it, "text")) == 2);
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(it, "addripv4")) == 1);
+    CHECK(cJSON_GetObjectItemCaseSensitive(it, "addripv6") != NULL);
+    CHECK(cJSON_GetObjectItemCaseSensitive(it, "ttl") != NULL);
+    cJSON_Delete(j);
+    oih_msg_free(&resp);
+
+    CHECK(call(mux, OIH_MT_NEW_SERVICE,
+               service_body("mDNSFind", "{\"Service\":\"_services._dns-sd._udp\",\"Domain\":\"local\",\"Second\":1}"),
+               OIH_MT_JSON_RESPONSE, &resp));
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    CHECK(cJSON_IsArray(j));
+    found = false;
+    for (cur = j ? j->child : NULL; cur; cur = cur->next) {
+        if (strcmp(oih_json_str(cur, "name", ""), "_http._tcp.local") == 0 &&
+            strcmp(oih_json_str(cur, "type", ""), "_services._dns-sd._udp") == 0) {
+            found = true;
+            break;
+        }
+    }
+    CHECK(found);
+    cJSON_Delete(j);
+    oih_msg_free(&resp);
+}
+
+/* 工作连接（PROTOCOL §5.2）+ 其上的子会话；以及主会话流上的嵌套子会话 */
+static void test_work_conn_and_sub_session(oih_yamux_t *mux, oih_yamux_t **relay_out)
+{
+    oih_stream_t *io, *work;
+    oih_msg_t m;
+    oih_yamux_config_t cfg;
+    oih_yamux_t *relay, *nested;
+    uint8_t b;
+    cJSON *o;
+
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", "tcp");
+    cJSON_AddStringToObject(o, "Config", "");
+    io = request(mux, OIH_MT_REQUEST_NEW_WORK_CONN, o);
+    CHECK(io->read(io, &b, 1, 5000) == 0); /* 网关先关掉这条流 */
+    oih_stream_destroy(io);
+
+    work = accept_gateway_conn(OIH_MT_GATEWAY_WORK_CONN, &m, 5000);
+    REQUIRE(work != NULL);
+    CHECK(strcmp(oih_msg_str(&m, "RunId", ""), g_run_id) == 0);
+    CHECK(strcmp(oih_msg_str(&m, "Secret", ""), g_token) == 0);
+    CHECK(strcmp(oih_msg_str(&m, "Version", ""), "9.9.9-test") == 0);
+    oih_msg_free(&m);
+
+    /* 访问端经桥接发 NewSubSession，随后作为 yamux Client */
+    CHECK(oih_msg_write(work, OIH_MT_NEW_SUB_SESSION, NULL) == OIH_OK);
+    oih_yamux_config_init(&cfg);
+    cfg.client = true;
+    cfg.keepalive_ms = 0;
+    relay = oih_yamux_create(work, &cfg);
+    REQUIRE(relay != NULL);
+    CHECK(ping(relay));
+    CHECK(tcp_echo_via(relay, 100000, 11));
+
+    /* 在中转会话的一条流上再套一层 */
+    io = request(relay, OIH_MT_NEW_SUB_SESSION, NULL);
+    nested = oih_yamux_create(io, &cfg);
+    REQUIRE(nested != NULL);
+    CHECK(ping(nested));
+    CHECK(tcp_echo_via(nested, 50000, 12));
+    oih_yamux_destroy(nested);
+    CHECK(ping(relay)); /* 外层不受影响 */
+    *relay_out = relay;
+}
+
+/* 两种 P2P 流程（PROTOCOL §8）：这里的访问端也用本工程的 KCP 实现 */
+static void test_p2p(oih_yamux_t *relay, bool gateway_listens)
+{
+    oih_addr_t lo, local, gw_addr;
+    oih_sock_t *uc;
+    oih_stream_t *io, *kcp = NULL;
+    oih_msg_t m;
+    oih_kcp_config_t kcfg;
+    oih_yamux_config_t ycfg;
+    oih_yamux_t *p2p;
+    cJSON *o;
+    uint8_t b;
+    int i;
+
+    REQUIRE(oih_addr_parse("127.0.0.1", 0, &lo) == OIH_OK);
+    uc = oih_sock_udp_open(OIH_AF_INET, &lo, 0);
+    REQUIRE(uc != NULL);
+    REQUIRE(oih_sock_local_addr(uc, &local) == OIH_OK);
+    oih_kcp_config_init(&kcfg);
+
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "IntranetIp", "127.0.0.1");
+    cJSON_AddNumberToObject(o, "IntranetPort", local.port);
+    cJSON_AddStringToObject(o, "ExternalIp", "127.0.0.1");
+    cJSON_AddNumberToObject(o, "ExternalPort", local.port);
+    io = request(relay, gateway_listens ? OIH_MT_REQ_P2P_AS_SERVER : OIH_MT_REQ_P2P_AS_CLIENT, o);
+
+    /* 网关回它的外网地址（经假服务器的 UDP API 探测得到） */
+    REQUIRE(oih_msg_read(io, &m, 10000) == OIH_OK);
+    REQUIRE(oih_msg_is(&m, OIH_MT_UDP_ADDR));
+    REQUIRE(oih_addr_parse(oih_msg_str(&m, "IP", ""), (uint16_t)oih_msg_int(&m, "Port", 0), &gw_addr) == OIH_OK);
+    CHECK(gw_addr.port != 0 && strcmp(oih_msg_str(&m, "IP", ""), "127.0.0.1") == 0);
+    oih_msg_free(&m);
+
+    if (gateway_listens) {
+        /* §8.2：网关关流并监听；访问端拨号，等 1s 后发 Ping */
+        CHECK(io->read(io, &b, 1, 5000) == 0);
+        oih_stream_destroy(io);
+        kcp = oih_kcp_dial(uc, &gw_addr, &kcfg);
+        REQUIRE(kcp != NULL);
+        oih_pal_sleep_ms(1000);
+        CHECK(oih_msg_write(kcp, OIH_MT_PING, NULL) == OIH_OK);
+        REQUIRE(oih_msg_read(kcp, &m, 5000) == OIH_OK);
+        CHECK(oih_msg_is(&m, OIH_MT_PONG));
+        oih_msg_free(&m);
+    } else {
+        /* §8.3：访问端打洞、回 OK、关流并监听；网关拨号后发 Ping */
+        for (i = 0; i < 5; i++) {
+            oih_sock_sendto(uc, "packFromPeer", 12, &gw_addr);
+        }
+        CHECK(oih_msg_write(io, OIH_MT_OK, NULL) == OIH_OK);
+        oih_stream_destroy(io);
+        kcp = oih_kcp_accept(uc, 6000, &kcfg, NULL);
+        REQUIRE(kcp != NULL);
+        REQUIRE(oih_msg_read(kcp, &m, 5000) == OIH_OK);
+        CHECK(oih_msg_is(&m, OIH_MT_PING));
+        oih_msg_free(&m);
+        CHECK(oih_msg_write(kcp, OIH_MT_PONG, NULL) == OIH_OK);
+    }
+
+    /* 无论谁监听，网关恒为 yamux Server */
+    oih_yamux_config_init(&ycfg);
+    ycfg.client = true;
+    ycfg.keepalive_ms = 0;
+    p2p = oih_yamux_create(kcp, &ycfg);
+    REQUIRE(p2p != NULL);
+    CHECK(ping(p2p));
+    CHECK(tcp_echo_via(p2p, 200000, gateway_listens ? 21u : 22u));
+    oih_yamux_destroy(p2p);
+}
+
+/* ListenMulticastUDP：组播报文原样写入流；访问端发来任何数据都会结束这条流 */
+static void test_listen_multicast(oih_yamux_t *mux)
+{
+    oih_addr_t lo, bound, group;
+    oih_sock_t *tmp, *sender;
+    oih_stream_t *io;
+    char config[64];
+    uint8_t buf[64];
+    int n, i;
+
+    /* 找一个空闲的 UDP 端口 */
+    REQUIRE(oih_addr_parse("0.0.0.0", 0, &lo) == OIH_OK);
+    tmp = oih_sock_udp_open(OIH_AF_INET, &lo, 0);
+    REQUIRE(tmp != NULL);
+    REQUIRE(oih_sock_local_addr(tmp, &bound) == OIH_OK);
+    oih_sock_close(tmp);
+
+    snprintf(config, sizeof(config), "239.255.77.77:%u", (unsigned)bound.port);
+    REQUIRE(oih_addr_parse("239.255.77.77", bound.port, &group) == OIH_OK);
+    io = request(mux, OIH_MT_NEW_SERVICE, service_body("ListenMulticastUDP", config));
+    oih_pal_sleep_ms(200); /* 等网关加入组播组 */
+    sender = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
+    REQUIRE(sender != NULL);
+    for (i = 0; i < 3; i++) {
+        oih_sock_sendto(sender, "mcast-hello", 11, &group);
+        oih_pal_sleep_ms(20);
+    }
+    n = io->read(io, buf, sizeof(buf), 2000);
+    if (n == OIH_TIMEOUT || n == 0) {
+        /* 没有可用的组播路由（例如离线的构建机）：这部分无法验证 */
+        fprintf(stderr, "        (multicast is not usable on this host, delivery check skipped)\n");
+    } else {
+        /* 流不保留 UDP 数据报边界，多次发送在流里拼成连续字节 */
+        uint8_t all[256];
+        int total = 0;
+        while (n > 0 && total + n <= (int)sizeof(all)) {
+            memcpy(all + total, buf, (size_t)n);
+            total += n;
+            n = io->read(io, buf, sizeof(buf), 300);
+        }
+        CHECK(total >= 11 && total % 11 == 0);
+        for (i = 0; i < total; i += 11) {
+            CHECK(memcmp(all + i, "mcast-hello", 11) == 0);
+        }
+        /* 流是只读的：访问端一写，网关就结束这条流 */
+        CHECK(io->write(io, "x", 1) == 1);
+        for (i = 0; i < 50; i++) {
+            n = io->read(io, buf, sizeof(buf), 2000);
+            if (n <= 0) {
+                break;
+            }
+        }
+        CHECK(n == 0);
+    }
+    oih_stream_destroy(io);
+    oih_sock_close(sender);
+
+    /* 地址非法：直接关流 */
+    io = request(mux, OIH_MT_NEW_SERVICE, service_body("ListenMulticastUDP", "not-an-address"));
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+}
+
+/* ConnectSerialPort：用伪终端充当串口设备（仅 POSIX） */
+static void test_serial_port(oih_yamux_t *mux)
+{
+#if !defined(_WIN32)
+    char slave[128];
+    int master = pty_open_pair(slave, sizeof(slave));
+    oih_stream_t *io;
+    uint8_t buf[64];
+    cJSON *o;
+    int n, got = 0;
+
+    if (master < 0) {
+        fprintf(stderr, "        (no pty available, skipped)\n");
+        return;
+    }
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "PortName", slave);
+    cJSON_AddNumberToObject(o, "BaudRate", 115200);
+    cJSON_AddNumberToObject(o, "DataBits", 8);
+    cJSON_AddNumberToObject(o, "StopBits", 1);
+    cJSON_AddNumberToObject(o, "ParityMode", 0);
+    cJSON_AddBoolToObject(o, "RTSCTSFlowControl", 0);
+    cJSON_AddNumberToObject(o, "InterCharacterTimeout", 0);
+    cJSON_AddNumberToObject(o, "MinimumReadSize", 1);
+    io = request(mux, OIH_MT_CONNECT_SERIAL, o);
+
+    /* 流 → 串口 */
+    CHECK(io->write(io, "to-device\r\n", 11) == 11);
+    while (got < 11) {
+        n = pty_read(master, buf + got, sizeof(buf) - (size_t)got, 3000);
+        if (n <= 0) {
+            break;
+        }
+        got += n;
+    }
+    CHECK(got == 11 && memcmp(buf, "to-device\r\n", 11) == 0); /* 原始模式：不做换行转换 */
+    /* 串口 → 流 */
+    CHECK(pty_write(master, "from-device\n", 12) == 12);
+    CHECK(oih_stream_read_full(io, buf, 12, 3000) == OIH_OK);
+    CHECK(memcmp(buf, "from-device\n", 12) == 0);
+    oih_stream_destroy(io);
+    pty_close(master);
+
+    /* 设备不存在 / 波特率不支持：关流 */
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "PortName", "/dev/this-serial-port-does-not-exist");
+    cJSON_AddNumberToObject(o, "BaudRate", 9600);
+    io = request(mux, OIH_MT_CONNECT_SERIAL, o);
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+#else
+    /* Windows 上未实现串口：网关关流 */
+    uint8_t b;
+    cJSON *o = cJSON_CreateObject();
+    oih_stream_t *io;
+    cJSON_AddStringToObject(o, "PortName", "COM1");
+    cJSON_AddNumberToObject(o, "BaudRate", 9600);
+    io = request(mux, OIH_MT_CONNECT_SERIAL, o);
+    CHECK(io->read(io, &b, 1, 5000) == 0);
+    oih_stream_destroy(io);
+#endif
+}
+
+/* IPv6 直连的回连方向（PROTOCOL §9）：访问端监听，经 GetIPv6Addr 告知地址，网关主动连过来 */
+static void test_ipv6_back_connect(oih_yamux_t *relay)
+{
+    oih_addr_t lo6, bound;
+    oih_sock_t *l, *c;
+    oih_stream_t *conn;
+    oih_msg_t resp, m;
+    oih_yamux_config_t cfg;
+    oih_yamux_t *direct;
+    char config[128];
+    cJSON *j;
+
+    REQUIRE(oih_addr_parse("::1", 0, &lo6) == OIH_OK);
+    l = oih_sock_tcp_listen(&lo6, 0, 4);
+    if (!l) {
+        fprintf(stderr, "        (no IPv6 loopback on this host, skipped)\n");
+        return;
+    }
+    REQUIRE(oih_sock_local_addr(l, &bound) == OIH_OK);
+    snprintf(config, sizeof(config), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"::1\",\"Ipv6AddrPort\":%u}",
+             (unsigned)bound.port);
+    CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("GetIPv6Addr", config), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    CHECK(cJSON_IsObject(j));
+    CHECK(cJSON_GetObjectItemCaseSensitive(j, "Ipv6AddrIp") != NULL);
+    CHECK(cJSON_GetObjectItemCaseSensitive(j, "Ipv6AddrPort") != NULL);
+    cJSON_Delete(j);
+    oih_msg_free(&resp);
+
+    /* 网关连过来：首条消息是 models.JsonResponse{}，随后访问端为 yamux Client */
+    c = oih_sock_tcp_accept(l, 5000, NULL);
+    REQUIRE(c != NULL);
+    conn = oih_stream_from_sock(c, 0);
+    REQUIRE(conn != NULL);
+    REQUIRE(oih_msg_read(conn, &m, 5000) == OIH_OK);
+    CHECK(oih_msg_is(&m, OIH_MT_JSON_RESPONSE));
+    oih_msg_free(&m);
+    oih_yamux_config_init(&cfg);
+    cfg.client = true;
+    direct = oih_yamux_create(conn, &cfg);
+    REQUIRE(direct != NULL);
+    CHECK(ping(direct));
+    CHECK(tcp_echo_via(direct, 50000, 31));
+    oih_yamux_destroy(direct);
+    oih_sock_shutdown(l);
+    oih_sock_close(l);
+
+    /* 地址为空（访问端没有公网 IPv6）：照常应答，不发起连接 */
+    CHECK(call(relay, OIH_MT_NEW_SERVICE,
+               service_body("GetIPv6Addr", "{\"RunId\":\"\",\"Ipv6AddrIp\":\"\",\"Ipv6AddrPort\":0}"),
+               OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+}
+
+static void test_delete_jwt(oih_gateway_t *gw, oih_yamux_t *mux, oih_yamux_t *relay)
+{
+    oih_msg_t resp;
+    int i;
+
+    CHECK(oih_gateway_logged(gw));
+    CHECK(oih_gateway_is_online(gw, g_run_id));
+    CHECK(call(relay, OIH_MT_DELETE_GATEWAY_JWT, NULL, OIH_MT_OK, &resp));
+    oih_msg_free(&resp);
+
+    oih_mutex_lock(g_cb_mx);
+    CHECK(g_deleted_calls == 1);
+    CHECK(strcmp(g_deleted_run_id, g_run_id) == 0);
+    oih_mutex_unlock(g_cb_mx);
+
+    /* 随后该服务器会话被停止：主会话关闭，且不再重连 */
+    for (i = 0; i < 100 && !oih_yamux_is_closed(mux); i++) {
+        oih_pal_sleep_ms(20);
+    }
+    CHECK(oih_yamux_is_closed(mux));
+    CHECK(!oih_gateway_logged(gw));
+    CHECK(!oih_gateway_is_online(gw, g_run_id));
+    {
+        oih_msg_t m;
+        oih_stream_t *again = accept_gateway_conn(OIH_MT_GATEWAY_LOGIN, &m, 600);
+        CHECK(again == NULL);
+        if (again) {
+            oih_msg_free(&m);
+            oih_stream_destroy(again);
+        }
+    }
+    CHECK(oih_gateway_del_server(gw, g_run_id) == OIH_ERR);
+}
+
+int main(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_yamux_t *mux, *relay = NULL;
+    tcp_echo_t echo;
+    udp_srv_t udp_echo, udp_api;
+    char run_id[64], host[64];
+    static const char *const text[] = { "name=unit", "id=1" };
+    static const char *const ipv4[] = { "127.0.0.1" };
+    oih_service_entry_t svc;
+    int i;
+
+    test_init();
+    g_cb_mx = oih_mutex_new();
+    REQUIRE(g_cb_mx != NULL);
+    g_listener = test_listen(&g_server_port);
+    tcp_echo_start(&echo, &g_echo_port);
+    udp_srv_start(&udp_echo, 0, &g_udp_echo_port);
+    udp_srv_start(&udp_api, 1, &g_udp_api_port);
+    make_token();
+
+    oih_gateway_config_init(&cfg);
+    cfg.version = "9.9.9-test";
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 400;
+    cfg.scan_timeout_ms = 300;
+    cfg.on_delete_token = on_delete_token;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+    memset(&svc, 0, sizeof(svc));
+    svc.instance = "unit-test-service";
+    svc.service = "_http._tcp";
+    svc.domain = "local";
+    svc.hostname = "localhost";
+    svc.port = 8080;
+    svc.text = text;
+    svc.n_text = 2;
+    svc.addr_ipv4 = ipv4;
+    svc.n_ipv4 = 1;
+    CHECK(oih_gateway_register_service(gw, &svc) == OIH_OK);
+
+    fprintf(stderr, "[ RUN ] login\n");
+    CHECK(!oih_gateway_logged(gw));
+    CHECK(oih_gateway_add_server(gw, "garbage", NULL) == OIH_GW_ERR_TOKEN);
+    run_id[0] = '\0';
+    CHECK(oih_gateway_add_server(gw, g_token, run_id) == OIH_OK);
+    CHECK(strcmp(run_id, g_run_id) == 0);
+    CHECK(oih_gateway_add_server(gw, g_token, NULL) == OIH_GW_ERR_EXISTS); /* 同 RunId 不重复添加 */
+    CHECK(oih_gateway_logged(gw));
+    CHECK(oih_gateway_login_info(gw, run_id, sizeof(run_id), host, sizeof(host)) == OIH_OK);
+    CHECK(strcmp(run_id, g_run_id) == 0 && strcmp(host, "127.0.0.1") == 0);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+
+    /* 服务器断开主连接：网关自动重新登录 */
+    fprintf(stderr, "[ RUN ] reconnect\n");
+    oih_yamux_destroy(mux);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+    for (i = 0; i < 100 && !oih_gateway_is_online(gw, g_run_id); i++) {
+        oih_pal_sleep_ms(10);
+    }
+    CHECK(oih_gateway_is_online(gw, g_run_id));
+
+    fprintf(stderr, "[ RUN ] forwarding\n");
+    test_forwarding(mux);
+    fprintf(stderr, "[ RUN ] check_status\n");
+    test_check_status(mux);
+    fprintf(stderr, "[ RUN ] services\n");
+    test_services(mux);
+    fprintf(stderr, "[ RUN ] listen_multicast\n");
+    test_listen_multicast(mux);
+    fprintf(stderr, "[ RUN ] serial_port\n");
+    test_serial_port(mux);
+    fprintf(stderr, "[ RUN ] work_conn_and_sub_session\n");
+    test_work_conn_and_sub_session(mux, &relay);
+    REQUIRE(relay != NULL);
+    fprintf(stderr, "[ RUN ] p2p (gateway listens)\n");
+    test_p2p(relay, true);
+    fprintf(stderr, "[ RUN ] p2p (gateway dials)\n");
+    test_p2p(relay, false);
+    fprintf(stderr, "[ RUN ] ipv6_back_connect\n");
+    test_ipv6_back_connect(relay);
+    fprintf(stderr, "[ RUN ] delete_jwt\n");
+    test_delete_jwt(gw, mux, relay);
+
+    fprintf(stderr, "[ RUN ] stop\n");
+    oih_yamux_destroy(relay);
+    oih_yamux_destroy(mux);
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_gateway_free(gw);
+
+    tcp_echo_stop(&echo);
+    udp_srv_stop(&udp_echo);
+    udp_srv_stop(&udp_api);
+    oih_sock_shutdown(g_listener);
+    oih_sock_close(g_listener);
+    oih_mutex_free(g_cb_mx);
+    TEST_MAIN_END();
+}

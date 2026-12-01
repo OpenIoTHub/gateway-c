@@ -1,0 +1,1253 @@
+#include "oih/oih_yamux.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "oih/oih_log.h"
+#include "oih/oih_util.h"
+
+static const char *TAG = "yamux";
+
+/* ---------------- 协议常量（PROTOCOL §10） ---------------- */
+
+#define YX_VERSION 0
+
+#define YX_TYPE_DATA   0
+#define YX_TYPE_WINDOW 1
+#define YX_TYPE_PING   2
+#define YX_TYPE_GOAWAY 3
+
+#define YX_FLAG_SYN 0x1
+#define YX_FLAG_ACK 0x2
+#define YX_FLAG_FIN 0x4
+#define YX_FLAG_RST 0x8
+
+#define YX_HDR 12
+
+/* 发送线程一次写出的控制帧个数 */
+#define YX_CTL_BATCH 32
+/* 排队等待发送的控制帧上限；超过说明底层连接长时间写不出去 */
+#define YX_CTL_MAX 8192
+/* 排队的 Ping 应答超过该值时丢弃新的应答（go-yamux 的 PingBacklog 为 32） */
+#define YX_PING_BACKLOG 32
+/* shutdown 时等待发送线程把 GoAway 写出去的上限 */
+#define YX_SHUTDOWN_FLUSH_MS 200
+
+/* 处理帧的返回值 */
+#define YX_FRAME_OK    0
+#define YX_FRAME_IOERR (-1) /* 底层连接断开 */
+#define YX_FRAME_PROTO (-2) /* 协议错误：尽力通知对端后断开 */
+
+/* ---------------- 数据结构 ---------------- */
+
+struct oih_yamux_stream {
+    oih_stream_t base; /* 必须是首成员 */
+    oih_yamux_t *sess;
+    uint32_t id;
+
+    oih_mutex_t *mx;
+    oih_cond_t *cond;
+
+    /* 接收侧：环形缓冲。[head, head+used) 对应用可见；其后 pending 字节是读线程
+     * 已写入但尚未提交的部分（整帧收完才提交，使一次 read 尽量对应一个数据帧） */
+    uint8_t *ring;
+    uint32_t ring_size;
+    uint32_t ring_head;
+    uint32_t ring_used;
+    uint32_t ring_pending;
+    uint32_t recv_window; /* 对端还允许发给我们的字节数 */
+    uint32_t consumed;    /* 已消费但尚未补窗的字节数 */
+
+    /* 发送侧 */
+    uint32_t send_window;
+    uint32_t writers; /* 正在写数据帧的线程数 */
+
+    /* 状态位 */
+    bool recv_fin;      /* 收到对端 FIN */
+    bool reset;         /* 任一方 RST */
+    bool dead;          /* 会话失效 */
+    bool rd_closed;     /* 本端已 close：读立即失败，丢弃后续数据 */
+    bool fin_requested; /* 本端已 close：不再接受写 */
+    bool fin_queued;    /* FIN 已进入发送队列 */
+    bool app_closed;    /* 应用已 destroy（等读线程脱手后释放） */
+    bool in_reader;     /* 读线程正在操作本流（受会话锁保护） */
+};
+
+struct oih_yamux {
+    oih_stream_t *conn;
+    oih_yamux_config_t cfg;
+
+    oih_mutex_t *mx;      /* 保护流表、accept 队列、控制帧队列与会话状态 */
+    oih_cond_t *cond;     /* accept 队列 / 流退出 / 发送线程空闲 */
+    oih_cond_t *ctl_cond; /* 唤醒发送线程 */
+    oih_mutex_t *wmx;     /* 串行化底层连接的写 */
+
+    oih_yamux_stream_t **streams; /* 紧凑数组 */
+    uint32_t n_streams;
+    uint32_t cap_streams;
+
+    oih_yamux_stream_t **acceptq;
+    uint32_t acceptq_len;
+
+    uint32_t next_id; /* 本端下一个开流 ID */
+
+    uint8_t *ctl; /* 待发送的控制帧（每个 YX_HDR 字节） */
+    uint32_t ctl_len;
+    uint32_t ctl_cap;
+    uint32_t ctl_pongs; /* 队列中的 Ping 应答个数 */
+    bool sender_idle;
+
+    uint8_t *rxbuf; /* 只由读线程使用 */
+    uint32_t rx_off;
+    uint32_t rx_len;
+    uint8_t *txbuf; /* 受 wmx 保护：帧头 + 负载拼成一次写 */
+
+    bool closing; /* 不再接受新流 */
+    bool failed;  /* 底层已断 */
+    bool goaway_sent;
+    bool remote_goaway;
+
+    uint32_t ping_out; /* 在途保活 Ping 的 opaque，0 表示无 */
+    uint32_t ping_counter;
+    uint64_t ping_deadline;
+    uint64_t last_rx;
+    uint64_t last_ping;
+
+    oih_thread_t *reader;
+    oih_thread_t *sender;
+};
+
+static void session_fail(oih_yamux_t *s);
+
+/* ---------------- 控制帧队列 ---------------- */
+
+static void encode_hdr(uint8_t *p, uint8_t type, uint16_t flags, uint32_t sid, uint32_t length)
+{
+    p[0] = YX_VERSION;
+    p[1] = type;
+    oih_put_be16(p + 2, flags);
+    oih_put_be32(p + 4, sid);
+    oih_put_be32(p + 8, length);
+}
+
+/* 调用者持 s->mx。返回 false 表示队列溢出（调用者应让会话失效）。 */
+static bool ctl_push_locked(oih_yamux_t *s, uint8_t type, uint16_t flags, uint32_t sid, uint32_t length)
+{
+    if (s->failed) {
+        return true;
+    }
+    if (type == YX_TYPE_WINDOW && flags == 0) {
+        /* 合并同一条流尚未发出的窗口更新 */
+        uint32_t i, scanned = 0;
+        if (length == 0) {
+            return true;
+        }
+        for (i = s->ctl_len; i > 0 && scanned < 64; i--, scanned++) {
+            uint8_t *h = s->ctl + (size_t)(i - 1) * YX_HDR;
+            if (h[1] == YX_TYPE_WINDOW && oih_get_be32(h + 4) == sid) {
+                if (oih_get_be16(h + 2) == 0) {
+                    oih_put_be32(h + 8, oih_get_be32(h + 8) + length);
+                    return true;
+                }
+                break; /* 该流有带标志的帧在排队，保持顺序 */
+            }
+        }
+    }
+    if (type == YX_TYPE_PING && (flags & YX_FLAG_ACK)) {
+        if (s->ctl_pongs >= YX_PING_BACKLOG) {
+            return true; /* 丢弃：对端在洪泛 Ping */
+        }
+        s->ctl_pongs++;
+    }
+    if (s->ctl_len == s->ctl_cap) {
+        uint32_t ncap = s->ctl_cap ? s->ctl_cap * 2 : 16;
+        uint8_t *n;
+        if (ncap > YX_CTL_MAX) {
+            return false;
+        }
+        n = (uint8_t *)realloc(s->ctl, (size_t)ncap * YX_HDR);
+        if (!n) {
+            return false;
+        }
+        s->ctl = n;
+        s->ctl_cap = ncap;
+    }
+    encode_hdr(s->ctl + (size_t)s->ctl_len * YX_HDR, type, flags, sid, length);
+    s->ctl_len++;
+    oih_cond_signal(s->ctl_cond);
+    return true;
+}
+
+static void ctl_push(oih_yamux_t *s, uint8_t type, uint16_t flags, uint32_t sid, uint32_t length)
+{
+    bool ok;
+    oih_mutex_lock(s->mx);
+    ok = ctl_push_locked(s, type, flags, sid, length);
+    oih_mutex_unlock(s->mx);
+    if (!ok) {
+        OIH_LOGW(TAG, "control queue overflow, closing session");
+        session_fail(s);
+    }
+}
+
+/* 数据帧：由调用线程直接写出。0 成功，-1 失败（会话已失效）。 */
+static int send_data(oih_yamux_t *s, uint32_t sid, const uint8_t *payload, uint32_t len)
+{
+    int rc;
+    oih_mutex_lock(s->wmx);
+    encode_hdr(s->txbuf, YX_TYPE_DATA, 0, sid, len);
+    memcpy(s->txbuf + YX_HDR, payload, len);
+    rc = s->conn->write(s->conn, s->txbuf, (size_t)YX_HDR + len);
+    oih_mutex_unlock(s->wmx);
+    if (rc != (int)(YX_HDR + len)) {
+        session_fail(s);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---------------- 流：oih_stream_t 接口实现 ---------------- */
+
+static uint32_t window_update_threshold(const oih_yamux_t *s)
+{
+    uint32_t cap = s->cfg.stream_buf_max < OIH_YAMUX_WINDOW ? s->cfg.stream_buf_max : OIH_YAMUX_WINDOW;
+    return cap / 2;
+}
+
+static int yx_stream_read(oih_stream_t *io, void *buf, size_t len, int timeout_ms)
+{
+    oih_yamux_stream_t *st = (oih_yamux_stream_t *)io;
+    uint32_t update_delta = 0;
+    uint64_t deadline = 0;
+    int ret;
+
+    if (len == 0) {
+        return 0;
+    }
+    if (timeout_ms >= 0) {
+        deadline = oih_pal_now_ms() + (uint64_t)timeout_ms;
+    }
+
+    oih_mutex_lock(st->mx);
+    for (;;) {
+        if (st->rd_closed) {
+            ret = OIH_ERR;
+            break;
+        }
+        if (st->ring_used > 0) {
+            uint32_t n = st->ring_used < (uint32_t)len ? st->ring_used : (uint32_t)len;
+            uint32_t first = st->ring_size - st->ring_head;
+            if (first > n) {
+                first = n;
+            }
+            memcpy(buf, st->ring + st->ring_head, first);
+            if (n > first) {
+                memcpy((uint8_t *)buf + first, st->ring, n - first);
+            }
+            st->ring_head = (st->ring_head + n) % st->ring_size;
+            st->ring_used -= n;
+            st->consumed += n;
+            /* 延迟补窗：攒够半个窗口再补，减少小帧 */
+            if (!st->dead && !st->reset && !st->recv_fin &&
+                st->consumed >= window_update_threshold(st->sess)) {
+                update_delta = st->consumed;
+                st->consumed = 0;
+                st->recv_window += update_delta;
+            }
+            oih_cond_broadcast(st->cond); /* 唤醒可能在等空间的读线程 */
+            ret = (int)n;
+            break;
+        }
+        if (st->reset || st->dead) {
+            ret = OIH_ERR;
+            break;
+        }
+        if (st->recv_fin) {
+            ret = 0; /* EOF */
+            break;
+        }
+        if (timeout_ms < 0) {
+            oih_cond_wait(st->cond, st->mx);
+        } else {
+            uint64_t now = oih_pal_now_ms();
+            if (now >= deadline) {
+                ret = OIH_TIMEOUT;
+                break;
+            }
+            oih_cond_timedwait(st->cond, st->mx, (uint32_t)(deadline - now));
+        }
+    }
+    oih_mutex_unlock(st->mx);
+
+    if (update_delta > 0) {
+        ctl_push(st->sess, YX_TYPE_WINDOW, 0, st->id, update_delta);
+    }
+    return ret;
+}
+
+static int yx_stream_write(oih_stream_t *io, const void *buf, size_t len)
+{
+    oih_yamux_stream_t *st = (oih_yamux_stream_t *)io;
+    oih_yamux_t *s = st->sess;
+    size_t sent = 0;
+
+    while (sent < len) {
+        uint32_t take;
+        bool need_fin = false;
+        uint64_t deadline = 0;
+        int rc;
+
+        if (io->write_timeout_ms > 0) {
+            deadline = oih_pal_now_ms() + (uint64_t)io->write_timeout_ms;
+        }
+        oih_mutex_lock(st->mx);
+        for (;;) {
+            if (st->fin_requested || st->reset || st->dead) {
+                oih_mutex_unlock(st->mx);
+                return OIH_ERR;
+            }
+            if (st->send_window > 0) {
+                break;
+            }
+            if (io->write_timeout_ms > 0) {
+                uint64_t now = oih_pal_now_ms();
+                if (now >= deadline) {
+                    oih_mutex_unlock(st->mx);
+                    OIH_LOGW(TAG, "stream %lu write stalled (no window update)", (unsigned long)st->id);
+                    return OIH_ERR;
+                }
+                oih_cond_timedwait(st->cond, st->mx, (uint32_t)(deadline - now));
+            } else {
+                oih_cond_wait(st->cond, st->mx);
+            }
+        }
+        take = (len - sent) > (size_t)st->send_window ? st->send_window : (uint32_t)(len - sent);
+        if (take > s->cfg.max_frame_payload) {
+            take = s->cfg.max_frame_payload;
+        }
+        st->send_window -= take;
+        st->writers++;
+        oih_mutex_unlock(st->mx);
+
+        rc = send_data(s, st->id, (const uint8_t *)buf + sent, take);
+
+        /* close 可能在写数据帧期间到来：FIN 必须排在最后一个数据帧之后 */
+        oih_mutex_lock(st->mx);
+        st->writers--;
+        if (st->fin_requested && st->writers == 0 && !st->fin_queued && !st->reset && !st->dead) {
+            st->fin_queued = true;
+            need_fin = true;
+        }
+        oih_mutex_unlock(st->mx);
+        if (need_fin) {
+            ctl_push(s, YX_TYPE_WINDOW, YX_FLAG_FIN, st->id, 0);
+        }
+        if (rc != 0) {
+            return OIH_ERR;
+        }
+        sent += take;
+    }
+    return (int)len;
+}
+
+static void yx_stream_close(oih_stream_t *io)
+{
+    oih_yamux_stream_t *st = (oih_yamux_stream_t *)io;
+    bool need_fin = false;
+
+    oih_mutex_lock(st->mx);
+    st->rd_closed = true;
+    if (!st->fin_requested) {
+        st->fin_requested = true;
+        if (st->writers == 0 && !st->reset && !st->dead) {
+            st->fin_queued = true;
+            need_fin = true;
+        }
+    }
+    oih_cond_broadcast(st->cond);
+    oih_mutex_unlock(st->mx);
+
+    if (need_fin) {
+        ctl_push(st->sess, YX_TYPE_WINDOW, YX_FLAG_FIN, st->id, 0);
+    }
+}
+
+static void stream_free(oih_yamux_stream_t *st)
+{
+    if (st->mx) {
+        oih_mutex_free(st->mx);
+    }
+    if (st->cond) {
+        oih_cond_free(st->cond);
+    }
+    free(st->ring);
+    free(st);
+}
+
+/* 调用者持 s->mx */
+static void table_remove_locked(oih_yamux_t *s, oih_yamux_stream_t *st)
+{
+    uint32_t i;
+    for (i = 0; i < s->n_streams; i++) {
+        if (s->streams[i] == st) {
+            s->streams[i] = s->streams[s->n_streams - 1];
+            s->n_streams--;
+            return;
+        }
+    }
+}
+
+static void yx_stream_destroy(oih_stream_t *io)
+{
+    oih_yamux_stream_t *st = (oih_yamux_stream_t *)io;
+    oih_yamux_t *s = st->sess;
+
+    yx_stream_close(io);
+
+    /* 标记应用弃用，并唤醒可能阻塞在本流上的读线程 */
+    oih_mutex_lock(st->mx);
+    st->app_closed = true;
+    oih_cond_broadcast(st->cond);
+    oih_mutex_unlock(st->mx);
+
+    /* 等读线程脱手后从表中摘除并释放 */
+    oih_mutex_lock(s->mx);
+    while (st->in_reader) {
+        oih_cond_wait(s->cond, s->mx);
+    }
+    table_remove_locked(s, st);
+    oih_cond_broadcast(s->cond);
+    oih_mutex_unlock(s->mx);
+
+    stream_free(st);
+}
+
+uint32_t oih_yamux_stream_id(const oih_yamux_stream_t *st)
+{
+    return st->id;
+}
+
+/* ---------------- 流的创建与查找 ---------------- */
+
+/* 调用者持 s->mx */
+static oih_yamux_stream_t *find_stream_locked(oih_yamux_t *s, uint32_t sid)
+{
+    uint32_t i;
+    for (i = 0; i < s->n_streams; i++) {
+        if (s->streams[i]->id == sid) {
+            return s->streams[i];
+        }
+    }
+    return NULL;
+}
+
+static oih_yamux_stream_t *stream_new(oih_yamux_t *s, uint32_t sid)
+{
+    oih_yamux_stream_t *st = (oih_yamux_stream_t *)calloc(1, sizeof(*st));
+    if (!st) {
+        return NULL;
+    }
+    st->ring_size = s->cfg.stream_buf_init;
+    st->ring = (uint8_t *)malloc(st->ring_size);
+    st->mx = oih_mutex_new();
+    st->cond = oih_cond_new();
+    if (!st->ring || !st->mx || !st->cond) {
+        stream_free(st);
+        return NULL;
+    }
+    st->base.read = yx_stream_read;
+    st->base.write = yx_stream_write;
+    st->base.close = yx_stream_close;
+    st->base.destroy = yx_stream_destroy;
+    st->base.write_timeout_ms = 0;
+    st->sess = s;
+    st->id = sid;
+    st->recv_window = OIH_YAMUX_WINDOW;
+    st->send_window = OIH_YAMUX_WINDOW;
+    return st;
+}
+
+/* 调用者持 s->mx。把流加入流表（必要时扩容）。 */
+static bool table_add_locked(oih_yamux_t *s, oih_yamux_stream_t *st)
+{
+    if (s->n_streams == s->cap_streams) {
+        uint32_t ncap = s->cap_streams ? s->cap_streams * 2 : 8;
+        oih_yamux_stream_t **n;
+        if (ncap > s->cfg.max_streams) {
+            ncap = s->cfg.max_streams;
+        }
+        if (ncap <= s->cap_streams) {
+            return false;
+        }
+        n = (oih_yamux_stream_t **)realloc(s->streams, (size_t)ncap * sizeof(*n));
+        if (!n) {
+            return false;
+        }
+        s->streams = n;
+        s->cap_streams = ncap;
+    }
+    s->streams[s->n_streams++] = st;
+    return true;
+}
+
+/* 收到 SYN：建流入表进 accept 队列（ACK 在 accept 时发出）；容量不足回 RST。
+ * 成功时返回已置 in_reader 的新流；*rc 给出帧处理结果。 */
+static oih_yamux_stream_t *handle_syn(oih_yamux_t *s, uint32_t sid, int *rc)
+{
+    oih_yamux_stream_t *st = NULL;
+    bool overflow = false;
+
+    *rc = YX_FRAME_OK;
+    oih_mutex_lock(s->mx);
+    if ((sid & 1u) == (s->cfg.client ? 1u : 0u)) {
+        /* 对端发起的流 ID 奇偶性必须与本端相反（否则两端是同一角色） */
+        OIH_LOGE(TAG, "both endpoints use the same role (stream %lu)", (unsigned long)sid);
+        *rc = YX_FRAME_PROTO;
+    } else if (find_stream_locked(s, sid)) {
+        OIH_LOGE(TAG, "duplicate stream %lu", (unsigned long)sid);
+        *rc = YX_FRAME_PROTO;
+    } else if (s->closing || s->goaway_sent || s->n_streams >= s->cfg.max_streams ||
+               s->acceptq_len >= s->cfg.accept_backlog) {
+        OIH_LOGW(TAG, "reject stream %lu (busy or closing)", (unsigned long)sid);
+        overflow = !ctl_push_locked(s, YX_TYPE_WINDOW, YX_FLAG_RST, sid, 0);
+    } else {
+        st = stream_new(s, sid);
+        if (!st || !table_add_locked(s, st)) {
+            if (st) {
+                stream_free(st);
+                st = NULL;
+            }
+            overflow = !ctl_push_locked(s, YX_TYPE_WINDOW, YX_FLAG_RST, sid, 0);
+        } else {
+            /* 在同一临界区内标记 in_reader，防止 accept→destroy 抢在读线程
+             * 处理完本帧之前释放流 */
+            st->in_reader = true;
+            s->acceptq[s->acceptq_len++] = st;
+            oih_cond_broadcast(s->cond);
+        }
+    }
+    oih_mutex_unlock(s->mx);
+    if (overflow) {
+        *rc = YX_FRAME_IOERR;
+    }
+    return st;
+}
+
+/* 读线程进入/退出某流的标记（确保 destroy 与读线程不竞争释放） */
+static oih_yamux_stream_t *reader_acquire(oih_yamux_t *s, uint32_t sid)
+{
+    oih_yamux_stream_t *st;
+    oih_mutex_lock(s->mx);
+    st = find_stream_locked(s, sid);
+    if (st) {
+        st->in_reader = true;
+    }
+    oih_mutex_unlock(s->mx);
+    return st;
+}
+
+static void reader_release(oih_yamux_t *s, oih_yamux_stream_t *st)
+{
+    oih_mutex_lock(s->mx);
+    st->in_reader = false;
+    oih_cond_broadcast(s->cond);
+    oih_mutex_unlock(s->mx);
+}
+
+/* ---------------- 读线程：带缓冲的底层读取 ---------------- */
+
+/* 读至少 1 字节、至多 max 字节到 dst。返回读到的字节数，<=0 表示连接结束。 */
+static int rd_some(oih_yamux_t *s, uint8_t *dst, uint32_t max)
+{
+    int n;
+    if (s->rx_len == 0) {
+        if (max >= s->cfg.read_buf) {
+            return s->conn->read(s->conn, dst, max, -1); /* 大块直接读入目标 */
+        }
+        n = s->conn->read(s->conn, s->rxbuf, s->cfg.read_buf, -1);
+        if (n <= 0) {
+            return n;
+        }
+        s->rx_off = 0;
+        s->rx_len = (uint32_t)n;
+    }
+    n = (int)(s->rx_len < max ? s->rx_len : max);
+    memcpy(dst, s->rxbuf + s->rx_off, (size_t)n);
+    s->rx_off += (uint32_t)n;
+    s->rx_len -= (uint32_t)n;
+    return n;
+}
+
+static int rd_full(oih_yamux_t *s, uint8_t *dst, uint32_t len)
+{
+    while (len > 0) {
+        int n = rd_some(s, dst, len);
+        if (n <= 0) {
+            return -1;
+        }
+        dst += n;
+        len -= (uint32_t)n;
+    }
+    return 0;
+}
+
+/* 丢弃 len 字节帧体 */
+static int discard_body(oih_yamux_t *s, uint32_t len)
+{
+    uint8_t tmp[256];
+    while (len > 0) {
+        uint32_t chunk = len < sizeof(tmp) ? len : (uint32_t)sizeof(tmp);
+        int n = rd_some(s, tmp, chunk);
+        if (n <= 0) {
+            return YX_FRAME_IOERR;
+        }
+        len -= (uint32_t)n;
+    }
+    return YX_FRAME_OK;
+}
+
+/* 调用者持 st->mx。返回环形缓冲的空闲字节数；已满时尝试扩容以容纳 want 字节。 */
+static uint32_t ring_space_locked(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_t want)
+{
+    uint32_t used = st->ring_used + st->ring_pending;
+    uint32_t nsize, first;
+    uint8_t *n;
+
+    if (used < st->ring_size) {
+        return st->ring_size - used;
+    }
+    if (st->ring_size >= s->cfg.stream_buf_max) {
+        return 0;
+    }
+    nsize = st->ring_size * 2;
+    while (nsize < used + want && nsize < s->cfg.stream_buf_max) {
+        nsize *= 2;
+    }
+    if (nsize > s->cfg.stream_buf_max) {
+        nsize = s->cfg.stream_buf_max;
+    }
+    n = (uint8_t *)malloc(nsize);
+    if (!n) {
+        return 0;
+    }
+    first = st->ring_size - st->ring_head;
+    if (first > used) {
+        first = used;
+    }
+    memcpy(n, st->ring + st->ring_head, first);
+    memcpy(n + first, st->ring, used - first);
+    free(st->ring);
+    st->ring = n;
+    st->ring_size = nsize;
+    st->ring_head = 0;
+    return nsize - used;
+}
+
+/* 调用者持 st->mx */
+static void ring_commit_locked(oih_yamux_stream_t *st)
+{
+    if (st->ring_pending > 0) {
+        st->ring_used += st->ring_pending;
+        st->ring_pending = 0;
+        oih_cond_broadcast(st->cond);
+    }
+}
+
+/* 把 len 字节帧体搬进流的接收缓冲。默认配置下缓冲上限等于窗口，这里不会等待；
+ * 上限小于窗口时缓冲满了要等应用消费（超时则 RST 该流，避免拖死整个会话）。 */
+static int pump_body_into_stream(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_t len)
+{
+    while (len > 0) {
+        uint32_t space = 0, tail, contig, chunk;
+        uint8_t *dst;
+        bool drop = false, stalled = false;
+        uint64_t deadline = 0;
+        int n;
+
+        oih_mutex_lock(st->mx);
+        for (;;) {
+            if (st->app_closed || st->rd_closed || st->reset || st->dead) {
+                drop = true;
+                break;
+            }
+            space = ring_space_locked(s, st, len);
+            if (space > 0) {
+                break;
+            }
+            /* 缓冲已满且不能再扩：先把已收到的部分交给应用，再等它消费 */
+            ring_commit_locked(st);
+            if (s->cfg.reader_stall_timeout_ms == 0) {
+                oih_cond_wait(st->cond, st->mx);
+            } else {
+                uint64_t now = oih_pal_now_ms();
+                if (deadline == 0) {
+                    deadline = now + s->cfg.reader_stall_timeout_ms;
+                }
+                if (now >= deadline) {
+                    stalled = true;
+                    break;
+                }
+                oih_cond_timedwait(st->cond, st->mx, (uint32_t)(deadline - now));
+            }
+        }
+        if (stalled) {
+            st->reset = true;
+            st->ring_pending = 0;
+            oih_cond_broadcast(st->cond);
+        }
+        if (drop || stalled) {
+            st->ring_pending = 0;
+            oih_mutex_unlock(st->mx);
+            if (stalled) {
+                OIH_LOGW(TAG, "stream %lu: receive buffer full for too long, resetting", (unsigned long)st->id);
+                ctl_push(s, YX_TYPE_WINDOW, YX_FLAG_RST, st->id, 0);
+            }
+            return discard_body(s, len);
+        }
+        tail = (st->ring_head + st->ring_used + st->ring_pending) % st->ring_size;
+        contig = st->ring_size - tail;
+        chunk = len;
+        if (chunk > space) {
+            chunk = space;
+        }
+        if (chunk > contig) {
+            chunk = contig;
+        }
+        dst = st->ring + tail;
+        oih_mutex_unlock(st->mx);
+
+        /* 不持锁读底层连接：缓冲只由本线程扩容/写入，应用只移动读游标 */
+        n = rd_some(s, dst, chunk);
+        if (n <= 0) {
+            return YX_FRAME_IOERR;
+        }
+
+        oih_mutex_lock(st->mx);
+        st->ring_pending += (uint32_t)n;
+        len -= (uint32_t)n;
+        if (len == 0) {
+            ring_commit_locked(st);
+        }
+        oih_mutex_unlock(st->mx);
+    }
+    return YX_FRAME_OK;
+}
+
+static void stream_mark(oih_yamux_stream_t *st, bool fin, bool rst)
+{
+    oih_mutex_lock(st->mx);
+    if (fin) {
+        st->recv_fin = true;
+    }
+    if (rst) {
+        st->reset = true;
+    }
+    oih_cond_broadcast(st->cond);
+    oih_mutex_unlock(st->mx);
+}
+
+/* ---------------- 读线程主循环 ---------------- */
+
+static int process_frame(oih_yamux_t *s, const uint8_t *hdr)
+{
+    uint8_t type = hdr[1];
+    uint16_t flags = oih_get_be16(hdr + 2);
+    uint32_t sid = oih_get_be32(hdr + 4);
+    uint32_t length = oih_get_be32(hdr + 8);
+
+    if (hdr[0] != YX_VERSION) {
+        OIH_LOGE(TAG, "invalid protocol version %d", (int)hdr[0]);
+        return YX_FRAME_PROTO;
+    }
+
+    switch (type) {
+    case YX_TYPE_PING: {
+        bool ok = true;
+        oih_mutex_lock(s->mx);
+        if (flags & YX_FLAG_SYN) {
+            ok = ctl_push_locked(s, YX_TYPE_PING, YX_FLAG_ACK, 0, length);
+        } else if ((flags & YX_FLAG_ACK) && s->ping_out == length) {
+            s->ping_out = 0;
+        }
+        oih_mutex_unlock(s->mx);
+        return ok ? YX_FRAME_OK : YX_FRAME_IOERR;
+    }
+
+    case YX_TYPE_GOAWAY:
+        if (length == OIH_YAMUX_GOAWAY_NORMAL) {
+            OIH_LOGI(TAG, "remote goaway (normal)");
+            oih_mutex_lock(s->mx);
+            s->remote_goaway = true;
+            oih_mutex_unlock(s->mx);
+            return YX_FRAME_OK;
+        }
+        OIH_LOGW(TAG, "remote goaway, code=%lu", (unsigned long)length);
+        return YX_FRAME_IOERR;
+
+    case YX_TYPE_WINDOW:
+    case YX_TYPE_DATA: {
+        oih_yamux_stream_t *st = NULL;
+        int rc = YX_FRAME_OK;
+
+        if (sid == 0) {
+            OIH_LOGE(TAG, "frame type %d on stream 0", (int)type);
+            return YX_FRAME_PROTO;
+        }
+        if (flags & YX_FLAG_SYN) {
+            st = handle_syn(s, sid, &rc); /* 已置 in_reader；被拒绝时为 NULL，按未知流处理 */
+            if (rc != YX_FRAME_OK) {
+                return rc;
+            }
+        } else {
+            st = reader_acquire(s, sid);
+        }
+
+        if (!st) {
+            /* 未知流（已被本端关闭并释放，或被拒绝）：丢弃数据体，忽略其余 */
+            if (type == YX_TYPE_DATA && length > 0) {
+                return discard_body(s, length);
+            }
+            return YX_FRAME_OK;
+        }
+
+        if (type == YX_TYPE_WINDOW) {
+            oih_mutex_lock(st->mx);
+            st->send_window += length;
+            oih_cond_broadcast(st->cond);
+            oih_mutex_unlock(st->mx);
+        } else if (length > 0) {
+            bool overflow;
+            oih_mutex_lock(st->mx);
+            overflow = (length > st->recv_window);
+            if (!overflow) {
+                st->recv_window -= length;
+            }
+            oih_mutex_unlock(st->mx);
+            if (overflow) {
+                OIH_LOGE(TAG, "stream %lu: receive window exceeded", (unsigned long)sid);
+                rc = YX_FRAME_PROTO;
+            } else {
+                rc = pump_body_into_stream(s, st, length);
+            }
+        }
+        if (rc == YX_FRAME_OK && (flags & (YX_FLAG_FIN | YX_FLAG_RST))) {
+            stream_mark(st, (flags & YX_FLAG_FIN) != 0, (flags & YX_FLAG_RST) != 0);
+        }
+        reader_release(s, st);
+        return rc;
+    }
+
+    default:
+        OIH_LOGE(TAG, "invalid frame type %d", (int)type);
+        return YX_FRAME_PROTO;
+    }
+}
+
+/* 调用者持 s->mx：等发送线程把队列写空（最多 ms 毫秒） */
+static void wait_ctl_flushed_locked(oih_yamux_t *s, uint32_t ms)
+{
+    uint64_t deadline = oih_pal_now_ms() + ms;
+    while (!s->failed && (s->ctl_len > 0 || !s->sender_idle)) {
+        uint64_t now = oih_pal_now_ms();
+        if (now >= deadline) {
+            break;
+        }
+        oih_cond_timedwait(s->cond, s->mx, (uint32_t)(deadline - now));
+    }
+}
+
+static void reader_main(void *arg)
+{
+    oih_yamux_t *s = (oih_yamux_t *)arg;
+
+    for (;;) {
+        uint8_t hdr[YX_HDR];
+        int rc;
+
+        if (rd_full(s, hdr, YX_HDR) != 0) {
+            break; /* EOF 或错误 */
+        }
+        oih_mutex_lock(s->mx);
+        s->last_rx = oih_pal_now_ms();
+        oih_mutex_unlock(s->mx);
+
+        rc = process_frame(s, hdr);
+        if (rc == YX_FRAME_PROTO) {
+            /* 协议错误：尽力通知对端后断开 */
+            oih_mutex_lock(s->mx);
+            if (!s->goaway_sent && !s->failed) {
+                s->goaway_sent = true;
+                if (ctl_push_locked(s, YX_TYPE_GOAWAY, 0, 0, OIH_YAMUX_GOAWAY_PROTO_ERR)) {
+                    wait_ctl_flushed_locked(s, YX_SHUTDOWN_FLUSH_MS);
+                }
+            }
+            oih_mutex_unlock(s->mx);
+        }
+        if (rc != YX_FRAME_OK) {
+            break;
+        }
+    }
+    session_fail(s);
+}
+
+/* ---------------- 发送线程：控制帧 + 保活 ---------------- */
+
+static void sender_main(void *arg)
+{
+    oih_yamux_t *s = (oih_yamux_t *)arg;
+    uint8_t batch[YX_CTL_BATCH * YX_HDR];
+    bool keepalive_timeout = false;
+
+    oih_mutex_lock(s->mx);
+    for (;;) {
+        uint32_t n, i, wait_ms = 0;
+        bool timed = false;
+        int rc;
+
+        if (s->failed) {
+            break;
+        }
+        if (s->cfg.keepalive_ms > 0 && !s->closing) {
+            uint64_t now = oih_pal_now_ms();
+            if (s->ping_out != 0) {
+                if (now >= s->ping_deadline) {
+                    keepalive_timeout = true;
+                    break;
+                }
+                wait_ms = (uint32_t)(s->ping_deadline - now);
+            } else {
+                /* 连接空闲（一段时间没有收到任何帧）才发 Ping */
+                uint64_t idle_since = s->last_rx > s->last_ping ? s->last_rx : s->last_ping;
+                uint64_t due = idle_since + s->cfg.keepalive_ms;
+                if (now >= due) {
+                    s->ping_out = ++s->ping_counter;
+                    if (s->ping_out == 0) {
+                        s->ping_out = ++s->ping_counter;
+                    }
+                    s->ping_deadline = now + s->cfg.ping_timeout_ms;
+                    s->last_ping = now;
+                    if (!ctl_push_locked(s, YX_TYPE_PING, YX_FLAG_SYN, 0, s->ping_out)) {
+                        break;
+                    }
+                    continue;
+                }
+                wait_ms = (uint32_t)(due - now);
+            }
+            timed = true;
+        }
+        if (s->ctl_len == 0) {
+            s->sender_idle = true;
+            oih_cond_broadcast(s->cond);
+            if (timed) {
+                oih_cond_timedwait(s->ctl_cond, s->mx, wait_ms);
+            } else {
+                oih_cond_wait(s->ctl_cond, s->mx);
+            }
+            continue;
+        }
+        s->sender_idle = false;
+        n = s->ctl_len < YX_CTL_BATCH ? s->ctl_len : YX_CTL_BATCH;
+        memcpy(batch, s->ctl, (size_t)n * YX_HDR);
+        for (i = 0; i < n; i++) {
+            const uint8_t *h = batch + (size_t)i * YX_HDR;
+            if (h[1] == YX_TYPE_PING && (oih_get_be16(h + 2) & YX_FLAG_ACK) && s->ctl_pongs > 0) {
+                s->ctl_pongs--;
+            }
+        }
+        memmove(s->ctl, s->ctl + (size_t)n * YX_HDR, (size_t)(s->ctl_len - n) * YX_HDR);
+        s->ctl_len -= n;
+        oih_mutex_unlock(s->mx);
+
+        oih_mutex_lock(s->wmx);
+        rc = s->conn->write(s->conn, batch, (size_t)n * YX_HDR);
+        oih_mutex_unlock(s->wmx);
+
+        oih_mutex_lock(s->mx);
+        if (rc != (int)(n * YX_HDR)) {
+            break;
+        }
+    }
+    s->sender_idle = true;
+    oih_cond_broadcast(s->cond);
+    oih_mutex_unlock(s->mx);
+
+    if (keepalive_timeout) {
+        OIH_LOGW(TAG, "keepalive timeout (no ping response)");
+    }
+    session_fail(s);
+}
+
+/* ---------------- 会话生命周期 ---------------- */
+
+static void session_fail(oih_yamux_t *s)
+{
+    uint32_t i;
+
+    oih_mutex_lock(s->mx);
+    if (s->failed) {
+        oih_mutex_unlock(s->mx);
+        return;
+    }
+    s->failed = true;
+    s->closing = true;
+    /* 唤醒全部流上的等待者 */
+    for (i = 0; i < s->n_streams; i++) {
+        oih_yamux_stream_t *st = s->streams[i];
+        oih_mutex_lock(st->mx);
+        st->dead = true;
+        oih_cond_broadcast(st->cond);
+        oih_mutex_unlock(st->mx);
+    }
+    oih_cond_broadcast(s->cond);
+    oih_cond_broadcast(s->ctl_cond);
+    oih_mutex_unlock(s->mx);
+
+    s->conn->close(s->conn);
+}
+
+void oih_yamux_config_init(oih_yamux_config_t *cfg)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->client = false;
+    cfg->max_streams = OIH_YAMUX_MAX_STREAMS;
+    cfg->accept_backlog = OIH_YAMUX_ACCEPT_BACKLOG;
+    cfg->stream_buf_init = OIH_YAMUX_STREAM_BUF_INIT;
+    cfg->stream_buf_max = OIH_YAMUX_STREAM_BUF_MAX;
+    cfg->max_frame_payload = OIH_YAMUX_MAX_FRAME_PAYLOAD;
+    cfg->read_buf = OIH_YAMUX_READ_BUF;
+    cfg->keepalive_ms = OIH_YAMUX_KEEPALIVE_MS;
+    cfg->ping_timeout_ms = OIH_YAMUX_PING_TIMEOUT_MS;
+    cfg->conn_write_timeout_ms = OIH_YAMUX_CONN_WRITE_TIMEOUT_MS;
+    cfg->reader_stall_timeout_ms = OIH_YAMUX_READER_STALL_TIMEOUT_MS;
+    cfg->thread_stack = 0;
+}
+
+static void session_free(oih_yamux_t *s)
+{
+    if (s->mx) {
+        oih_mutex_free(s->mx);
+    }
+    if (s->wmx) {
+        oih_mutex_free(s->wmx);
+    }
+    if (s->cond) {
+        oih_cond_free(s->cond);
+    }
+    if (s->ctl_cond) {
+        oih_cond_free(s->ctl_cond);
+    }
+    free(s->streams);
+    free(s->acceptq);
+    free(s->ctl);
+    free(s->rxbuf);
+    free(s->txbuf);
+    free(s);
+}
+
+oih_yamux_t *oih_yamux_create(oih_stream_t *conn, const oih_yamux_config_t *cfg)
+{
+    oih_yamux_t *s;
+    oih_yamux_config_t c;
+
+    if (!conn) {
+        return NULL;
+    }
+    if (cfg) {
+        c = *cfg;
+    } else {
+        oih_yamux_config_init(&c);
+    }
+    /* 规整配置 */
+    if (c.max_streams == 0 || c.accept_backlog == 0 || c.max_frame_payload == 0) {
+        return NULL;
+    }
+    if (c.stream_buf_max > OIH_YAMUX_WINDOW) {
+        c.stream_buf_max = OIH_YAMUX_WINDOW;
+    }
+    if (c.stream_buf_max < 256) {
+        c.stream_buf_max = 256;
+    }
+    if (c.stream_buf_init < 64) {
+        c.stream_buf_init = 64;
+    }
+    if (c.stream_buf_init > c.stream_buf_max) {
+        c.stream_buf_init = c.stream_buf_max;
+    }
+    if (c.read_buf < 64) {
+        c.read_buf = 64;
+    }
+    if (c.max_frame_payload > OIH_YAMUX_WINDOW) {
+        c.max_frame_payload = OIH_YAMUX_WINDOW;
+    }
+    if (c.ping_timeout_ms == 0) {
+        c.ping_timeout_ms = OIH_YAMUX_PING_TIMEOUT_MS;
+    }
+
+    s = (oih_yamux_t *)calloc(1, sizeof(*s));
+    if (!s) {
+        return NULL;
+    }
+    s->cfg = c;
+    s->conn = conn;
+    s->next_id = c.client ? 1u : 2u;
+    s->sender_idle = true;
+    s->acceptq = (oih_yamux_stream_t **)calloc(c.accept_backlog, sizeof(*s->acceptq));
+    s->rxbuf = (uint8_t *)malloc(c.read_buf);
+    s->txbuf = (uint8_t *)malloc((size_t)YX_HDR + c.max_frame_payload);
+    s->mx = oih_mutex_new();
+    s->wmx = oih_mutex_new();
+    s->cond = oih_cond_new();
+    s->ctl_cond = oih_cond_new();
+    if (!s->acceptq || !s->rxbuf || !s->txbuf || !s->mx || !s->wmx || !s->cond || !s->ctl_cond) {
+        session_free(s);
+        return NULL;
+    }
+    s->last_rx = oih_pal_now_ms();
+    s->last_ping = s->last_rx;
+    conn->write_timeout_ms = (int)c.conn_write_timeout_ms;
+
+    s->sender = oih_thread_create(sender_main, s, c.thread_stack);
+    if (!s->sender) {
+        session_free(s);
+        return NULL;
+    }
+    s->reader = oih_thread_create(reader_main, s, c.thread_stack);
+    if (!s->reader) {
+        /* 让发送线程退出；conn 仍归调用者，所以不能在这里关闭它 */
+        oih_mutex_lock(s->mx);
+        s->failed = true;
+        s->closing = true;
+        oih_cond_broadcast(s->ctl_cond);
+        oih_mutex_unlock(s->mx);
+        oih_thread_join(s->sender);
+        session_free(s);
+        return NULL;
+    }
+    return s;
+}
+
+oih_yamux_stream_t *oih_yamux_accept(oih_yamux_t *s, int timeout_ms)
+{
+    oih_yamux_stream_t *st = NULL;
+    uint64_t deadline = timeout_ms >= 0 ? oih_pal_now_ms() + (uint64_t)timeout_ms : 0;
+    bool overflow = false;
+
+    oih_mutex_lock(s->mx);
+    for (;;) {
+        if (s->acceptq_len > 0) {
+            st = s->acceptq[0];
+            memmove(&s->acceptq[0], &s->acceptq[1], (size_t)(s->acceptq_len - 1) * sizeof(*s->acceptq));
+            s->acceptq_len--;
+            /* 确认新流（窗口增量 0）；go-yamux 据此释放开流方的 SYN 配额 */
+            overflow = !ctl_push_locked(s, YX_TYPE_WINDOW, YX_FLAG_ACK, st->id, 0);
+            break;
+        }
+        if (s->closing) {
+            break;
+        }
+        if (timeout_ms < 0) {
+            oih_cond_wait(s->cond, s->mx);
+        } else {
+            uint64_t now = oih_pal_now_ms();
+            if (now >= deadline) {
+                break;
+            }
+            oih_cond_timedwait(s->cond, s->mx, (uint32_t)(deadline - now));
+        }
+    }
+    oih_mutex_unlock(s->mx);
+    if (overflow) {
+        session_fail(s);
+    }
+    return st;
+}
+
+oih_yamux_stream_t *oih_yamux_open(oih_yamux_t *s)
+{
+    oih_yamux_stream_t *st = NULL;
+    uint8_t hdr[YX_HDR];
+    int rc;
+
+    oih_mutex_lock(s->mx);
+    if (!s->closing && !s->remote_goaway && !s->goaway_sent && s->n_streams < s->cfg.max_streams &&
+        s->next_id < 0xFFFFFFFEu) {
+        st = stream_new(s, s->next_id);
+        if (st && !table_add_locked(s, st)) {
+            stream_free(st);
+            st = NULL;
+        }
+        if (st) {
+            s->next_id += 2;
+        }
+    }
+    oih_mutex_unlock(s->mx);
+    if (!st) {
+        return NULL;
+    }
+    /* SYN 必须先于该流的任何数据帧到达对端。数据帧由写线程直接写出，而发送队列是异步的，
+     * 所以 SYN 不走队列，在这里同步写出（开流的是应用线程，短暂阻塞没有问题）。 */
+    encode_hdr(hdr, YX_TYPE_WINDOW, YX_FLAG_SYN, st->id, 0);
+    oih_mutex_lock(s->wmx);
+    rc = s->conn->write(s->conn, hdr, YX_HDR);
+    oih_mutex_unlock(s->wmx);
+    if (rc != YX_HDR) {
+        session_fail(s); /* 流已被标记为失效，由调用者照常 destroy */
+    }
+    return st;
+}
+
+bool oih_yamux_is_closed(oih_yamux_t *s)
+{
+    bool c;
+    oih_mutex_lock(s->mx);
+    c = s->closing;
+    oih_mutex_unlock(s->mx);
+    return c;
+}
+
+uint32_t oih_yamux_num_streams(oih_yamux_t *s)
+{
+    uint32_t n;
+    oih_mutex_lock(s->mx);
+    n = s->n_streams;
+    oih_mutex_unlock(s->mx);
+    return n;
+}
+
+void oih_yamux_shutdown(oih_yamux_t *s)
+{
+    oih_mutex_lock(s->mx);
+    s->closing = true;
+    oih_cond_broadcast(s->cond);
+    if (!s->failed && !s->goaway_sent) {
+        s->goaway_sent = true;
+        if (ctl_push_locked(s, YX_TYPE_GOAWAY, 0, 0, OIH_YAMUX_GOAWAY_NORMAL)) {
+            wait_ctl_flushed_locked(s, YX_SHUTDOWN_FLUSH_MS);
+        }
+    }
+    oih_mutex_unlock(s->mx);
+    session_fail(s);
+}
+
+void oih_yamux_destroy(oih_yamux_t *s)
+{
+    oih_yamux_shutdown(s);
+    oih_thread_join(s->reader);
+    oih_thread_join(s->sender);
+
+    oih_mutex_lock(s->mx);
+    /* 释放尚未被 accept 的流（应用从未拿到所有权） */
+    while (s->acceptq_len > 0) {
+        oih_yamux_stream_t *st = s->acceptq[--s->acceptq_len];
+        table_remove_locked(s, st);
+        stream_free(st);
+    }
+    /* 等应用把已拿到的流全部 destroy */
+    while (s->n_streams > 0) {
+        oih_cond_wait(s->cond, s->mx);
+    }
+    oih_mutex_unlock(s->mx);
+
+    s->conn->destroy(s->conn);
+    session_free(s);
+}

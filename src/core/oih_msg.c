@@ -1,0 +1,245 @@
+#include "oih/oih_msg.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "oih/oih_util.h"
+
+/* 协议类型表（libs/utils/models/msg.go 的 Types），未知类型视为协议错误 */
+static const char *const k_types[] = {
+    OIH_MT_GATEWAY_LOGIN,        OIH_MT_GATEWAY_WORK_CONN,     OIH_MT_OPENIOTHUB_LOGIN,
+    OIH_MT_CONNECT_TCP,          OIH_MT_CONNECT_STCP,          OIH_MT_CONNECT_UDP,
+    OIH_MT_CONNECT_WS,           OIH_MT_CONNECT_WSS,           OIH_MT_CONNECT_SERIAL,
+    OIH_MT_CONNECT_SSH,          OIH_MT_NEW_SUB_SESSION,       OIH_MT_REMOTE_NET_INFO,
+    OIH_MT_REQ_P2P_AS_SERVER,    OIH_MT_REQ_P2P_AS_CLIENT,     OIH_MT_CHECK_STATUS_REQUEST,
+    OIH_MT_CHECK_STATUS_RESPONSE, OIH_MT_NEW_SERVICE,          OIH_MT_REQUEST_NEW_WORK_CONN,
+    OIH_MT_GET_MY_UDP_ADDR,      OIH_MT_UDP_ADDR,              OIH_MT_PING,
+    OIH_MT_PONG,                 OIH_MT_OK,                    OIH_MT_ERROR,
+    OIH_MT_JSON_RESPONSE,        OIH_MT_DELETE_GATEWAY_JWT,
+};
+
+bool oih_msg_type_known(const char *type)
+{
+    size_t i;
+    for (i = 0; i < sizeof(k_types) / sizeof(k_types[0]); i++) {
+        if (strcmp(type, k_types[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int remaining_ms(int timeout_ms, uint64_t deadline)
+{
+    uint64_t now;
+    if (timeout_ms < 0) {
+        return -1;
+    }
+    now = oih_pal_now_ms();
+    return now >= deadline ? 0 : (int)(deadline - now);
+}
+
+/* 读一个 msgio 帧到 malloc 缓冲（追加 '\0' 方便当字符串用） */
+static int read_frame(oih_stream_t *s, uint32_t max_len, uint8_t **out, uint32_t *out_len, int timeout_ms,
+                      uint64_t deadline)
+{
+    uint8_t hdr[4];
+    uint32_t len;
+    uint8_t *buf;
+    int rc = oih_stream_read_full(s, hdr, 4, remaining_ms(timeout_ms, deadline));
+
+    if (rc != 0) {
+        return rc;
+    }
+    len = oih_get_be32(hdr);
+    if (len > max_len) {
+        return OIH_ERR;
+    }
+    buf = (uint8_t *)malloc((size_t)len + 1);
+    if (!buf) {
+        return OIH_ERR;
+    }
+    if (len > 0) {
+        rc = oih_stream_read_full(s, buf, len, remaining_ms(timeout_ms, deadline));
+        if (rc != 0) {
+            free(buf);
+            return rc;
+        }
+    }
+    buf[len] = '\0';
+    *out = buf;
+    *out_len = len;
+    return OIH_OK;
+}
+
+int oih_msg_read(oih_stream_t *s, oih_msg_t *out, int timeout_ms)
+{
+    uint8_t *tbuf = NULL, *jbuf = NULL;
+    uint32_t tlen = 0, jlen = 0;
+    uint64_t deadline = timeout_ms >= 0 ? oih_pal_now_ms() + (uint64_t)timeout_ms : 0;
+    int rc;
+
+    memset(out, 0, sizeof(*out));
+    rc = read_frame(s, OIH_MSG_MAX_TYPE, &tbuf, &tlen, timeout_ms, deadline);
+    if (rc != 0) {
+        return rc;
+    }
+    if (tlen == 0 || memchr(tbuf, '\0', tlen) != NULL || !oih_msg_type_known((const char *)tbuf)) {
+        free(tbuf);
+        return OIH_ERR;
+    }
+    memcpy(out->type, tbuf, tlen + 1);
+    free(tbuf);
+
+    rc = read_frame(s, OIH_MSG_MAX_FRAME, &jbuf, &jlen, timeout_ms, deadline);
+    if (rc != 0) {
+        return rc;
+    }
+    out->json = cJSON_ParseWithLength((const char *)jbuf, (size_t)jlen + 1);
+    free(jbuf);
+    if (!out->json) {
+        return OIH_ERR;
+    }
+    return OIH_OK;
+}
+
+int oih_msg_write(oih_stream_t *s, const char *type, const cJSON *json)
+{
+    char *body = NULL;
+    const char *jstr;
+    size_t tlen, jlen, total;
+    uint8_t *buf;
+    int n;
+
+    if (json) {
+        body = cJSON_PrintUnformatted(json);
+        if (!body) {
+            return OIH_ERR;
+        }
+    }
+    jstr = body ? body : "{}";
+    tlen = strlen(type);
+    jlen = strlen(jstr);
+
+    /* 两帧拼一个缓冲一次写出，保证消息在流上的原子性 */
+    total = 4 + tlen + 4 + jlen;
+    buf = (uint8_t *)malloc(total);
+    if (!buf) {
+        free(body);
+        return OIH_ERR;
+    }
+    oih_put_be32(buf, (uint32_t)tlen);
+    memcpy(buf + 4, type, tlen);
+    oih_put_be32(buf + 4 + tlen, (uint32_t)jlen);
+    memcpy(buf + 4 + tlen + 4, jstr, jlen);
+    free(body);
+
+    n = oih_stream_write(s, buf, total);
+    free(buf);
+    return (n == (int)total) ? OIH_OK : OIH_ERR;
+}
+
+void oih_msg_free(oih_msg_t *m)
+{
+    if (m->json) {
+        cJSON_Delete(m->json);
+        m->json = NULL;
+    }
+}
+
+const char *oih_json_str(const cJSON *o, const char *key, const char *dflt)
+{
+    const cJSON *it = cJSON_GetObjectItem(o, key);
+    return (cJSON_IsString(it) && it->valuestring) ? it->valuestring : dflt;
+}
+
+int oih_json_int(const cJSON *o, const char *key, int dflt)
+{
+    const cJSON *it = cJSON_GetObjectItem(o, key);
+    double d;
+    if (!cJSON_IsNumber(it)) {
+        return dflt;
+    }
+    d = it->valuedouble;
+    if (!(d >= -2147483648.0 && d <= 2147483647.0)) {
+        return dflt;
+    }
+    return (int)d;
+}
+
+const char *oih_msg_str(const oih_msg_t *m, const char *key, const char *dflt)
+{
+    return oih_json_str(m->json, key, dflt);
+}
+
+int oih_msg_int(const oih_msg_t *m, const char *key, int dflt)
+{
+    return oih_json_int(m->json, key, dflt);
+}
+
+bool oih_msg_bool(const oih_msg_t *m, const char *key, bool dflt)
+{
+    const cJSON *it = cJSON_GetObjectItem(m->json, key);
+    if (cJSON_IsBool(it)) {
+        return cJSON_IsTrue(it) ? true : false;
+    }
+    return dflt;
+}
+
+int oih_msg_write_json_response(oih_stream_t *s, int code, const char *msg, const char *result)
+{
+    cJSON *o = cJSON_CreateObject();
+    int rc;
+    if (!o) {
+        return OIH_ERR;
+    }
+    cJSON_AddNumberToObject(o, "Code", code);
+    cJSON_AddStringToObject(o, "Msg", msg ? msg : "");
+    cJSON_AddStringToObject(o, "Result", result ? result : "");
+    rc = oih_msg_write(s, OIH_MT_JSON_RESPONSE, o);
+    cJSON_Delete(o);
+    return rc;
+}
+
+int oih_msg_write_check_status(oih_stream_t *s, int code, const char *message)
+{
+    cJSON *o = cJSON_CreateObject();
+    int rc;
+    if (!o) {
+        return OIH_ERR;
+    }
+    cJSON_AddNumberToObject(o, "Code", code);
+    cJSON_AddStringToObject(o, "Message", message ? message : "");
+    rc = oih_msg_write(s, OIH_MT_CHECK_STATUS_RESPONSE, o);
+    cJSON_Delete(o);
+    return rc;
+}
+
+int oih_msg_write_error(oih_stream_t *s, int code, const char *message)
+{
+    cJSON *o = cJSON_CreateObject();
+    int rc;
+    if (!o) {
+        return OIH_ERR;
+    }
+    cJSON_AddNumberToObject(o, "Code", code);
+    cJSON_AddStringToObject(o, "Message", message ? message : "");
+    rc = oih_msg_write(s, OIH_MT_ERROR, o);
+    cJSON_Delete(o);
+    return rc;
+}
+
+int oih_msg_write_udp_addr(oih_stream_t *s, const char *ip, int port)
+{
+    cJSON *o = cJSON_CreateObject();
+    int rc;
+    if (!o) {
+        return OIH_ERR;
+    }
+    cJSON_AddStringToObject(o, "IP", ip ? ip : "");
+    cJSON_AddNumberToObject(o, "Port", port);
+    cJSON_AddStringToObject(o, "Zone", "");
+    rc = oih_msg_write(s, OIH_MT_UDP_ADDR, o);
+    cJSON_Delete(o);
+    return rc;
+}

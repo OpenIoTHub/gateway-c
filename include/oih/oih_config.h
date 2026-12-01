@@ -1,0 +1,129 @@
+/*
+ * 编译期默认值。所有项都可以在编译命令行用 -D 覆盖，也可以在运行期通过
+ * oih_gateway_config_t / oih_yamux_config_t / oih_kcp_config_t 逐项调整。
+ *
+ * 默认值面向桌面/路由器（内存充裕）；"ESP32 建议"一栏给出受限设备的参考取值。
+ */
+#ifndef OIH_CONFIG_H
+#define OIH_CONFIG_H
+
+/* ---- 版本 ---- */
+#ifndef OIH_GATEWAY_VERSION
+#define OIH_GATEWAY_VERSION "0.1.0"
+#endif
+
+/* ---- 控制消息 ---- */
+/* 单个 msgio 帧上限（Go 端 8 MiB）。                          ESP32 建议 8192 */
+#ifndef OIH_MSG_MAX_FRAME
+#define OIH_MSG_MAX_FRAME (1024 * 1024)
+#endif
+
+/* ---- yamux ---- */
+/* 单会话并发流上限，超出的 SYN 回 RST。                        ESP32 建议 8 */
+#ifndef OIH_YAMUX_MAX_STREAMS
+#define OIH_YAMUX_MAX_STREAMS 1024
+#endif
+/* 未被 accept 的新流排队上限（go-yamux 为 256）。               ESP32 建议 8 */
+#ifndef OIH_YAMUX_ACCEPT_BACKLOG
+#define OIH_YAMUX_ACCEPT_BACKLOG 256
+#endif
+/* 每流接收缓冲初始大小（按需倍增）。                            ESP32 建议 2048 */
+#ifndef OIH_YAMUX_STREAM_BUF_INIT
+#define OIH_YAMUX_STREAM_BUF_INIT 4096
+#endif
+/* 每流接收缓冲上限。等于 yamux 窗口（256 KiB）时读线程永不被慢应用阻塞；
+ * 小于窗口时省内存，但慢流会队头阻塞整个会话（见 reader_stall_timeout）。
+ *                                                              ESP32 建议 16384 */
+#ifndef OIH_YAMUX_STREAM_BUF_MAX
+#define OIH_YAMUX_STREAM_BUF_MAX (256 * 1024)
+#endif
+/* 发送数据帧的负载上限（go-yamux 为 64 KiB）。                  ESP32 建议 2048 */
+#ifndef OIH_YAMUX_MAX_FRAME_PAYLOAD
+#define OIH_YAMUX_MAX_FRAME_PAYLOAD (16 * 1024)
+#endif
+/* 会话读缓冲（合并小帧的系统调用）。                            ESP32 建议 512 */
+#ifndef OIH_YAMUX_READ_BUF
+#define OIH_YAMUX_READ_BUF 4096
+#endif
+#ifndef OIH_YAMUX_KEEPALIVE_MS
+#define OIH_YAMUX_KEEPALIVE_MS 30000
+#endif
+#ifndef OIH_YAMUX_PING_TIMEOUT_MS
+#define OIH_YAMUX_PING_TIMEOUT_MS 10000
+#endif
+/* 底层连接写停滞超时（go-yamux ConnectionWriteTimeout 为 10s，这里放宽）。 */
+#ifndef OIH_YAMUX_CONN_WRITE_TIMEOUT_MS
+#define OIH_YAMUX_CONN_WRITE_TIMEOUT_MS 30000
+#endif
+/* 仅当接收缓冲上限小于窗口时生效：读线程等待应用消费的上限，超时后 RST 该流。 */
+#ifndef OIH_YAMUX_READER_STALL_TIMEOUT_MS
+#define OIH_YAMUX_READER_STALL_TIMEOUT_MS 30000
+#endif
+
+/* ---- 网关 ---- */
+/* 登录服务器的拨号超时（Go 端 2s）。 */
+#ifndef OIH_LOGIN_TIMEOUT_MS
+#define OIH_LOGIN_TIMEOUT_MS 5000
+#endif
+/* 内网目标拨号超时（Go 端 30s）。                               ESP32 建议 10000 */
+#ifndef OIH_DIAL_TIMEOUT_MS
+#define OIH_DIAL_TIMEOUT_MS 30000
+#endif
+/* 流上首条控制消息的等待上限（Go 端无上限；0 表示不限）。 */
+#ifndef OIH_FIRST_MSG_TIMEOUT_MS
+#define OIH_FIRST_MSG_TIMEOUT_MS 60000
+#endif
+/* 断线重连：指数退避的下限与上限（Go 版固定每 20s 检查一次）。 */
+#ifndef OIH_RECONNECT_MIN_MS
+#define OIH_RECONNECT_MIN_MS 1000
+#endif
+#ifndef OIH_RECONNECT_MAX_MS
+#define OIH_RECONNECT_MAX_MS 20000
+#endif
+/* 数据泵单方向缓冲（Go 端 96 KiB）。每条转发流占用 2 个。        ESP32 建议 2048 */
+#ifndef OIH_PUMP_BUF
+#define OIH_PUMP_BUF (32 * 1024)
+#endif
+/* UDP 转发的最大报文长度（决定 UDP→流方向的缓冲）。              ESP32 建议 1500 */
+#ifndef OIH_UDP_MAX_DATAGRAM
+#define OIH_UDP_MAX_DATAGRAM 65535
+#endif
+/* 嵌套子会话（NewSubSession）深度上限。                          ESP32 建议 2 */
+#ifndef OIH_MAX_SUBSESSION_DEPTH
+#define OIH_MAX_SUBSESSION_DEPTH 4
+#endif
+/* scanPort 并发拨号数与单端口超时。                              ESP32 建议 2 / 500 */
+#ifndef OIH_SCAN_WORKERS
+#define OIH_SCAN_WORKERS 32
+#endif
+#ifndef OIH_SCAN_TIMEOUT_MS
+#define OIH_SCAN_TIMEOUT_MS 1000
+#endif
+/* mDNSFind 结果条数上限。                                        ESP32 建议 16 */
+#ifndef OIH_MDNS_MAX_RESULTS
+#define OIH_MDNS_MAX_RESULTS 256
+#endif
+
+/* ---- KCP / FEC（P2P） ---- */
+#ifndef OIH_KCP_MTU
+#define OIH_KCP_MTU 1350 /* UDP 负载上限，含 8 字节 FEC 头 */
+#endif
+#ifndef OIH_KCP_SND_WND
+#define OIH_KCP_SND_WND 128
+#endif
+#ifndef OIH_KCP_RCV_WND
+#define OIH_KCP_RCV_WND 256 /* ESP32 建议 128（ikcp 的下限） */
+#endif
+#ifndef OIH_FEC_DATA_SHARDS
+#define OIH_FEC_DATA_SHARDS 10
+#endif
+#ifndef OIH_FEC_PARITY_SHARDS
+#define OIH_FEC_PARITY_SHARDS 3
+#endif
+/* 接收端是否用校验分片恢复丢包（需缓存最近 3×13 个报文，约 58 KiB）。
+ *                                                              ESP32 建议 0 */
+#ifndef OIH_FEC_RECOVER
+#define OIH_FEC_RECOVER 1
+#endif
+
+#endif /* OIH_CONFIG_H */

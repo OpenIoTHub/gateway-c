@@ -1,0 +1,72 @@
+/*
+ * 抽象字节流接口：TCP/UDP 套接字、yamux 流、KCP 会话、TLS、WebSocket、串口统一通过
+ * 本接口读写，使消息层、数据泵与多路复用可以任意叠加。
+ */
+#ifndef OIH_STREAM_H
+#define OIH_STREAM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "oih/oih_pal.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct oih_stream oih_stream_t;
+
+struct oih_stream {
+    /* 读取最多 len 字节：>0 实际读到；0 对端有序关闭（EOF）；OIH_ERR 错误或已关闭；
+     * OIH_TIMEOUT 超时。timeout_ms < 0 表示一直等待。 */
+    int (*read)(oih_stream_t *s, void *buf, size_t len, int timeout_ms);
+    /* 完整写入 len 字节（数据报语义的流为一个报文）。返回 len 或 OIH_ERR。 */
+    int (*write)(oih_stream_t *s, const void *buf, size_t len);
+    /* 关闭：唤醒其他线程中阻塞的读写并让它们失败（幂等，可在任意线程调用，不释放内存）。 */
+    void (*close)(oih_stream_t *s);
+    /* 释放资源（内部先 close）。调用时不得再有其他线程使用该流。 */
+    void (*destroy)(oih_stream_t *s);
+    /* 写停滞超时（毫秒）：写操作在这段时间内没有任何进展则失败；<= 0 表示不限。
+     * 由流的使用者在开始并发使用之前设置。 */
+    int write_timeout_ms;
+};
+
+static inline int oih_stream_read(oih_stream_t *s, void *buf, size_t len, int timeout_ms)
+{
+    return s->read(s, buf, len, timeout_ms);
+}
+static inline int oih_stream_write(oih_stream_t *s, const void *buf, size_t len)
+{
+    return s->write(s, buf, len);
+}
+static inline void oih_stream_close(oih_stream_t *s)
+{
+    s->close(s);
+}
+static inline void oih_stream_destroy(oih_stream_t *s)
+{
+    s->destroy(s);
+}
+
+/* 读满 len 字节。timeout_ms 为整体超时（<0 不限）。
+ * 0 成功；OIH_ERR（含中途 EOF）或 OIH_TIMEOUT 失败。 */
+int oih_stream_read_full(oih_stream_t *s, void *buf, size_t len, int timeout_ms);
+
+/* 基于 PAL 套接字创建流，取得套接字所有权。datagram 非 0 时按数据报语义读写。 */
+oih_stream_t *oih_stream_from_sock(oih_sock_t *sock, int datagram);
+
+/* 解析并连接 host:port（依次尝试解析出的每个地址）。失败返回 NULL，原因写入 err。 */
+oih_stream_t *oih_stream_tcp_dial(const char *host, int port, int timeout_ms, char *err, size_t errcap);
+/* UDP "拨号"：connect 到目标，按数据报语义读写。family 取 OIH_AF_*。 */
+oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family);
+
+/* 双向转发：阻塞直到任一方向结束，然后关闭两侧并等待另一方向退出
+ * （与 Go 的 io.Join 语义一致）。不负责 destroy。
+ * buf_a2b / buf_b2a 为两个方向各自的缓冲大小。 */
+void oih_pump_join(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OIH_STREAM_H */

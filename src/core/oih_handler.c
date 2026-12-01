@@ -1,0 +1,377 @@
+/*
+ * 流分发：读取流上的首条控制消息并按 PROTOCOL §3 处理。
+ * 对应 gateway-go 的 netservice/handle/handle.go 与 netservice/services/connect/conn/ 目录。
+ *
+ * 与 Go 版的差异（有意为之）：
+ *   - 拨号失败、消息不支持等所有出错路径都会关闭流（Go 版在这些路径上泄漏流）；
+ *   - Ping 应答 Pong 之后由网关主动关流；
+ *   - DeleteGatewayJwt 真正删除凭据并回 models.OK。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "oih/oih_log.h"
+#include "oih/oih_net.h"
+#include "oih_internal.h"
+
+static const char *TAG = "handle";
+
+/* 工作连接的连续跳转上限（防止异常服务器让处理线程空转） */
+#define MAX_WORK_CONN_HOPS 4
+#define WORK_CONN_DIAL_TIMEOUT_MS 10000
+
+/* ---------------- 转发 ---------------- */
+
+/* 把流与目标连接对接，结束后释放两者 */
+static void join_and_destroy(oih_gateway_t *gw, oih_stream_t *io, oih_stream_t *target, size_t buf_to_target,
+                             size_t buf_from_target)
+{
+    oih_pump_join(io, target, buf_to_target, buf_from_target, gw->cfg.handler_stack);
+    oih_stream_destroy(target);
+    oih_stream_destroy(io);
+}
+
+static void do_connect_tcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+{
+    char host[256], err[160];
+    int port = oih_msg_int(m, "TargetPort", 0);
+    oih_stream_t *t;
+
+    snprintf(host, sizeof(host), "%s", oih_msg_str(m, "TargetIP", ""));
+    oih_msg_free(m);
+    OIH_LOGI(TAG, "处理TCP连接: %s:%d", host, port);
+    t = oih_stream_tcp_dial(host, port, gw->cfg.dial_timeout_ms, err, sizeof(err));
+    if (!t) {
+        OIH_LOGW(TAG, "TCP连接失败: %s:%d: %s", host, port, err);
+        oih_stream_destroy(io); /* 拨号失败必须关流，让访问端立即得到 EOF */
+        return;
+    }
+    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
+}
+
+static void do_connect_stcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+{
+    char host[256], err[200];
+    int port = oih_msg_int(m, "TargetPort", 0);
+    oih_stream_t *t;
+
+    snprintf(host, sizeof(host), "%s", oih_msg_str(m, "TargetIP", ""));
+    oih_msg_free(m);
+    OIH_LOGI(TAG, "处理STCP连接: %s:%d", host, port);
+    t = oih_tls_dial(host, port, gw->cfg.dial_timeout_ms, err, sizeof(err));
+    if (!t) {
+        OIH_LOGW(TAG, "STCP连接失败: %s:%d: %s", host, port, err);
+        oih_stream_destroy(io);
+        return;
+    }
+    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
+}
+
+static void do_connect_udp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+{
+    char host[256];
+    int port = oih_msg_int(m, "TargetPort", 0);
+    oih_stream_t *t;
+
+    snprintf(host, sizeof(host), "%s", oih_msg_str(m, "TargetIP", ""));
+    oih_msg_free(m);
+    OIH_LOGI(TAG, "处理UDP连接: %s:%d", host, port);
+    t = oih_stream_udp_dial(host, port, OIH_AF_INET); /* 与 Go 版一致用 udp4 */
+    if (!t) {
+        OIH_LOGW(TAG, "UDP连接失败: %s:%d", host, port);
+        oih_stream_destroy(io);
+        return;
+    }
+    /* 流→UDP：每次读到的数据块作为一个报文；UDP→流：每个报文原样写入 */
+    join_and_destroy(gw, io, t, gw->cfg.udp_max_datagram, gw->cfg.udp_max_datagram);
+}
+
+static void do_connect_ws(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, bool secure)
+{
+    char url[1024], proto[128], origin[512], err[200];
+    oih_stream_t *t;
+
+    snprintf(url, sizeof(url), "%s", oih_msg_str(m, "TargetUrl", ""));
+    snprintf(proto, sizeof(proto), "%s", oih_msg_str(m, "Protocol", ""));
+    snprintf(origin, sizeof(origin), "%s", oih_msg_str(m, "Origin", ""));
+    oih_msg_free(m);
+    OIH_LOGI(TAG, "处理WebSocket%s连接: %s", secure ? " Secure" : "", url);
+    t = oih_ws_dial(url, proto, origin, gw->cfg.dial_timeout_ms, err, sizeof(err));
+    if (!t) {
+        OIH_LOGW(TAG, "WebSocket连接失败: %s: %s", url, err);
+        oih_stream_destroy(io);
+        return;
+    }
+    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
+}
+
+/* ---------------- 串口 ---------------- */
+
+typedef struct {
+    oih_stream_t base;
+    oih_serial_t *port;
+} serial_stream_t;
+
+static int serial_read(oih_stream_t *s, void *buf, size_t len, int timeout_ms)
+{
+    return oih_serial_read(((serial_stream_t *)s)->port, buf, len, timeout_ms);
+}
+
+static int serial_write(oih_stream_t *s, const void *buf, size_t len)
+{
+    return oih_serial_write(((serial_stream_t *)s)->port, buf, len);
+}
+
+static void serial_close(oih_stream_t *s)
+{
+    oih_serial_shutdown(((serial_stream_t *)s)->port);
+}
+
+static void serial_destroy(oih_stream_t *s)
+{
+    serial_stream_t *ss = (serial_stream_t *)s;
+    oih_serial_shutdown(ss->port);
+    oih_serial_close(ss->port);
+    free(ss);
+}
+
+static unsigned msg_uint(const oih_msg_t *m, const char *key)
+{
+    int v = oih_msg_int(m, key, 0);
+    return v > 0 ? (unsigned)v : 0u;
+}
+
+static void do_connect_serial(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+{
+    oih_serial_opts_t opts;
+    char name[256], err[160];
+    serial_stream_t *ss;
+    oih_serial_t *port;
+
+    snprintf(name, sizeof(name), "%s", oih_msg_str(m, "PortName", ""));
+    memset(&opts, 0, sizeof(opts));
+    opts.port_name = name;
+    opts.baud_rate = msg_uint(m, "BaudRate");
+    opts.data_bits = msg_uint(m, "DataBits");
+    opts.stop_bits = msg_uint(m, "StopBits");
+    opts.parity = oih_msg_int(m, "ParityMode", 0);
+    opts.rtscts = oih_msg_bool(m, "RTSCTSFlowControl", false);
+    opts.inter_char_timeout_ms = msg_uint(m, "InterCharacterTimeout");
+    opts.min_read_size = msg_uint(m, "MinimumReadSize");
+    oih_msg_free(m);
+
+    OIH_LOGI(TAG, "处理串口连接: %s @ %u", name, (unsigned)opts.baud_rate);
+    err[0] = '\0';
+    port = oih_serial_open(&opts, err, sizeof(err));
+    if (!port) {
+        OIH_LOGW(TAG, "串口连接失败: %s: %s", name, err[0] ? err : "not supported on this platform");
+        oih_stream_destroy(io);
+        return;
+    }
+    ss = (serial_stream_t *)calloc(1, sizeof(*ss));
+    if (!ss) {
+        oih_serial_close(port);
+        oih_stream_destroy(io);
+        return;
+    }
+    ss->base.read = serial_read;
+    ss->base.write = serial_write;
+    ss->base.close = serial_close;
+    ss->base.destroy = serial_destroy;
+    ss->port = port;
+    join_and_destroy(gw, io, &ss->base, gw->cfg.pump_buf, gw->cfg.pump_buf);
+}
+
+/* ---------------- 会话 / 控制类 ---------------- */
+
+static void do_sub_session(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth)
+{
+    oih_yamux_t *sub;
+
+    if (depth >= gw->cfg.max_subsession_depth) {
+        OIH_LOGW(TAG, "子会话嵌套过深(%d)，拒绝", depth);
+        oih_stream_destroy(io);
+        return;
+    }
+    OIH_LOGI(TAG, "创建新的子会话");
+    sub = oih_yamux_create(io, &gw->cfg.mux);
+    if (!sub) {
+        OIH_LOGW(TAG, "创建yamux会话失败");
+        oih_stream_destroy(io);
+        return;
+    }
+    oih_serve_session(gw, srv, sub, depth + 1, NULL); /* 内部销毁会话与 io */
+    OIH_LOGI(TAG, "子会话结束");
+}
+
+/* 新建工作连接：拨号 → GatewayWorkConn → 返回该连接（随后当作一条流分发，PROTOCOL §5.2） */
+static oih_stream_t *new_work_conn(oih_gateway_t *gw, oih_server_t *srv)
+{
+    char err[128];
+    oih_stream_t *conn;
+    cJSON *o;
+    int rc;
+
+    conn = oih_stream_tcp_dial(srv->claims.host, srv->claims.tcp_port, WORK_CONN_DIAL_TIMEOUT_MS, err, sizeof(err));
+    if (!conn) {
+        OIH_LOGW(TAG, "创建到服务端的工作连接失败: %s", err);
+        return NULL;
+    }
+    conn->write_timeout_ms = (int)gw->cfg.mux.conn_write_timeout_ms;
+    o = cJSON_CreateObject();
+    if (!o) {
+        oih_stream_destroy(conn);
+        return NULL;
+    }
+    cJSON_AddStringToObject(o, "RunId", srv->claims.run_id);
+    cJSON_AddStringToObject(o, "Secret", srv->token);
+    cJSON_AddStringToObject(o, "Version", gw->version);
+    rc = oih_msg_write(conn, OIH_MT_GATEWAY_WORK_CONN, o);
+    cJSON_Delete(o);
+    if (rc != 0) {
+        OIH_LOGW(TAG, "创建到服务端的工作连接失败: 发送 GatewayWorkConn 出错");
+        oih_stream_destroy(conn);
+        return NULL;
+    }
+    OIH_LOGI(TAG, "创建到服务端的工作连接成功");
+    return conn;
+}
+
+static void do_delete_jwt(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io)
+{
+    char run_id[64];
+    int rc = 0;
+
+    if (!srv) {
+        oih_msg_write_error(io, 1, "no login token bound to this session");
+        oih_stream_destroy(io);
+        return;
+    }
+    snprintf(run_id, sizeof(run_id), "%s", srv->claims.run_id);
+    OIH_LOGW(TAG, "收到删除网关凭据的请求: %s", run_id);
+    if (gw->cfg.on_delete_token) {
+        rc = gw->cfg.on_delete_token(run_id, gw->cfg.user);
+    }
+    if (rc == 0) {
+        oih_msg_write(io, OIH_MT_OK, NULL);
+    } else {
+        oih_msg_write_error(io, 1, "failed to delete gateway token");
+    }
+    oih_stream_destroy(io);
+    if (rc == 0) {
+        oih_gateway_del_server(gw, run_id); /* 随后停止该服务器会话 */
+    }
+}
+
+/* ---------------- 分发 ---------------- */
+
+void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth)
+{
+    int hops = 0;
+
+    for (;;) {
+        oih_msg_t m;
+        int timeout = gw->cfg.first_msg_timeout_ms > 0 ? gw->cfg.first_msg_timeout_ms : -1;
+        int rc = oih_msg_read(io, &m, timeout);
+
+        if (rc != OIH_OK) {
+            OIH_LOGD(TAG, "从stream读取首条消息失败(%s)", rc == OIH_TIMEOUT ? "超时" : "错误或已关闭");
+            oih_stream_destroy(io);
+            return;
+        }
+
+        if (oih_msg_is(&m, OIH_MT_REQUEST_NEW_WORK_CONN)) {
+            /* 先还流，再新建一条 TCP 连接当作流继续分发 */
+            oih_msg_free(&m);
+            oih_stream_destroy(io);
+            OIH_LOGI(TAG, "服务器请求一个新的工作连接");
+            if (!srv) {
+                OIH_LOGW(TAG, "token为空，无法创建工作连接");
+                return;
+            }
+            if (++hops > MAX_WORK_CONN_HOPS) {
+                OIH_LOGW(TAG, "工作连接跳转次数过多，放弃");
+                return;
+            }
+            io = new_work_conn(gw, srv);
+            if (!io) {
+                return;
+            }
+            continue;
+        }
+
+        if (oih_msg_is(&m, OIH_MT_CONNECT_TCP)) {
+            do_connect_tcp(gw, io, &m);
+        } else if (oih_msg_is(&m, OIH_MT_CONNECT_STCP)) {
+            do_connect_stcp(gw, io, &m);
+        } else if (oih_msg_is(&m, OIH_MT_CONNECT_UDP)) {
+            do_connect_udp(gw, io, &m);
+        } else if (oih_msg_is(&m, OIH_MT_CONNECT_WS)) {
+            do_connect_ws(gw, io, &m, false);
+        } else if (oih_msg_is(&m, OIH_MT_CONNECT_WSS)) {
+            do_connect_ws(gw, io, &m, true);
+        } else if (oih_msg_is(&m, OIH_MT_CONNECT_SERIAL)) {
+            do_connect_serial(gw, io, &m);
+        } else if (oih_msg_is(&m, OIH_MT_NEW_SERVICE)) {
+            oih_service_handle(gw, io, &m);
+        } else if (oih_msg_is(&m, OIH_MT_NEW_SUB_SESSION)) {
+            oih_msg_free(&m);
+            do_sub_session(gw, srv, io, depth);
+        } else if (oih_msg_is(&m, OIH_MT_PING)) {
+            if (oih_msg_write(io, OIH_MT_PONG, NULL) != 0) {
+                OIH_LOGW(TAG, "发送Pong失败");
+            }
+            oih_stream_destroy(io);
+        } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_SERVER)) {
+            oih_p2p_handle(gw, srv, io, &m, true, depth);
+        } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_CLIENT)) {
+            oih_p2p_handle(gw, srv, io, &m, false, depth);
+        } else if (oih_msg_is(&m, OIH_MT_CHECK_STATUS_REQUEST)) {
+            oih_check_status_handle(gw, io, &m);
+        } else if (oih_msg_is(&m, OIH_MT_DELETE_GATEWAY_JWT)) {
+            oih_msg_free(&m);
+            do_delete_jwt(gw, srv, io);
+        } else {
+            /* ConnectSSH 以及不该出现在网关侧的消息类型：关流 */
+            OIH_LOGW(TAG, "不支持的消息类型: %s", m.type);
+            oih_stream_destroy(io);
+        }
+        oih_msg_free(&m);
+        return;
+    }
+}
+
+typedef struct {
+    oih_gateway_t *gw;
+    oih_server_t *srv;
+    oih_stream_t *io;
+    int depth;
+} handler_arg_t;
+
+static void handler_thread(void *arg)
+{
+    handler_arg_t a = *(handler_arg_t *)arg;
+    free(arg);
+    oih_handle_stream(a.gw, a.srv, a.io, a.depth);
+}
+
+int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth)
+{
+    handler_arg_t *a = (handler_arg_t *)malloc(sizeof(*a));
+    if (!a) {
+        oih_stream_destroy(io);
+        return OIH_ERR;
+    }
+    a->gw = gw;
+    a->srv = srv;
+    a->io = io;
+    a->depth = depth;
+    if (oih_gw_spawn(gw, handler_thread, a, gw->cfg.handler_stack) != OIH_OK) {
+        OIH_LOGE(TAG, "无法创建处理线程，关闭该流");
+        free(a);
+        oih_stream_destroy(io);
+        return OIH_ERR;
+    }
+    return OIH_OK;
+}
