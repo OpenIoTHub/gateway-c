@@ -1,0 +1,105 @@
+menu "OpenIoTHub gateway firmware"
+
+    choice OIH_APP_NET
+        prompt "Network interface"
+        default OIH_APP_NET_WIFI
+
+        config OIH_APP_NET_WIFI
+            bool "Wi-Fi station (SoftAP provisioning on first boot)"
+
+        config OIH_APP_NET_OPENETH
+            bool "OpenCores Ethernet (QEMU only, for testing)"
+            select ETH_USE_OPENETH
+            help
+                仅用于在 QEMU 里运行固件（`-nic user,model=open_eth`）：不初始化 Wi-Fi，
+                经仿真的以太网卡用 DHCP 取地址。真实芯片上没有这个网卡。
+
+    endchoice
+
+    if OIH_APP_NET_WIFI
+
+        config OIH_APP_WIFI_SSID
+            string "Wi-Fi SSID (development fallback, NVS is preferred)"
+            default ""
+            help
+                开发期兜底的 Wi-Fi。正式流程由配网页面写入 NVS；NVS 里有凭据时不使用这里的值。
+
+        config OIH_APP_WIFI_PASSWORD
+            string "Wi-Fi password (development fallback)"
+            default ""
+
+        config OIH_APP_WIFI_FALLBACK_SEC
+            int "Enter provisioning if Wi-Fi never connects within N seconds after boot (0 = never)"
+            range 0 3600
+            default 120
+            help
+                保存的 Wi-Fi 凭据连不上（密码写错、换了路由器）时回到 SoftAP 配网页面。
+                为了避免"路由器只是比设备启动得慢"时停在配网模式，带着已保存的凭据进入配网模式后，
+                若 OIH_APP_PROV_TIMEOUT_SEC 秒内无人提交，设备会重启并再次尝试连接。
+
+        config OIH_APP_PROV_TIMEOUT_SEC
+            int "Leave provisioning mode (reboot) after N seconds when credentials are already stored"
+            range 60 3600
+            default 300
+
+        config OIH_APP_WIFI_PS_NONE
+            bool "Disable Wi-Fi modem sleep (lower latency, higher power draw)"
+            default y
+
+        config OIH_APP_SNTP
+            bool "Sync wall clock with SNTP after getting an address"
+            default y
+            help
+                网关协议本身不依赖墙上时间；校时后 GetSystemStatus 能给出正确的开机时刻。
+
+        config OIH_APP_SNTP_SERVER
+            string "SNTP server"
+            depends on OIH_APP_SNTP
+            default "pool.ntp.org"
+
+    endif # OIH_APP_NET_WIFI
+
+    config OIH_APP_DEV_TOKEN
+        string "Gateway token (development / test fallback, NVS is preferred)"
+        default ""
+        help
+            NVS 里没有任何 token 时用它登录（不写入 NVS），相当于命令行网关的 `-t <token>`。
+            用于开发联调与 QEMU 自动化测试；量产固件应留空。
+
+    config OIH_APP_HTTP_PORT
+        int "Built-in web page port"
+        range 1 65535
+        default 34323
+        help
+            与 gateway-go 的 http_service_port 相同：`/` 为状态与扫码页，`/DisplayQrHandler` 为二维码。
+            NVS 里保存过端口时以 NVS 为准。
+
+    config OIH_APP_WEB_PASSWORD
+        string "Password for changing settings on the web page (empty = no protection)"
+        default ""
+        help
+            非空时，写操作（添加/删除 token、固件升级、恢复出厂）需要 HTTP Basic 认证，
+            用户名 admin、密码为这里的值。查看状态与二维码不需要认证。
+            留空时局域网内任何人都可以升级固件或恢复出厂（与 gateway-go 的内置页面一样没有认证）。
+
+    config OIH_APP_OTA
+        bool "Firmware upgrade from the web page (/ota)"
+        default y
+
+    config OIH_APP_RESET_GPIO
+        int "Factory reset button GPIO (-1 = disabled)"
+        range -1 48
+        default -1 if OIH_APP_NET_OPENETH
+        default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C2
+        default 28 if IDF_TARGET_ESP32C5
+        default 0
+        help
+            低电平有效（内部上拉）。按住 5 秒清除全部配置（Wi-Fi、token、UUID）并重启。
+            缺省取开发板的 BOOT 键：ESP32 / S2 / S3 为 GPIO0，C2 / C3 / C6 为 GPIO9，C5 为 GPIO28。
+
+    config OIH_APP_STATS_INTERVAL_SEC
+        int "Log heap / thread stack statistics every N seconds (0 = off)"
+        range 0 86400
+        default 60
+
+endmenu

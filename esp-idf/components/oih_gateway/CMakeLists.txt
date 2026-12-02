@@ -1,0 +1,112 @@
+# gateway-c 的可移植核心 + ESP-IDF 平台层，作为一个 ESP-IDF component。
+#
+# 源文件直接引用仓库里的 src/core、src/platform/esp-idf 与 third_party，不做复制。
+# 核心源文件逐个列出（而不是 GLOB）：核心新增模块时由这里决定是否纳入固件。
+get_filename_component(GWC_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(GWC_CORE "${GWC_ROOT}/src/core")
+set(GWC_PLAT "${GWC_ROOT}/src/platform/esp-idf")
+set(GWC_TP   "${GWC_ROOT}/third_party")
+
+# ---- 必选：消息层、yamux、会话与流分发、TCP/UDP 转发、子服务 ----
+set(srcs
+    "${GWC_CORE}/oih_log.c"
+    "${GWC_CORE}/oih_util.c"
+    "${GWC_CORE}/oih_stream.c"
+    "${GWC_CORE}/oih_msg.c"
+    "${GWC_CORE}/oih_yamux.c"
+    "${GWC_CORE}/oih_gateway.c"
+    "${GWC_CORE}/oih_handler.c"
+    "${GWC_CORE}/oih_services.c"
+    "${GWC_PLAT}/pal_esp.c"
+    "${GWC_PLAT}/sysinfo_esp.c"
+    "${GWC_PLAT}/serial_esp.c"
+    "${GWC_PLAT}/store_core.c"
+    "${GWC_PLAT}/store_nvs.c"
+    "${GWC_PLAT}/feature_stubs.c"
+    "${GWC_TP}/cjson/cJSON.c"
+    "${GWC_TP}/qrcodegen/qrcodegen.c"
+)
+set(third_party_srcs
+    "${GWC_TP}/cjson/cJSON.c"
+    "${GWC_TP}/qrcodegen/qrcodegen.c"
+)
+
+# ---- 可裁剪（Kconfig：Component config → OpenIoTHub gateway）----
+# 关闭的模块由 feature_stubs.c 提供"不支持"的替身。
+if(CONFIG_OIH_WS)
+    list(APPEND srcs "${GWC_CORE}/oih_ws.c")
+endif()
+if(CONFIG_OIH_P2P)
+    list(APPEND srcs
+        "${GWC_CORE}/oih_rs.c"
+        "${GWC_CORE}/oih_fec.c"
+        "${GWC_CORE}/oih_kcp.c"
+        "${GWC_CORE}/oih_p2p.c"
+        "${GWC_TP}/ikcp/ikcp.c")
+    list(APPEND third_party_srcs "${GWC_TP}/ikcp/ikcp.c")
+endif()
+if(CONFIG_OIH_MDNS_FIND OR CONFIG_OIH_MDNS_RESPONDER)
+    list(APPEND srcs "${GWC_CORE}/oih_mdns.c")
+endif()
+if(CONFIG_OIH_MDNS_RESPONDER)
+    list(APPEND srcs
+        "${GWC_CORE}/oih_mdns_responder.c"
+        "${GWC_PLAT}/netif_esp.c")
+endif()
+if(CONFIG_OIH_TLS)
+    list(APPEND srcs "${GWC_PLAT}/tls_mbedtls.c")
+else()
+    list(APPEND srcs "${GWC_ROOT}/src/platform/tls/tls_none.c")
+endif()
+
+idf_component_register(
+    SRCS ${srcs}
+    INCLUDE_DIRS
+        "${GWC_ROOT}/include"
+        "${GWC_TP}/cjson"
+        "${GWC_TP}/qrcodegen"
+        "${GWC_PLAT}"
+    PRIV_INCLUDE_DIRS
+        "${GWC_CORE}"
+        "${GWC_TP}/ikcp"
+    PRIV_REQUIRES
+        lwip esp_netif esp_timer esp_hw_support esp_system heap
+        mbedtls nvs_flash app_update bootloader_support esp_partition
+        esp_driver_uart soc
+)
+
+# 第三方代码保持原样，不套用工程的告警级别
+set_source_files_properties(${third_party_srcs} PROPERTIES COMPILE_OPTIONS "-w")
+
+# ---- 编译期配置：Kconfig → oih_config.h 的宏 ----
+# PUBLIC：固件应用层看到的缺省值与核心一致。
+target_compile_definitions(${COMPONENT_LIB} PUBLIC
+    # 控制消息都是扁平对象：收紧 JSON 嵌套深度；不使用 cJSON 的全局错误指针（非线程安全）
+    CJSON_NESTING_LIMIT=64
+    CJSON_NO_GLOBAL_ERROR
+    OIH_MSG_MAX_FRAME=${CONFIG_OIH_MSG_MAX_FRAME}
+    OIH_YAMUX_MAX_STREAMS=${CONFIG_OIH_YAMUX_MAX_STREAMS}
+    OIH_YAMUX_ACCEPT_BACKLOG=${CONFIG_OIH_YAMUX_ACCEPT_BACKLOG}
+    OIH_YAMUX_STREAM_BUF_INIT=${CONFIG_OIH_YAMUX_STREAM_BUF_INIT}
+    OIH_YAMUX_STREAM_BUF_MAX=${CONFIG_OIH_YAMUX_STREAM_BUF_MAX}
+    OIH_YAMUX_MAX_FRAME_PAYLOAD=${CONFIG_OIH_YAMUX_MAX_FRAME_PAYLOAD}
+    OIH_YAMUX_READ_BUF=${CONFIG_OIH_YAMUX_READ_BUF}
+    OIH_DIAL_TIMEOUT_MS=${CONFIG_OIH_DIAL_TIMEOUT_MS}
+    OIH_PUMP_BUF=${CONFIG_OIH_PUMP_BUF}
+    OIH_UDP_MAX_DATAGRAM=${CONFIG_OIH_UDP_MAX_DATAGRAM}
+    OIH_MAX_SUBSESSION_DEPTH=${CONFIG_OIH_MAX_SUBSESSION_DEPTH}
+    OIH_SCAN_WORKERS=${CONFIG_OIH_SCAN_WORKERS}
+    OIH_SCAN_TIMEOUT_MS=${CONFIG_OIH_SCAN_TIMEOUT_MS}
+    OIH_MDNS_MAX_RESULTS=${CONFIG_OIH_MDNS_MAX_RESULTS}
+    OIH_KCP_SND_WND=${CONFIG_OIH_KCP_SND_WND}
+    OIH_KCP_RCV_WND=${CONFIG_OIH_KCP_RCV_WND}
+    OIH_STORE_MAX_TOKENS=${CONFIG_OIH_MAX_SERVERS}
+)
+if(CONFIG_OIH_FEC_RECOVER)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_FEC_RECOVER=1)
+else()
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_FEC_RECOVER=0)
+endif()
+if(CONFIG_OIH_MDNS_RESPONDER)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_ENABLE_MDNS_RESPONDER=1)
+endif()

@@ -1,0 +1,21 @@
+# QEMU 测试构建（不是给真实芯片用的）：在 sdkconfig.defaults 之上追加。
+#
+#   idf.py -B build-qemu-esp32c3 -D IDF_TARGET=esp32c3 -D SDKCONFIG=build-qemu-esp32c3/sdkconfig \
+#          -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu;<含 CONFIG_OIH_APP_DEV_TOKEN 的文件>" build
+#
+# 完整的端到端流程见 tools/qemu-e2e.sh。
+
+# QEMU 没有 Wi-Fi：改用仿真的 OpenCores 以太网卡 + 用户态网络（宿主机在 10.0.2.2）
+CONFIG_OIH_APP_NET_OPENETH=y
+CONFIG_ETH_USE_OPENETH=y
+
+# 没有按键
+CONFIG_OIH_APP_RESET_GPIO=-1
+
+# 更频繁地打印内存与线程栈水位，便于从串口日志里取数据
+CONFIG_OIH_APP_STATS_INTERVAL_SEC=10
+
+# open_eth 的接收环：缺省只有 4 个缓冲，稍有并发就会溢出（日志里出现 "RX frame dropped"）；
+# ESP-IDF 的这个 QEMU 专用驱动在溢出后收包任务会空转、把整个系统饿死，所以开到上限
+CONFIG_ETH_OPENETH_DMA_RX_BUFFER_NUM=64
+CONFIG_ETH_OPENETH_DMA_TX_BUFFER_NUM=4

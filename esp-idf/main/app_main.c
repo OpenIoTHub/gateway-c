@@ -1,0 +1,197 @@
+/*
+ * gateway-c 的 ESP32 固件入口。
+ *
+ *   [NVS 无 Wi-Fi 凭据] ─→ SoftAP 配网（保存后重启）
+ *   [有凭据] ─→ 连接 Wi-Fi ─→（可选）SNTP 校时 ─→ 启动网关核心，用 NVS 里的 token 登录各服务器
+ *            ─→ 内置网页（状态 / 二维码 / 填写 token / 固件升级 / 恢复出厂）─→ mDNS 通告
+ *
+ * 协议核心是 gateway-c 的 src/core（与桌面版同一份代码），本目录只是它在 ESP-IDF 上的宿主。
+ * QEMU 测试构建（CONFIG_OIH_APP_NET_OPENETH）把 Wi-Fi 换成仿真的以太网卡，其余流程相同。
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "sdkconfig.h"
+
+#include "esp_attr.h"
+#include "esp_idf_version.h"
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#if CONFIG_OIH_APP_SNTP
+#include "esp_netif_sntp.h"
+#endif
+
+#include "app_config.h"
+#include "app_gateway.h"
+#include "factory_reset.h"
+#include "mdns_svc.h"
+#include "net.h"
+#include "oih/oih_config.h"
+#include "oih/oih_log.h"
+#include "oih/oih_net.h"
+#include "oih/oih_pal.h"
+#include "pal_esp.h"
+#include "provisioning.h"
+#include "web_ui.h"
+
+static const char *TAG = "main";
+
+/* 核心的日志经 ESP-IDF 的日志系统输出（级别、时间戳、颜色都由它处理） */
+static void log_sink(oih_log_level_t level, const char *tag, const char *line, void *user)
+{
+    (void)user;
+    switch (level) {
+    case OIH_LOG_DEBUG:
+        ESP_LOGD(tag, "%s", line);
+        break;
+    case OIH_LOG_INFO:
+        ESP_LOGI(tag, "%s", line);
+        break;
+    case OIH_LOG_WARN:
+        ESP_LOGW(tag, "%s", line);
+        break;
+    default:
+        ESP_LOGE(tag, "%s", line);
+        break;
+    }
+}
+
+static void log_stats(void)
+{
+    oih_esp_stack_stat_t stacks[OIH_ESP_STACK_STAT_SLOTS];
+    uint32_t alive = 0, peak = 0, failed = 0;
+    int i, n = oih_esp_stack_stats(stacks, OIH_ESP_STACK_STAT_SLOTS);
+
+    oih_esp_thread_counts(&alive, &peak, &failed);
+    ESP_LOGI(TAG, "内存：空闲 %u 字节，历史最低 %u；网关线程：存活 %u，峰值 %u，创建失败 %u",
+             (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(), (unsigned)alive,
+             (unsigned)peak, (unsigned)failed);
+    for (i = 0; i < n; i++) {
+        ESP_LOGI(TAG, "线程栈 %u 字节：最小剩余 %u（已退出 %u 个，存活 %u 个）", (unsigned)stacks[i].stack_size,
+                 (unsigned)stacks[i].min_free, (unsigned)stacks[i].samples, (unsigned)stacks[i].live);
+    }
+}
+
+#if CONFIG_OIH_APP_NET_WIFI
+
+/* 软件重启后仍然保留的标志：下次开机直接进入配网模式（Wi-Fi 连不上时的回退） */
+#define FORCE_PROV_MAGIC 0x50524F56u
+static RTC_NOINIT_ATTR uint32_t s_force_prov;
+
+/* 连接 Wi-Fi；没有凭据或回退条件满足时进入配网模式（不返回）。 */
+static void bring_up_network(void)
+{
+    char ssid[OIH_STORE_SSID_CAP], pass[OIH_STORE_PASS_CAP];
+    bool stored = app_config_get_wifi(ssid, pass) == 1;
+    bool have = stored;
+
+    if (!have && CONFIG_OIH_APP_WIFI_SSID[0] != '\0') {
+        strlcpy(ssid, CONFIG_OIH_APP_WIFI_SSID, sizeof(ssid));
+        strlcpy(pass, CONFIG_OIH_APP_WIFI_PASSWORD, sizeof(pass));
+        have = true;
+    }
+    if (s_force_prov == FORCE_PROV_MAGIC) {
+        /* 上次开机连不上已保存的 Wi-Fi：给用户一个重新配网的机会，超时后重启再试 */
+        s_force_prov = 0;
+        ESP_LOGW(TAG, "已保存的 Wi-Fi 连接不上，进入配网模式（%d 秒内无人操作则重启重试）",
+                 CONFIG_OIH_APP_PROV_TIMEOUT_SEC);
+        provisioning_run(have ? CONFIG_OIH_APP_PROV_TIMEOUT_SEC : 0);
+    }
+    s_force_prov = 0;
+    if (!have) {
+        ESP_LOGI(TAG, "没有 Wi-Fi 凭据，进入配网模式");
+        provisioning_run(0);
+    }
+    ESP_ERROR_CHECK(net_wifi_start(ssid, pass));
+    if (CONFIG_OIH_APP_WIFI_FALLBACK_SEC > 0 && stored) {
+        if (!net_wait_ip(CONFIG_OIH_APP_WIFI_FALLBACK_SEC * 1000)) {
+            s_force_prov = FORCE_PROV_MAGIC;
+            ESP_LOGW(TAG, "%d 秒内没有连上 Wi-Fi，重启进入配网模式", CONFIG_OIH_APP_WIFI_FALLBACK_SEC);
+            esp_restart();
+        }
+    } else {
+        net_wait_ip(-1);
+    }
+
+#if CONFIG_OIH_APP_SNTP
+    {
+        esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_OIH_APP_SNTP_SERVER);
+        esp_netif_sntp_init(&sntp_cfg);
+        if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(10000)) == ESP_OK) {
+            ESP_LOGI(TAG, "已校时");
+        } else {
+            ESP_LOGW(TAG, "SNTP 校时超时（后台继续尝试，不影响网关运行）");
+        }
+    }
+#endif
+}
+
+#else /* CONFIG_OIH_APP_NET_OPENETH */
+
+static void bring_up_network(void)
+{
+    ESP_ERROR_CHECK(net_eth_start());
+    net_wait_ip(-1);
+}
+
+#endif
+
+void app_main(void)
+{
+    uint32_t mdns_gen;
+    int ticks = 0;
+
+    ESP_LOGI(TAG, "gateway-c %s (ESP-IDF %s, %s)，TLS：%s", OIH_GATEWAY_VERSION, esp_get_idf_version(),
+             CONFIG_IDF_TARGET, oih_tls_available() ? "有" : "无");
+
+    { extern void qemu_diag_start(void); qemu_diag_start(); }
+    oih_pal_init();
+    oih_log_set_sink(log_sink, NULL);
+#if CONFIG_LOG_DEFAULT_LEVEL >= 4
+    oih_log_set_level(OIH_LOG_DEBUG);
+#endif
+
+    if (app_config_init() != 0) {
+        ESP_LOGE(TAG, "NVS 初始化失败，5 秒后重启");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        esp_restart();
+    }
+    ESP_LOGI(TAG, "网关 UUID：%s", app_config_uuid());
+    factory_reset_button_start();
+
+    net_init();
+    bring_up_network();
+
+    if (app_gateway_start() != 0) {
+        ESP_LOGE(TAG, "网关核心启动失败（内存不足），5 秒后重启");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        esp_restart();
+    }
+    web_ui_start(app_config_http_port());
+    mdns_gen = app_gateway_generation();
+    mdns_svc_refresh();
+
+    /* 走到这里说明新固件能联网、能起服务：确认本次 OTA 有效（否则下次重启会回滚到旧固件） */
+    esp_ota_mark_app_valid_cancel_rollback();
+    log_stats();
+
+    /* 主任务留作后台杂务：登录信息变化后刷新 mDNS 的 TXT 记录，定时打印内存与栈水位 */
+    for (;;) {
+        uint32_t gen;
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        ticks += 2;
+        gen = app_gateway_generation();
+        if (gen != mdns_gen) {
+            mdns_gen = gen;
+            mdns_svc_refresh();
+        }
+        if (CONFIG_OIH_APP_STATS_INTERVAL_SEC > 0 && ticks >= CONFIG_OIH_APP_STATS_INTERVAL_SEC) {
+            ticks = 0;
+            log_stats();
+        }
+    }
+}

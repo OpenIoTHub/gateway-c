@@ -1,0 +1,28 @@
+# 固件应用层：联网、配网、凭据、状态网页、mDNS 通告、OTA、恢复出厂。
+# 协议核心在 components/oih_gateway（gateway-c 的 src/core）。
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "app_config.c"
+        "app_gateway.c"
+        "net.c"
+        "provisioning.c"
+        "web_ui.c"
+        "mdns_svc.c"
+        "factory_reset.c"
+        "qemu_diag.c"
+    INCLUDE_DIRS "."
+    PRIV_REQUIRES
+        oih_gateway
+        nvs_flash esp_netif esp_event esp_wifi esp_eth esp_timer esp_system
+        esp_hw_support esp_http_server lwip
+        app_update esp_app_format esp_driver_gpio
+)
+
+# QEMU 的 open_eth 驱动（main/openeth_mac.c）要用到 ESP-IDF 组件里未公开的寄存器头文件。
+# 只在启用该驱动的构建里编译，避免 Wi-Fi 目标去包含这块仅供仿真的代码。
+if(CONFIG_ETH_USE_OPENETH)
+    idf_component_get_property(eth_dir esp_eth COMPONENT_DIR)
+    target_sources(${COMPONENT_LIB} PRIVATE "openeth_mac.c")
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${eth_dir}/src/openeth")
+endif()

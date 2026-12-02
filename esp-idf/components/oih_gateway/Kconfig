@@ -1,0 +1,286 @@
+menu "OpenIoTHub gateway (gateway-c core)"
+
+    menu "Features"
+
+        config OIH_TLS
+            bool "TLS client: ConnectSTCP / ConnectWss / CheckStatus(tls)"
+            default y
+            depends on MBEDTLS_CERTIFICATE_BUNDLE
+            help
+                用 mbedTLS 作为 TLS 后端（证书信任取 ESP-IDF 的根证书包）。
+                每条 TLS 连接握手期间约占 30~40 KiB 堆内存，建立后约 22 KiB
+                （取决于 mbedTLS 的收发缓冲配置）。关闭后这三类请求直接失败，
+                可省约 5 KiB Flash（mbedTLS 本身是否链接取决于固件其余部分）。
+
+        config OIH_TLS_HANDSHAKE_STACK
+            int "TLS handshake thread stack (bytes)"
+            depends on OIH_TLS
+            range 6144 32768
+            default 10240
+            help
+                TLS 握手在一个临时线程里完成，握手结束即退出；其余线程的栈不必为握手预留。
+
+        config OIH_WS
+            bool "WebSocket client: ConnectWs / ConnectWss"
+            default y
+            help
+                关闭可省约 5 KiB Flash；服务器的 HTTP 反代转发 WebSocket 升级请求时会用到。
+
+        config OIH_P2P
+            bool "P2P: UDP hole punching + KCP + FEC"
+            default y
+            help
+                与访问端打洞直连（PROTOCOL §8）。每个 P2P 会话约占 20 KiB 堆内存外加一个线程。
+                关闭可省约 14 KiB Flash，访问端会自动回退到服务器中转。
+
+        config OIH_FEC_RECOVER
+            bool "Recover lost packets from FEC parity shards (about 58 KiB RAM per P2P session)"
+            depends on OIH_P2P
+            default n
+            help
+                接收端用校验分片恢复丢失的数据分片，需要缓存最近 3×13 个报文。
+                关闭时丢包由 KCP 重传处理（与对端仍然互通）。
+
+        config OIH_MDNS_FIND
+            bool "mDNSFind: browse the LAN for services"
+            default y
+            help
+                关闭后 mDNSFind 只返回本机注册的服务，可省约 6 KiB Flash。
+                启用下面的 mDNS 响应器时浏览代码总会被编入。
+
+        config OIH_MDNS_RESPONDER
+            bool "mDNS responder: advertise _openiothub-gateway._tcp"
+            default y
+            help
+                核心自带的最小 mDNS 响应器（一个线程 + 一个 UDP 套接字）。
+                固件用它在局域网通告网关，并应答 <主机名>.local 的地址查询。
+
+        config OIH_SERIAL
+            bool "ConnectSerialPort: bridge a hardware UART"
+            default n
+            help
+                把 ConnectSerialPort 映射到硬件 UART。端口名取末尾的数字作为 UART 编号
+                （"UART1"、"/dev/uart/1"、"1" 都指 UART1）。日志控制台占用的 UART 不可用。
+
+        if OIH_SERIAL
+
+            config OIH_SERIAL_RX_BUF
+                int "UART driver receive buffer (bytes)"
+                range 256 16384
+                default 1024
+
+            config OIH_SERIAL_UART0
+                bool "Expose UART0 (only when it is not the log console)"
+                default n
+
+            if OIH_SERIAL_UART0
+                config OIH_SERIAL_UART0_TX_GPIO
+                    int "UART0 TX GPIO (-1 = keep default)"
+                    default -1
+                config OIH_SERIAL_UART0_RX_GPIO
+                    int "UART0 RX GPIO (-1 = keep default)"
+                    default -1
+                config OIH_SERIAL_UART0_RTS_GPIO
+                    int "UART0 RTS GPIO (-1 = unused)"
+                    default -1
+                config OIH_SERIAL_UART0_CTS_GPIO
+                    int "UART0 CTS GPIO (-1 = unused)"
+                    default -1
+            endif
+
+            config OIH_SERIAL_UART1
+                bool "Expose UART1"
+                default y
+
+            if OIH_SERIAL_UART1
+                config OIH_SERIAL_UART1_TX_GPIO
+                    int "UART1 TX GPIO (-1 = keep default)"
+                    default 17 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32S3
+                    default 4
+                config OIH_SERIAL_UART1_RX_GPIO
+                    int "UART1 RX GPIO (-1 = keep default)"
+                    default 16 if IDF_TARGET_ESP32
+                    default 18 if IDF_TARGET_ESP32S3
+                    default 5
+                config OIH_SERIAL_UART1_RTS_GPIO
+                    int "UART1 RTS GPIO (-1 = unused)"
+                    default -1
+                config OIH_SERIAL_UART1_CTS_GPIO
+                    int "UART1 CTS GPIO (-1 = unused)"
+                    default -1
+            endif
+
+            config OIH_SERIAL_UART2
+                bool "Expose UART2"
+                depends on IDF_TARGET_ESP32 || IDF_TARGET_ESP32S3
+                default n
+
+            if OIH_SERIAL_UART2
+                config OIH_SERIAL_UART2_TX_GPIO
+                    int "UART2 TX GPIO (-1 = keep default)"
+                    default -1
+                config OIH_SERIAL_UART2_RX_GPIO
+                    int "UART2 RX GPIO (-1 = keep default)"
+                    default -1
+                config OIH_SERIAL_UART2_RTS_GPIO
+                    int "UART2 RTS GPIO (-1 = unused)"
+                    default -1
+                config OIH_SERIAL_UART2_CTS_GPIO
+                    int "UART2 CTS GPIO (-1 = unused)"
+                    default -1
+            endif
+
+        endif # OIH_SERIAL
+
+    endmenu
+
+    menu "Limits and buffers"
+
+        config OIH_MAX_SERVERS
+            int "Max servers logged in at the same time (token slots in NVS)"
+            range 1 4
+            default 2
+            help
+                每个服务器会话常驻 3 个线程（登录/接受循环 + yamux 读、写）与一条 TCP 连接。
+
+        config OIH_YAMUX_MAX_STREAMS
+            int "Max concurrent streams per yamux session"
+            range 1 64
+            default 8
+            help
+                超出的新流回 RST。每条转发中的 TCP 流占 2 个线程、1 个套接字、
+                1 个接收缓冲与 2 个泵缓冲，是内存占用的主要来源（见 README 的内存预算）。
+
+        config OIH_YAMUX_ACCEPT_BACKLOG
+            int "Accept backlog (streams not yet dispatched)"
+            range 1 64
+            default 8
+
+        config OIH_YAMUX_STREAM_BUF_INIT
+            int "Per-stream receive buffer: initial size (bytes)"
+            range 64 262144
+            default 1024
+
+        config OIH_YAMUX_STREAM_BUF_MAX
+            int "Per-stream receive buffer: maximum size (bytes)"
+            range 256 262144
+            default 4096
+            help
+                yamux 的窗口固定为 256 KiB。上限小于窗口时省内存，但一条消费慢的流会让读线程
+                停下来等它（同一会话的其他流随之停顿，超过 30 秒该流被复位）；
+                多出来的数据留在 TCP 接收窗口里，由 TCP 流控向对端施加背压。
+
+        config OIH_YAMUX_MAX_FRAME_PAYLOAD
+            int "Max payload of an outgoing data frame (bytes)"
+            range 256 65536
+            default 1428
+            help
+                每个会话按此大小分配一个发送缓冲。1428 + 12 字节帧头 = 1440，
+                正好是以太网 / Wi-Fi 上一个 TCP 段。
+
+        config OIH_YAMUX_READ_BUF
+            int "Session read buffer (bytes)"
+            range 64 65536
+            default 256
+            help
+                读线程合并读取帧头用的缓冲，每个会话一个。
+
+        config OIH_MSG_MAX_FRAME
+            int "Max control message frame (bytes)"
+            range 1024 1048576
+            default 8192
+
+        config OIH_PUMP_BUF
+            int "Forwarding buffer per direction (bytes)"
+            range 512 65536
+            default 1428
+            help
+                每条转发中的流占用 2 个。
+
+        config OIH_UDP_MAX_DATAGRAM
+            int "Max UDP datagram forwarded (bytes)"
+            range 512 65535
+            default 1500
+
+        config OIH_DIAL_TIMEOUT_MS
+            int "Dial timeout for LAN targets (ms)"
+            range 1000 60000
+            default 10000
+
+        config OIH_MAX_SUBSESSION_DEPTH
+            int "Max nesting depth of sub-sessions"
+            range 1 8
+            default 2
+
+        config OIH_SCAN_WORKERS
+            int "scanPort: concurrent connections"
+            range 1 16
+            default 2
+            help
+                每个并发占一个线程和一个套接字。
+
+        config OIH_SCAN_TIMEOUT_MS
+            int "scanPort: timeout per port (ms)"
+            range 100 10000
+            default 500
+
+        config OIH_MDNS_MAX_RESULTS
+            int "mDNSFind: max results"
+            range 1 256
+            default 16
+
+        config OIH_KCP_SND_WND
+            int "KCP send window (segments)"
+            depends on OIH_P2P
+            range 32 1024
+            default 64
+            help
+                发送队列的上限：窗口 × 约 1.3 KiB 是一个 P2P 会话在发送方向上最多积压的内存。
+                gateway-go 为 128。
+
+        config OIH_KCP_RCV_WND
+            int "KCP receive window (segments)"
+            depends on OIH_P2P
+            range 128 1024
+            default 128
+            help
+                ikcp 的下限是 128（gateway-go 为 256）。
+
+    endmenu
+
+    menu "Threads"
+
+        config OIH_TASK_PRIORITY
+            int "Priority of gateway threads"
+            range 1 20
+            default 5
+            help
+                应低于 lwIP 的 tcpip 线程（默认 18）与 Wi-Fi 任务。
+
+        config OIH_DEFAULT_STACK
+            int "Default thread stack (bytes)"
+            range 2048 32768
+            default 4096
+
+        config OIH_HANDLER_STACK
+            int "Stack of stream handler / pump / login threads (bytes)"
+            range 3072 32768
+            default 5120
+            help
+                每条流的处理线程与数据泵线程、每个服务器的登录线程都用这个大小。
+                栈上最大的开销是 WebSocket 请求的参数缓冲与日志格式化。
+
+        config OIH_YAMUX_STACK
+            int "Stack of yamux reader / sender threads (bytes)"
+            range 2048 32768
+            default 3584
+
+        config OIH_KCP_STACK
+            int "Stack of the KCP session thread (bytes)"
+            depends on OIH_P2P
+            range 2048 32768
+            default 4096
+
+    endmenu
+
+endmenu
