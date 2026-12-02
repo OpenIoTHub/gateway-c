@@ -195,6 +195,13 @@ int app_gateway_start(void)
     apply_psram_buffers(&cfg);
     cfg.version = OIH_GATEWAY_VERSION;
     cfg.handler_stack = CONFIG_OIH_HANDLER_STACK;
+#if CONFIG_SPIRAM
+    /* newlib 的 snprintf 在这个调用链上要两千多字节栈。5120 在 mDNS 查询里会打穿栈保护。
+     * 有外置内存时把处理线程栈抬到 8 KB，栈本身仍在片内。 */
+    if (esp_psram_is_initialized() && esp_psram_get_size() >= 1024u * 1024u && cfg.handler_stack < 8192) {
+        cfg.handler_stack = 8192;
+    }
+#endif
     cfg.mux.thread_stack = CONFIG_OIH_YAMUX_STACK;
 #if CONFIG_OIH_P2P
     cfg.kcp.thread_stack = CONFIG_OIH_KCP_STACK;

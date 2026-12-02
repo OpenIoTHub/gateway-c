@@ -265,10 +265,10 @@ menu "OpenIoTHub gateway (gateway-c core)"
         config OIH_HANDLER_STACK
             int "Stack of stream handler / pump / login threads (bytes)"
             range 3072 32768
-            default 5120
+            default 8192
             help
                 每条流的处理线程与数据泵线程、每个服务器的登录线程都用这个大小。
-                栈上最大的开销是 WebSocket 请求的参数缓冲与日志格式化。
+                newlib 的格式化输出在这条调用链上就要两千多字节，5120 挡不住 mDNS 查询。
 
         config OIH_YAMUX_STACK
             int "Stack of yamux reader / sender threads (bytes)"
