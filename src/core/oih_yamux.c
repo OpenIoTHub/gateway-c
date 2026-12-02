@@ -57,10 +57,15 @@ struct oih_yamux_stream {
     uint32_t ring_pending;
     uint32_t recv_window; /* 对端还允许发给我们的字节数 */
     uint32_t consumed;    /* 已消费但尚未补窗的字节数 */
+    /* 协议固定的初始窗口（256 KiB）超出接收缓冲上限的部分。应用消费掉这么多字节之前不补窗，
+     * 此后"对端持有的额度 + 缓冲里未消费的数据"恒不超过缓冲上限，读线程不再会被本流阻塞。
+     * 缓冲上限等于窗口（默认配置）时为 0。 */
+    uint32_t window_debt;
 
     /* 发送侧 */
     uint32_t send_window;
-    uint32_t writers; /* 正在写数据帧的线程数 */
+    uint32_t writers;     /* 正在写数据帧的线程数 */
+    uint32_t win_waiters; /* 其中正在等发送窗口的线程数 */
 
     /* 状态位 */
     bool recv_fin;      /* 收到对端 FIN */
@@ -70,6 +75,7 @@ struct oih_yamux_stream {
     bool fin_requested; /* 本端已 close：不再接受写 */
     bool fin_queued;    /* FIN 已进入发送队列 */
     bool app_closed;    /* 应用已 destroy（等读线程脱手后释放） */
+    bool jammed;        /* 曾因读写互相等待而放宽过接收缓冲上限 */
     bool in_reader;     /* 读线程正在操作本流（受会话锁保护） */
 };
 
@@ -247,6 +253,12 @@ static int yx_stream_read(oih_stream_t *io, void *buf, size_t len, int timeout_m
             st->ring_head = (st->ring_head + n) % st->ring_size;
             st->ring_used -= n;
             st->consumed += n;
+            if (st->window_debt > 0) {
+                /* 先抵扣初始窗口超出缓冲上限的部分（见 window_debt） */
+                uint32_t pay = st->consumed < st->window_debt ? st->consumed : st->window_debt;
+                st->window_debt -= pay;
+                st->consumed -= pay;
+            }
             /* 延迟补窗：攒够半个窗口再补，减少小帧 */
             if (!st->dead && !st->reset && !st->recv_fin &&
                 st->consumed >= window_update_threshold(st->sess)) {
@@ -309,6 +321,7 @@ static int yx_stream_write(oih_stream_t *io, const void *buf, size_t len)
             if (st->send_window > 0) {
                 break;
             }
+            /* win_waiters 让读线程知道本流有写者卡在窗口上（见 pump_body_into_stream 的死锁规避） */
             if (io->write_timeout_ms > 0) {
                 uint64_t now = oih_pal_now_ms();
                 if (now >= deadline) {
@@ -316,9 +329,13 @@ static int yx_stream_write(oih_stream_t *io, const void *buf, size_t len)
                     OIH_LOGW(TAG, "stream %lu write stalled (no window update)", (unsigned long)st->id);
                     return OIH_ERR;
                 }
+                st->win_waiters++;
                 oih_cond_timedwait(st->cond, st->mx, (uint32_t)(deadline - now));
+                st->win_waiters--;
             } else {
+                st->win_waiters++;
                 oih_cond_wait(st->cond, st->mx);
+                st->win_waiters--;
             }
         }
         take = (len - sent) > (size_t)st->send_window ? st->send_window : (uint32_t)(len - sent);
@@ -464,6 +481,7 @@ static oih_yamux_stream_t *stream_new(oih_yamux_t *s, uint32_t sid)
     st->id = sid;
     st->recv_window = OIH_YAMUX_WINDOW;
     st->send_window = OIH_YAMUX_WINDOW;
+    st->window_debt = OIH_YAMUX_WINDOW - s->cfg.stream_buf_max; /* 创建会话时已保证上限 ≤ 窗口 */
     return st;
 }
 
@@ -606,8 +624,9 @@ static int discard_body(oih_yamux_t *s, uint32_t len)
     return YX_FRAME_OK;
 }
 
-/* 调用者持 st->mx。返回环形缓冲的空闲字节数；已满时尝试扩容以容纳 want 字节。 */
-static uint32_t ring_space_locked(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_t want)
+/* 调用者持 st->mx。返回环形缓冲的空闲字节数；已满时尝试扩容以容纳 want 字节，
+ * 扩容后的大小不超过 limit（平时是配置的缓冲上限，死锁规避时放宽到窗口大小）。 */
+static uint32_t ring_space_locked(oih_yamux_stream_t *st, uint32_t want, uint32_t limit)
 {
     uint32_t used = st->ring_used + st->ring_pending;
     uint32_t nsize, first;
@@ -616,15 +635,15 @@ static uint32_t ring_space_locked(oih_yamux_t *s, oih_yamux_stream_t *st, uint32
     if (used < st->ring_size) {
         return st->ring_size - used;
     }
-    if (st->ring_size >= s->cfg.stream_buf_max) {
+    if (st->ring_size >= limit) {
         return 0;
     }
     nsize = st->ring_size * 2;
-    while (nsize < used + want && nsize < s->cfg.stream_buf_max) {
+    while (nsize < used + want && nsize < limit) {
         nsize *= 2;
     }
-    if (nsize > s->cfg.stream_buf_max) {
-        nsize = s->cfg.stream_buf_max;
+    if (nsize > limit) {
+        nsize = limit;
     }
     n = (uint8_t *)malloc(nsize);
     if (!n) {
@@ -653,33 +672,61 @@ static void ring_commit_locked(oih_yamux_stream_t *st)
     }
 }
 
-/* 把 len 字节帧体搬进流的接收缓冲。默认配置下缓冲上限等于窗口，这里不会等待；
- * 上限小于窗口时缓冲满了要等应用消费（超时则 RST 该流，避免拖死整个会话）。 */
+/* 把 len 字节帧体搬进流的接收缓冲。默认配置下缓冲上限等于窗口，这里不会等待。
+ *
+ * 上限小于窗口时，对端在流开头仍可凭协议固定的初始窗口一口气发来 256 KiB（此后的额度受
+ * window_debt 约束，不会再超过缓冲）。这段数据把缓冲填满后读线程要等应用消费，期间整个会话
+ * 的帧都读不进来（队头阻塞）；超过 reader_stall_timeout_ms 则 RST 该流，避免拖死会话。
+ *
+ * 死锁规避：如果应用不消费是因为它自己卡在本流的发送窗口上（请求与应答耦合的目标，例如回显），
+ * 而对端的补窗帧恰好排在这些数据之后，双方就互相等待。检测到"读线程等缓冲空间、同一条流的
+ * 写者等窗口"持续 deadlock_grace_ms 后，放宽该流的缓冲上限（至多到窗口大小）把数据读进来，
+ * 直到读到后面的补窗帧；内存不足时退回到等待 + 超时 RST。 */
 static int pump_body_into_stream(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_t len)
 {
     while (len > 0) {
         uint32_t space = 0, tail, contig, chunk;
         uint8_t *dst;
         bool drop = false, stalled = false;
-        uint64_t deadline = 0;
+        uint64_t deadline = 0, jam_since = 0;
         int n;
 
         oih_mutex_lock(st->mx);
         for (;;) {
+            uint64_t now;
+            uint32_t wait_ms = 0; /* 0 表示无限等待 */
+
             if (st->app_closed || st->rd_closed || st->reset || st->dead) {
                 drop = true;
                 break;
             }
-            space = ring_space_locked(s, st, len);
+            space = ring_space_locked(st, len, s->cfg.stream_buf_max);
             if (space > 0) {
                 break;
             }
             /* 缓冲已满且不能再扩：先把已收到的部分交给应用，再等它消费 */
             ring_commit_locked(st);
-            if (s->cfg.reader_stall_timeout_ms == 0) {
-                oih_cond_wait(st->cond, st->mx);
+            now = oih_pal_now_ms();
+            if (s->cfg.deadlock_grace_ms > 0 && st->win_waiters > 0) {
+                if (jam_since == 0) {
+                    jam_since = now;
+                }
+                /* 已经为本流放宽过一次的，再遇到同样的局面不必重新等待 */
+                if (st->jammed || now - jam_since >= s->cfg.deadlock_grace_ms) {
+                    space = ring_space_locked(st, len, OIH_YAMUX_WINDOW);
+                    if (space > 0) {
+                        if (!st->jammed) {
+                            st->jammed = true;
+                            OIH_LOGW(TAG, "stream %lu: reader and writer wait for each other, lifting the receive buffer limit",
+                                     (unsigned long)st->id);
+                        }
+                        break;
+                    }
+                }
             } else {
-                uint64_t now = oih_pal_now_ms();
+                jam_since = 0;
+            }
+            if (s->cfg.reader_stall_timeout_ms != 0) {
                 if (deadline == 0) {
                     deadline = now + s->cfg.reader_stall_timeout_ms;
                 }
@@ -687,7 +734,15 @@ static int pump_body_into_stream(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_
                     stalled = true;
                     break;
                 }
-                oih_cond_timedwait(st->cond, st->mx, (uint32_t)(deadline - now));
+                wait_ms = (uint32_t)(deadline - now);
+            }
+            if (s->cfg.deadlock_grace_ms > 0 && (wait_ms == 0 || wait_ms > s->cfg.deadlock_grace_ms)) {
+                wait_ms = s->cfg.deadlock_grace_ms; /* 定期醒来检查写者是否也卡住了 */
+            }
+            if (wait_ms == 0) {
+                oih_cond_wait(st->cond, st->mx);
+            } else {
+                oih_cond_timedwait(st->cond, st->mx, wait_ms);
             }
         }
         if (stalled) {
@@ -1019,6 +1074,7 @@ void oih_yamux_config_init(oih_yamux_config_t *cfg)
     cfg->ping_timeout_ms = OIH_YAMUX_PING_TIMEOUT_MS;
     cfg->conn_write_timeout_ms = OIH_YAMUX_CONN_WRITE_TIMEOUT_MS;
     cfg->reader_stall_timeout_ms = OIH_YAMUX_READER_STALL_TIMEOUT_MS;
+    cfg->deadlock_grace_ms = OIH_YAMUX_DEADLOCK_GRACE_MS;
     cfg->thread_stack = 0;
 }
 

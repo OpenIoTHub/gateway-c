@@ -11,6 +11,7 @@
 /* ---------------- 测试用的"服务端应用" ----------------
  * 每条流的首字节是命令：
  *   'E'            回显直到对端关闭
+ *   'D'            放大回显：收到的每个字节写回两遍，直到对端关闭（应答比请求大，且读写在同一线程）
  *   'S' + u32(BE)  发送 n 字节伪随机数据后关闭（"目标先关闭"）
  *   'N'            在该流上再套一层 yamux（Server 角色），其上的流同样按本协议处理
  */
@@ -46,6 +47,20 @@ static void app_stream_thread(void *p)
             for (;;) {
                 int n = a.io->read(a.io, buf, 32768, -1);
                 if (n <= 0 || a.io->write(a.io, buf, (size_t)n) != n) {
+                    break;
+                }
+            }
+        } else if (cmd == 'D') {
+            for (;;) {
+                int i, n = a.io->read(a.io, buf, 16384, -1);
+                if (n <= 0) {
+                    break;
+                }
+                for (i = n - 1; i >= 0; i--) { /* 原地展开：buf[i] → buf[2i], buf[2i+1] */
+                    buf[2 * i + 1] = buf[i];
+                    buf[2 * i] = buf[i];
+                }
+                if (a.io->write(a.io, buf, (size_t)n * 2) != n * 2) {
                     break;
                 }
             }
@@ -499,6 +514,109 @@ static void test_small_buffers(void)
     pair_close(&p);
 }
 
+/* 受限设备配置下，初始窗口用完之后对端拿到的额度不超过接收缓冲：一条流的应用不读时，
+ * 读线程不会卡在它上面，其他流照常工作（默认配置下的同类用例见 test_no_head_of_line_blocking）。 */
+static void test_small_buffers_credit(void)
+{
+    pair_t p;
+    oih_yamux_config_t cfg;
+    oih_yamux_stream_t *slow;
+    oih_stream_t *io;
+    uint8_t req[5], *got, *expect;
+    uint32_t total = 1u << 20, first = 300u << 10;
+    uint64_t t0;
+
+    oih_yamux_config_init(&cfg);
+    cfg.stream_buf_init = 512;
+    cfg.stream_buf_max = 4096;
+    cfg.max_frame_payload = 1024;
+    cfg.read_buf = 128;
+    pair_open(&p, &cfg);
+    slow = oih_yamux_open(p.client);
+    REQUIRE(slow != NULL);
+    io = oih_yamux_stream_io(slow);
+    req[0] = 'S';
+    oih_put_be32(req + 1, total);
+    CHECK(io->write(io, req, 5) == 5);
+    got = (uint8_t *)malloc(total);
+    expect = (uint8_t *)malloc(total);
+    REQUIRE(got && expect);
+    test_fill(expect, total, 7);
+    /* 先读掉超过初始窗口的一段，然后停止读取 */
+    CHECK(oih_stream_read_full(io, got, first, 20000) == OIH_OK);
+    oih_pal_sleep_ms(200); /* 服务端把仅有的额度（≤ 4 KiB）用完并阻塞 */
+
+    t0 = oih_pal_now_ms();
+    CHECK(echo_over(p.client, 512u << 10, 51));
+    CHECK(oih_pal_now_ms() - t0 < 5000);
+
+    CHECK(oih_stream_read_full(io, got + first, total - first, 20000) == OIH_OK);
+    CHECK(memcmp(got, expect, total) == 0);
+    CHECK(io->read(io, got, 16, 5000) == 0);
+    oih_stream_destroy(io);
+    free(got);
+    free(expect);
+    pair_close(&p);
+}
+
+/* 受限设备配置下的死锁规避。服务端应用把每个字节回写两遍，读写在同一个线程里；客户端一次写完
+ * 256 KiB（用尽初始窗口）。服务端回写满 256 KiB 时自己的发送窗口耗尽，而客户端的补窗帧排在
+ * 服务端还没读进来的那一半请求之后：读线程在等缓冲空间，写者在等窗口。规避机制应在
+ * deadlock_grace_ms 后放宽该流的缓冲上限，传输照常完成（否则要等 reader_stall_timeout 后被 RST）。 */
+static void test_small_buffers_coupled(void)
+{
+    pair_t p;
+    oih_yamux_config_t cfg;
+    oih_yamux_stream_t *st;
+    oih_stream_t *io;
+    writer_arg_t w;
+    oih_thread_t *th;
+    uint8_t *out, *in;
+    uint32_t total = 256u << 10, i;
+    uint64_t t0;
+    int ok;
+
+    oih_yamux_config_init(&cfg);
+    cfg.stream_buf_init = 512;
+    cfg.stream_buf_max = 4096;
+    cfg.max_frame_payload = 1024;
+    cfg.read_buf = 128;
+    cfg.deadlock_grace_ms = 200;
+    cfg.reader_stall_timeout_ms = 20000;
+    pair_open(&p, &cfg);
+    st = oih_yamux_open(p.client);
+    REQUIRE(st != NULL);
+    io = oih_yamux_stream_io(st);
+    out = (uint8_t *)malloc(total);
+    in = (uint8_t *)malloc(total * 2);
+    REQUIRE(out && in);
+    test_fill(out, total, 61);
+    CHECK(io->write(io, "D", 1) == 1);
+    w.io = io;
+    w.data = out;
+    w.len = total;
+    w.ok = 0;
+    t0 = oih_pal_now_ms();
+    th = oih_thread_create(writer_thread, &w, 0);
+    REQUIRE(th != NULL);
+    ok = oih_stream_read_full(io, in, total * 2, 15000) == OIH_OK;
+    oih_thread_join(th);
+    CHECK(ok);
+    CHECK(w.ok);
+    CHECK(oih_pal_now_ms() - t0 < 10000);
+    for (i = 0; ok && i < total; i++) {
+        if (in[2 * i] != out[i] || in[2 * i + 1] != out[i]) {
+            ok = 0;
+        }
+    }
+    CHECK(ok);
+    oih_stream_destroy(io);
+    free(out);
+    free(in);
+    CHECK(echo_over(p.client, 1000, 62)); /* 会话仍然可用 */
+    pair_close(&p);
+}
+
 /* ---------------- 手工构造帧 ---------------- */
 
 #define T_DATA   0
@@ -817,6 +935,8 @@ int main(void)
     RUN(test_session_death_and_timeouts);
     RUN(test_nested_session);
     RUN(test_small_buffers);
+    RUN(test_small_buffers_credit);
+    RUN(test_small_buffers_coupled);
     RUN(test_raw_ping_and_stream);
     RUN(test_raw_protocol_errors);
     RUN(test_raw_backlog_and_limits);

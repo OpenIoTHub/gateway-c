@@ -31,9 +31,10 @@
 #ifndef OIH_YAMUX_STREAM_BUF_INIT
 #define OIH_YAMUX_STREAM_BUF_INIT 4096
 #endif
-/* 每流接收缓冲上限。等于 yamux 窗口（256 KiB）时读线程永不被慢应用阻塞；
- * 小于窗口时省内存，但慢流会队头阻塞整个会话（见 reader_stall_timeout）。
- *                                                              ESP32 建议 16384 */
+/* 每流接收缓冲上限。等于 yamux 窗口（256 KiB）时读线程永不被慢应用阻塞。
+ * 小于窗口时省内存：每条流开头的 256 KiB（协议固定的初始窗口）里，慢流会队头阻塞整个会话
+ * （见 reader_stall_timeout）；这部分消费完后对端拿到的额度不再超过缓冲上限，不再阻塞，
+ * 单流吞吐约为"缓冲上限 / 往返时延"。                           ESP32 建议 16384 */
 #ifndef OIH_YAMUX_STREAM_BUF_MAX
 #define OIH_YAMUX_STREAM_BUF_MAX (256 * 1024)
 #endif
@@ -58,6 +59,12 @@
 /* 仅当接收缓冲上限小于窗口时生效：读线程等待应用消费的上限，超时后 RST 该流。 */
 #ifndef OIH_YAMUX_READER_STALL_TIMEOUT_MS
 #define OIH_YAMUX_READER_STALL_TIMEOUT_MS 30000
+#endif
+/* 仅当接收缓冲上限小于窗口时生效：读线程在等某条流的缓冲空间、而这条流的写者又在等发送窗口
+ * （补窗帧排在未读的数据之后，双方互相等待）持续这么久后，放宽该流的缓冲上限（至多到 256 KiB）
+ * 以解开死锁；分配不到内存时退回到 reader_stall_timeout。0 关闭。 */
+#ifndef OIH_YAMUX_DEADLOCK_GRACE_MS
+#define OIH_YAMUX_DEADLOCK_GRACE_MS 1000
 #endif
 
 /* ---- 网关 ---- */

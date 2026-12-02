@@ -5,7 +5,10 @@
  *   - 网关恒为 Server 角色（接受对端发起的奇数 ID 流）；Client 角色（oih_yamux_open）
  *     同样实现，供测试与将来的访问端复用；
  *   - 每条流的接收缓冲按需增长，上限默认等于 yamux 窗口（256 KiB），读线程因此不会被
- *     消费慢的流阻塞（无队头阻塞、无死锁）；受限设备可调小上限换内存；
+ *     消费慢的流阻塞（无队头阻塞、无死锁）；受限设备可调小上限换内存：协议固定的初始窗口
+ *     超出缓冲上限的部分在消费后不再补给对端，于是只有每条流开头的 256 KiB 可能让读线程
+ *     等待应用消费（期间队头阻塞），此后对端持有的额度不超过缓冲，吞吐约为
+ *     "缓冲上限 / 往返时延"；
  *   - 所有纯头部帧（窗口更新 / Ping / FIN / RST / GoAway）经会话内的发送队列由独立的
  *     发送线程写出，读线程从不直接写底层连接；数据帧由调用 write 的线程直接写出；
  *   - 保活：空闲 keepalive_ms 后发 Ping，ping_timeout_ms 内未收到应答则关闭会话；
@@ -48,6 +51,7 @@ typedef struct {
     uint32_t ping_timeout_ms;
     uint32_t conn_write_timeout_ms;   /* 底层连接写停滞超时，0 不限 */
     uint32_t reader_stall_timeout_ms; /* 见 oih_config.h */
+    uint32_t deadlock_grace_ms;       /* 见 oih_config.h；0 关闭死锁规避 */
     size_t thread_stack;              /* 内部线程栈大小，0 为平台默认 */
 } oih_yamux_config_t;
 
