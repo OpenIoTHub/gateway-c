@@ -88,7 +88,12 @@ if [ -z "${OIH_QEMU_SKIP_BUILD:-}" ]; then
     case "$TARGET" in
         esp32s3|esp32c3|esp32c6|esp32c5) DEFAULTS="$DEFAULTS;sdkconfig.defaults.ble" ;;
     esac
-    # qemu 文件在最后，把蓝牙关掉
+    case "$TARGET" in
+        esp32|esp32s2|esp32s3|esp32c5|esp32c61|esp32p4)
+            DEFAULTS="$DEFAULTS;sdkconfig.defaults.psram"
+            ;;
+    esac
+    # qemu 文件在最后，把蓝牙和外置 PSRAM 关掉
     DEFAULTS="$DEFAULTS;sdkconfig.defaults.qemu"
     (cd "$PROJ" && idf.py -B "$BUILD" -D IDF_TARGET="$TARGET" -D SDKCONFIG="$BUILD/sdkconfig" \
         -D "SDKCONFIG_DEFAULTS=$DEFAULTS" build) >"$WORK/build.log" 2>&1 ||

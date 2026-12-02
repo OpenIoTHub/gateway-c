@@ -25,6 +25,11 @@ idf_component_register(
         app_update esp_app_format esp_driver_gpio
 )
 
+# 只有打开外置 PSRAM 的芯片才有 esp_psram 组件。C3 / C6 没有，不能写进固定依赖。
+if(CONFIG_SPIRAM)
+    idf_component_optional_requires(PRIVATE esp_psram)
+endif()
+
 # QEMU 的 open_eth 驱动（main/openeth_mac.c）要用到 ESP-IDF 组件里未公开的寄存器头文件。
 # 只在启用该驱动的构建里编译，避免 Wi-Fi 目标去包含这块仅供仿真的代码。
 if(CONFIG_ETH_USE_OPENETH)

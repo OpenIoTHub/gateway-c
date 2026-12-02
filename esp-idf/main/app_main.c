@@ -16,8 +16,12 @@
 #include "sdkconfig.h"
 
 #include "esp_idf_version.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#if CONFIG_SPIRAM
+#include "esp_psram.h"
+#endif
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -73,6 +77,12 @@ static void log_stats(void)
     ESP_LOGI(TAG, "内存：空闲 %u 字节，历史最低 %u；网关线程：存活 %u，峰值 %u，创建失败 %u",
              (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(), (unsigned)alive,
              (unsigned)peak, (unsigned)failed);
+#if CONFIG_SPIRAM
+    if (esp_psram_is_initialized()) {
+        ESP_LOGI(TAG, "外置 PSRAM：共 %u 字节，空闲 %u", (unsigned)esp_psram_get_size(),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    }
+#endif
     for (i = 0; i < n; i++) {
         ESP_LOGI(TAG, "线程栈 %u 字节：最小剩余 %u（已退出 %u 个，存活 %u 个）", (unsigned)stacks[i].stack_size,
                  (unsigned)stacks[i].min_free, (unsigned)stacks[i].samples, (unsigned)stacks[i].live);

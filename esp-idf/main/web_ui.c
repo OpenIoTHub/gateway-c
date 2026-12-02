@@ -9,7 +9,11 @@
 
 #include "cJSON.h"
 #include "esp_app_desc.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
+#if CONFIG_SPIRAM
+#include "esp_psram.h"
+#endif
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -167,7 +171,8 @@ static const char k_index_html[] =
     "if(e){e.className=v.online?'ok':'bad';e.textContent=v.online?'在线':'离线'}});"
     "document.getElementById('info').innerHTML='gateway-c '+esc(s.version)+' · '+esc(s.target)+' · ESP-IDF '+esc(s.idf)"
     "+'<br>网关 ID '+esc(s.uuid)+'<br>已运行 '+s.uptime+' 秒'"
-    "+'<br>空闲内存 '+s.heap_free+' 字节（最低 '+s.heap_min+'）';"
+    "+'<br>空闲内存 '+s.heap_free+' 字节（最低 '+s.heap_min+'）'"
+    "+(s.psram?'<br>外置 PSRAM '+s.psram+' 字节（空闲 '+s.psram_free+'）':'');"
     "var box=document.getElementById('wbox');"
     "var band=s.channel>=36?'5GHz':(s.channel>0?'2.4GHz':'');"
     "if(s.link==='wifi'){box.style.display='block';"
@@ -335,6 +340,14 @@ static esp_err_t status_get(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "uptime", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddNumberToObject(root, "heap_free", (double)esp_get_free_heap_size());
     cJSON_AddNumberToObject(root, "heap_min", (double)esp_get_minimum_free_heap_size());
+#if CONFIG_SPIRAM
+    cJSON_AddNumberToObject(root, "psram",
+                            esp_psram_is_initialized() ? (double)esp_psram_get_size() : 0);
+    cJSON_AddNumberToObject(root, "psram_free", (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+#else
+    cJSON_AddNumberToObject(root, "psram", 0);
+    cJSON_AddNumberToObject(root, "psram_free", 0);
+#endif
     cJSON_AddBoolToObject(root, "tls", oih_tls_available());
 #if CONFIG_OIH_P2P
     cJSON_AddBoolToObject(root, "p2p", 1);

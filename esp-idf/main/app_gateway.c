@@ -7,6 +7,9 @@
 #include "sdkconfig.h"
 
 #include "esp_log.h"
+#if CONFIG_SPIRAM
+#include "esp_psram.h"
+#endif
 
 #include "app_config.h"
 #include "net.h"
@@ -147,6 +150,36 @@ static void register_http_service(void)
     oih_gateway_register_service(s_gw, &e);
 }
 
+/* 有外置 PSRAM 时把流量缓冲放大。这些块都大于 4 KB，malloc 会放进 PSRAM，
+ * 片内 DRAM 仍留给 Wi-Fi DMA 和任务栈。没有颗粒时保持 Kconfig 里的小缓冲。 */
+static void apply_psram_buffers(oih_gateway_config_t *cfg)
+{
+#if CONFIG_SPIRAM
+    size_t sz = esp_psram_is_initialized() ? esp_psram_get_size() : 0;
+
+    if (sz >= 4u * 1024u * 1024u) {
+        cfg->mux.stream_buf_init = 16u * 1024u;
+        cfg->mux.stream_buf_max = 128u * 1024u;
+        cfg->mux.max_frame_payload = 16u * 1024u;
+        cfg->mux.read_buf = 8192;
+        cfg->pump_buf = 32u * 1024u;
+    } else if (sz >= 1024u * 1024u) {
+        cfg->mux.stream_buf_init = 8u * 1024u;
+        cfg->mux.stream_buf_max = 64u * 1024u;
+        cfg->mux.max_frame_payload = 8u * 1024u;
+        cfg->mux.read_buf = 4096;
+        cfg->pump_buf = 16u * 1024u;
+    } else {
+        ESP_LOGI(TAG, "没有可用的外置 PSRAM，转发缓冲保持省内存配置");
+        return;
+    }
+    ESP_LOGI(TAG, "外置 PSRAM %u KiB：流接收缓冲 %u KiB，数据泵 %u KiB", (unsigned)(sz / 1024),
+             (unsigned)(cfg->mux.stream_buf_max / 1024), (unsigned)(cfg->pump_buf / 1024));
+#else
+    (void)cfg;
+#endif
+}
+
 int app_gateway_start(void)
 {
     oih_gateway_config_t cfg;
@@ -159,6 +192,7 @@ int app_gateway_start(void)
     }
     /* 缓冲与上限的缺省值已经由 Kconfig 经编译定义写进 oih_config.h 的宏 */
     oih_gateway_config_init(&cfg);
+    apply_psram_buffers(&cfg);
     cfg.version = OIH_GATEWAY_VERSION;
     cfg.handler_stack = CONFIG_OIH_HANDLER_STACK;
     cfg.mux.thread_stack = CONFIG_OIH_YAMUX_STACK;

@@ -38,6 +38,8 @@ ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，连上路由器后
 
 蓝牙只在配网阶段初始化。进入正常联网之前调用 `esp_bt_mem_release()`，把控制器占用的内存还给网关。配网用的静态缓冲仍然留在固件里，大约两三千字节。
 
+ESP32、S2、S3、C5、C61、P4 的构建会打开外置 PSRAM（`sdkconfig.defaults.psram`）。板上有颗粒时，大于 4 KB 的分配优先放进 PSRAM：每条流转发缓冲提到 64 KB（4 MB 及以上提到 128 KB），数据泵提到 16 KB 或 32 KB，单流吞吐不再被 4 KB 窗口卡住。没有颗粒时照常启动，缓冲保持原来的省内存配置。S3 默认按四线初始化，八线颗粒会初始化失败并退回片内内存。C3 和 C6 的 ESP-IDF 没有外置 PSRAM 驱动。
+
 分区表是 4 MB Flash、两个 1920 KB 的 OTA 分区（`partitions.csv`）。下面的体积是 `idf.py size` 的静态数字，优化是体积优先（`-Os`）。运行时堆只在 QEMU 的 esp32c3 上量过。
 
 | 构建 | 镜像 (.bin) | Flash 代码 | Flash 只读数据 | 静态 DRAM | DRAM 总量 | 分区剩余 |
@@ -50,7 +52,7 @@ C3 的静态 DRAM 把配网用的 NimBLE 算了进去。正常联网前 `esp_bt_
 
 QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention + 10 KiB + 7 KiB RTC。初始化结束时空闲约 159 KiB。一次成功的 8 MiB 回显期间历史最低约 85 KiB，结束后空闲约 140 KiB。
 
-线程栈（Kconfig 缺省，单位是字节）：普通线程 4096，流转发与登录 5120，yamux 读写 3584，TLS 握手 10240（用完即退出）。每个 yamux 会话最多 8 条流，每条流的接收缓冲上限 4 KiB，每个方向的转发缓冲 1428 字节。16 条流同时各传 256 KiB 超出这个预算。
+线程栈（Kconfig 缺省，单位是字节）：普通线程 4096，流转发与登录 5120，yamux 读写 3584，TLS 握手 10240（用完即退出）。每个 yamux 会话最多 8 条流。没有外置 PSRAM 时，每条流的接收缓冲上限 4 KiB，每个方向的转发缓冲 1428 字节。16 条流同时各传 256 KiB 超出这个预算。
 
 ## QEMU 验证
 
@@ -77,4 +79,4 @@ QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention
 
 `components/oih_gateway/CMakeLists.txt` 按名字列出核心文件，不按目录通配。当前纳入的是日志、工具、流、消息、yamux、网关、转发、子服务，以及按 Kconfig 打开的 WebSocket、P2P（Reed-Solomon、FEC、KCP）、mDNS。
 
-`src/core` 里还有 `oih_grpc.c`、`oih_h2.c`、`oih_hpack.c`、`oih_ipv6.c`。它们被桌面版的登录服务和自动配置使用，这份固件的源文件没有引用，所以没有编进来。
+`src/core` 里的 `oih_grpc.c`、`oih_h2.c`、`oih_hpack.c` 在打开「从服务器获取配置」时编进来，和桌面版的自动配置走同一条一元调用。`oih_ipv6.c` 这份固件没有引用。
