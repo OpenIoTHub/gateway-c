@@ -41,6 +41,17 @@ int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array);
  * 返回追加的条数；套接字打不开时返回 0。 */
 int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJSON *array);
 
+/* ---------------- 域名线格式工具（浏览器与响应器 oih_mdns_responder.h 共用） ---------------- */
+
+#define OIH_MDNS_MAX_NAME 256 /* 线格式域名的最大长度（含结尾的根标签） */
+
+/* "a.b.c" → 线格式（按点切分标签）。返回长度，-1 表示非法或缓冲不足。 */
+int oih_mdns_name_from_text(const char *text, uint8_t *wire, size_t cap);
+/* 从报文的 *off 处读一个域名（展开压缩指针）；成功后 *off 指向域名之后。返回长度，-1 表示非法。 */
+int oih_mdns_name_read(const uint8_t *pkt, size_t len, size_t *off, uint8_t *wire, size_t cap);
+/* 线格式域名比较（ASCII 不区分大小写）。 */
+bool oih_mdns_name_equal(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen);
+
 #ifdef __cplusplus
 }
 #endif

@@ -21,6 +21,27 @@ oih_add_test(test_ws)       # WebSocket 客户端
 oih_add_test(test_mdns)     # mDNS 浏览器的报文生成与解析
 oih_add_test(test_gateway pty_helper.c)  # 网关核心端到端（进程内假服务器）
 
+# ---- 可裁剪能力的测试 ----
+if(OIH_WITH_MDNS_RESPONDER)
+    oih_add_test(test_mdns_responder)    # mDNS 响应器：报文逻辑、畸形查询、真实套接字
+endif()
+if(OIH_WITH_GRPC)
+    oih_add_test(test_hpack)             # HPACK：RFC 7541 附录 C、Go 生成的向量、非法与随机输入
+    oih_add_test(test_grpc)              # HTTP/2 + gRPC：端到端、帧级一致性、畸形帧与模糊输入
+    # 这两个测试直接使用核心内部的 HPACK / HTTP/2 接口
+    target_include_directories(test_hpack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
+    target_include_directories(test_grpc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
+    oih_add_test(test_app)               # 命令行程序的 gRPC 部分：GatewayLoginManager、自动申请凭据的纯函数
+endif()
+
+# 与真实的 Go 协议栈互通（grpc-go 客户端探测本地 gRPC；grpc-go + TLS 的假管理后端验证自动申请凭据）。
+# 需要 Go 工具链，找不到（或无法构建 tests/gotools）时该用例被跳过。全程只用本机回环。
+if(OIH_WITH_GRPC AND NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
+    add_test(NAME go_interop
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/run_go_interop.sh $<TARGET_FILE:gateway-c>)
+    set_tests_properties(go_interop PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+endif()
+
 # 可移植性约束：src/core 与公共头文件不得直接包含系统头文件
 add_test(NAME core_portability
     COMMAND ${CMAKE_COMMAND}

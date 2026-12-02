@@ -789,40 +789,4 @@ const char *oih_pal_arch(void)
 #endif
 }
 
-/* ---------------- 串口：Windows 上未实现 ---------------- */
-
-oih_serial_t *oih_serial_open(const oih_serial_opts_t *opts, char *err, size_t errcap)
-{
-    (void)opts;
-    if (err && errcap > 0) {
-        snprintf(err, errcap, "serial port is not supported on windows by gateway-c");
-    }
-    return NULL;
-}
-
-int oih_serial_read(oih_serial_t *s, void *buf, size_t len, int timeout_ms)
-{
-    (void)s;
-    (void)buf;
-    (void)len;
-    (void)timeout_ms;
-    return OIH_ERR;
-}
-
-int oih_serial_write(oih_serial_t *s, const void *buf, size_t len)
-{
-    (void)s;
-    (void)buf;
-    (void)len;
-    return OIH_ERR;
-}
-
-void oih_serial_shutdown(oih_serial_t *s)
-{
-    (void)s;
-}
-
-void oih_serial_close(oih_serial_t *s)
-{
-    (void)s;
-}
+/* 串口（oih_serial_*）的 Windows 实现在 serial_win32.c。 */

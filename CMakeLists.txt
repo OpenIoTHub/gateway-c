@@ -13,6 +13,10 @@ endif()
 # ---- 选项 ----
 set(OIH_WITH_TLS "AUTO" CACHE STRING "TLS 支持（ConnectSTCP / ConnectWss / CheckStatus tls）：AUTO | ON | OFF")
 set_property(CACHE OIH_WITH_TLS PROPERTY STRINGS AUTO ON OFF)
+set(OIH_WITH_SSH "AUTO" CACHE STRING "SSH 支持（ConnectSSH，libssh2 后端）：AUTO | ON | OFF")
+set_property(CACHE OIH_WITH_SSH PROPERTY STRINGS AUTO ON OFF)
+option(OIH_WITH_MDNS_RESPONDER "mDNS 通告（_openiothub-gateway._tcp 响应器）" ON)
+option(OIH_WITH_GRPC "HTTP/2 + 一元 gRPC：本地 GatewayLoginManager、首次运行自动申请凭据（后者还需要 TLS）" ON)
 option(OIH_BUILD_TESTS "构建单元测试" ON)
 option(OIH_STATIC "静态链接可执行文件（musl 等）" OFF)
 set(OIH_BUILD_COMMIT "" CACHE STRING "写入 --version 输出的提交号")
@@ -53,11 +57,33 @@ set(OIH_CORE_SOURCES
     src/core/oih_p2p.c
 )
 
+# ---- 可裁剪的核心扩展 ----
+# 每项能力自成文件，核心的其他文件不引用它们的符号：受限目标（ESP-IDF 等）不需要时不编译对应文件即可。
+# IPv6 直连监听（默认不开启，由应用调用 oih_gateway_start_ipv6_listener）
+list(APPEND OIH_CORE_SOURCES src/core/oih_ipv6.c)
+# 特性宏（OIH_ENABLE_*）：未定义时对应的源文件编译为空，核心不引用相关的平台接口
+set(OIH_FEATURE_DEFINITIONS "")
+# mDNS 响应器：需要平台实现 oih_pal.h"网络接口"一节（netif_*.c）
+if(OIH_WITH_MDNS_RESPONDER)
+    list(APPEND OIH_CORE_SOURCES src/core/oih_mdns_responder.c)
+    list(APPEND OIH_FEATURE_DEFINITIONS OIH_ENABLE_MDNS_RESPONDER=1)
+endif()
+# HTTP/2（h2c 服务端 + 客户端）、HPACK、一元 gRPC 与 protobuf 小工具：只依赖 PAL 的套接字与线程
+if(OIH_WITH_GRPC)
+    list(APPEND OIH_CORE_SOURCES
+        src/core/oih_hpack.c
+        src/core/oih_h2.c
+        src/core/oih_grpc.c
+    )
+    list(APPEND OIH_FEATURE_DEFINITIONS OIH_ENABLE_GRPC=1)
+endif()
+
 # ---- 平台抽象层 ----
 if(WIN32)
     set(OIH_PLATFORM_SOURCES
         src/platform/win32/pal_win32.c
         src/platform/win32/sysinfo_win32.c
+        src/platform/win32/serial_win32.c
     )
     set(OIH_PLATFORM_LIBS ws2_32 iphlpapi advapi32)
 else()
@@ -69,6 +95,20 @@ else()
     set(THREADS_PREFER_PTHREAD_FLAG ON)
     find_package(Threads REQUIRED)
     set(OIH_PLATFORM_LIBS Threads::Threads)
+endif()
+
+# ---- 可裁剪能力的平台部分 ----
+if(OIH_WITH_MDNS_RESPONDER)
+    if(WIN32)
+        list(APPEND OIH_PLATFORM_SOURCES src/platform/win32/netif_win32.c)
+    else()
+        list(APPEND OIH_PLATFORM_SOURCES src/platform/posix/netif_posix.c)
+    endif()
+endif()
+# tap / tun 子服务：目前只有 Linux / Android（/dev/net/tun）的实现；其他平台收到请求直接关流
+if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
+    list(APPEND OIH_PLATFORM_SOURCES src/platform/posix/tuntap_posix.c)
+    list(APPEND OIH_FEATURE_DEFINITIONS OIH_ENABLE_TUNTAP=1)
 endif()
 
 # ---- TLS（可选特性）----
@@ -91,6 +131,41 @@ else()
 endif()
 message(STATUS "gateway-c: TLS backend = ${OIH_TLS_BACKEND}")
 
+# ---- SSH（可选特性，ConnectSSH）----
+# 与 TLS 相同的约定：AUTO 在本机编译时找到 libssh2 就启用，交叉编译时不查找；
+# ON 必须找到（交叉编译时由调用者提供目标平台的 libssh2）；OFF 强制关闭。
+set(OIH_SSH_BACKEND "none")
+if(NOT OIH_WITH_SSH STREQUAL "OFF")
+    if(OIH_WITH_SSH STREQUAL "ON" OR NOT CMAKE_CROSSCOMPILING)
+        # 优先用 pkg-config（静态链接时能带出 libssh2 自身的依赖），否则直接找头文件与库
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(OIH_LIBSSH2 QUIET IMPORTED_TARGET libssh2)
+        endif()
+        if(OIH_LIBSSH2_FOUND)
+            set(OIH_SSH_LIBS PkgConfig::OIH_LIBSSH2)
+            set(OIH_SSH_BACKEND "libssh2")
+        else()
+            find_path(OIH_LIBSSH2_INCLUDE_DIR libssh2.h)
+            find_library(OIH_LIBSSH2_LIBRARY NAMES ssh2 libssh2)
+            if(OIH_LIBSSH2_INCLUDE_DIR AND OIH_LIBSSH2_LIBRARY)
+                set(OIH_SSH_LIBS ${OIH_LIBSSH2_LIBRARY})
+                set(OIH_SSH_INCLUDE_DIRS ${OIH_LIBSSH2_INCLUDE_DIR})
+                set(OIH_SSH_BACKEND "libssh2")
+            endif()
+        endif()
+    endif()
+    if(OIH_WITH_SSH STREQUAL "ON" AND OIH_SSH_BACKEND STREQUAL "none")
+        message(FATAL_ERROR "OIH_WITH_SSH=ON 但找不到 libssh2（pkg-config libssh2，或 libssh2.h 与 libssh2 库）")
+    endif()
+endif()
+if(OIH_SSH_BACKEND STREQUAL "libssh2")
+    list(APPEND OIH_PLATFORM_SOURCES src/platform/ssh/ssh_libssh2.c)
+    list(APPEND OIH_PLATFORM_LIBS ${OIH_SSH_LIBS})
+    list(APPEND OIH_FEATURE_DEFINITIONS OIH_ENABLE_SSH=1)
+endif()
+message(STATUS "gateway-c: SSH backend = ${OIH_SSH_BACKEND}")
+
 add_library(oihgateway STATIC
     ${OIH_CORE_SOURCES}
     ${OIH_PLATFORM_SOURCES}
@@ -102,7 +177,10 @@ target_include_directories(oihgateway PUBLIC
     third_party/qrcodegen
     third_party/ikcp
 )
-target_compile_definitions(oihgateway PUBLIC CJSON_NESTING_LIMIT=64)
+if(OIH_SSH_INCLUDE_DIRS)
+    target_include_directories(oihgateway PRIVATE ${OIH_SSH_INCLUDE_DIRS})
+endif()
+target_compile_definitions(oihgateway PUBLIC CJSON_NESTING_LIMIT=64 ${OIH_FEATURE_DEFINITIONS})
 target_compile_options(oihgateway PRIVATE ${OIH_WARNINGS})
 target_link_libraries(oihgateway PUBLIC ${OIH_PLATFORM_LIBS})
 
@@ -111,6 +189,9 @@ set(OIH_APP_SOURCES
     src/app/config.c
     src/app/qr.c
     src/app/http_server.c
+    src/app/advertise.c
+    src/app/login_service.c
+    src/app/autosetup.c
 )
 add_library(oihapp STATIC ${OIH_APP_SOURCES})
 target_include_directories(oihapp PUBLIC src/app)

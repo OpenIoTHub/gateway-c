@@ -106,6 +106,46 @@ static void do_connect_ws(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, boo
     join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
 }
 
+/* ---------------- SSH（可选后端，OIH_ENABLE_SSH） ---------------- */
+
+#if defined(OIH_ENABLE_SSH) && OIH_ENABLE_SSH
+/* 对应 conn/ssh.go 的 JoinSSH：密码登录目标、申请 pty、启动 shell，随后流与 shell 的输入输出对接。
+ * 与 Go 版的差异：拨号或认证失败时关流（Go 版不关）；shell 结束后关流。 */
+static void do_connect_ssh(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+{
+    char host[256], user[128], err[200];
+    const char *pw = oih_msg_str(m, "PassWord", "");
+    size_t pw_len = strlen(pw), i;
+    char *password = (char *)malloc(pw_len + 1);
+    int port = oih_msg_int(m, "TargetPort", 0);
+    oih_stream_t *t = NULL;
+
+    snprintf(host, sizeof(host), "%s", oih_msg_str(m, "TargetIP", ""));
+    snprintf(user, sizeof(user), "%s", oih_msg_str(m, "UserName", ""));
+    if (password) {
+        memcpy(password, pw, pw_len + 1);
+    }
+    oih_msg_free(m);
+    OIH_LOGI(TAG, "处理SSH连接: %s@%s:%d", user, host, port); /* 口令不写日志 */
+    err[0] = '\0';
+    if (password) {
+        volatile char *wipe = password;
+        t = oih_ssh_dial(host, port, user, password, gw->cfg.dial_timeout_ms, err, sizeof(err));
+        for (i = 0; i < pw_len; i++) {
+            wipe[i] = 0; /* 用完即擦除口令的副本 */
+        }
+        free(password);
+    }
+    if (!t) {
+        OIH_LOGW(TAG, "SSH连接失败: %s@%s:%d: %s", user, host, port, err[0] ? err : "out of memory");
+        oih_stream_destroy(io);
+        return;
+    }
+    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
+    OIH_LOGI(TAG, "SSH会话结束: %s@%s:%d", user, host, port);
+}
+#endif
+
 /* ---------------- 串口 ---------------- */
 
 typedef struct {
@@ -313,6 +353,10 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
             do_connect_ws(gw, io, &m, true);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_SERIAL)) {
             do_connect_serial(gw, io, &m);
+#if defined(OIH_ENABLE_SSH) && OIH_ENABLE_SSH
+        } else if (oih_msg_is(&m, OIH_MT_CONNECT_SSH)) {
+            do_connect_ssh(gw, io, &m);
+#endif
         } else if (oih_msg_is(&m, OIH_MT_NEW_SERVICE)) {
             oih_service_handle(gw, io, &m);
         } else if (oih_msg_is(&m, OIH_MT_NEW_SUB_SESSION)) {
@@ -333,7 +377,7 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
             oih_msg_free(&m);
             do_delete_jwt(gw, srv, io);
         } else {
-            /* ConnectSSH 以及不该出现在网关侧的消息类型：关流 */
+            /* 不该出现在网关侧的消息类型（以及未启用 SSH 后端的构建里的 ConnectSSH）：关流 */
             OIH_LOGW(TAG, "不支持的消息类型: %s", m.type);
             oih_stream_destroy(io);
         }

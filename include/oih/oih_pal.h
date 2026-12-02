@@ -191,6 +191,39 @@ int oih_serial_write(oih_serial_t *s, const void *buf, size_t len);
 void oih_serial_shutdown(oih_serial_t *s); /* 唤醒阻塞的读写（幂等） */
 void oih_serial_close(oih_serial_t *s);
 
+/* ---------------- 网络接口（可选：仅 mDNS 响应器 oih_mdns_responder.c 使用） ---------------- */
+/* 不编译 mDNS 响应器（OIH_ENABLE_MDNS_RESPONDER 未定义为 1）的平台不需要实现本节的函数。 */
+
+typedef struct {
+    uint32_t index;     /* 系统的接口索引（同一接口上的各个地址相同） */
+    bool loopback;
+    uint8_t prefix_len; /* 子网前缀长度（取不到时为 0） */
+    oih_addr_t addr;    /* IPv4，或 IPv6（链路本地地址带 scope_id）；port 恒为 0 */
+} oih_netif_addr_t;
+
+/* 列出处于 UP 状态且支持组播的接口上的地址。返回写入 out 的条数（可能为 0），OIH_ERR 表示失败。 */
+int oih_pal_netif_addrs(oih_netif_addr_t *out, int max);
+/* 第一个非回环接口的硬件地址。OIH_OK 成功，取不到返回 OIH_ERR。 */
+int oih_pal_mac_address(uint8_t mac[6]);
+/* IPv4：在地址为 ifaddr 的接口上加入组播组（oih_sock_udp_join_group 只加入默认接口）。 */
+int oih_sock_udp_join_group_on(oih_sock_t *s, const oih_addr_t *group, const oih_addr_t *ifaddr);
+/* IPv4：选择此后发送组播报文的出口接口（按接口地址）。 */
+int oih_sock_udp_set_multicast_if(oih_sock_t *s, const oih_addr_t *ifaddr);
+
+/* ---------------- 虚拟网卡（可选：tap / tun 子服务） ---------------- */
+/* 只有构建时定义了 OIH_ENABLE_TUNTAP=1 核心才会调用本节的函数（否则 tap / tun 请求直接关流）。 */
+
+typedef struct oih_tuntap oih_tuntap_t;
+
+/* 创建一个 TAP 设备（二层，不带额外的包头），按 gateway-go 的约定命名并配置地址
+ * 192.168.69.1/24、置为 UP。需要特权。失败或平台不支持时返回 NULL，原因写入 err。 */
+oih_tuntap_t *oih_tuntap_open(char *err, size_t errcap);
+/* 读一帧 / 写一帧，语义同 oih_sock_recv / oih_sock_send（数据报）。 */
+int oih_tuntap_read(oih_tuntap_t *t, void *buf, size_t len, int timeout_ms);
+int oih_tuntap_write(oih_tuntap_t *t, const void *buf, size_t len);
+void oih_tuntap_shutdown(oih_tuntap_t *t); /* 唤醒阻塞的读写（幂等） */
+void oih_tuntap_close(oih_tuntap_t *t);
+
 #ifdef __cplusplus
 }
 #endif

@@ -20,15 +20,36 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 | --- | --- | --- |
 | `-c, --config <path>` | `GatewayConfigFilePath` | 配置文件，默认 `./gateway-go.yaml`（snap 环境为 `$SNAP_USER_DATA/gateway-go.yaml`） |
 | `-t, --token <token>` | `GatewayLoginToken` | 网关 token |
+| `--grpc-port <port>` | `GatewayGrpcPort` | 本地 gRPC（`GatewayLoginManager`）端口，默认 55443 |
+| `--ipv6-listen` | `GatewayEnableIPv6Listen=1` | 开启 IPv6 直连监听（默认关闭，见「与 gateway-go 的差异」） |
+| — | `OIH_PUBLIC_IPV6` | `GetIPv6Addr` 对外报告的 IPv6。给定合法地址后直接使用该地址，不再做路由探测，也不访问公网 |
+| — | `OIH_IOT_MANAGER_ADDR` | 首次运行申请凭据的管理后端，默认 `api.iot-manager.iothub.cloud:50051`；`off` 表示不访问 |
 | — | `OIH_LOG_LEVEL` | 日志级别 `debug`/`info`/`warn`/`error`，默认 `info` |
+| — | `HTTPS_PROXY` | 自动申请凭据时与 grpc-go 一样走 HTTP CONNECT；代理不可用则失败，不绕过代理直连 |
+| — | `SSL_CERT_FILE` | OpenSSL 默认信任库会读取它。`ConnectSTCP` 与自动申请凭据都用它校验服务端证书 |
+
+`GatewayEnableIPv6Listen` 非空且不是 `0` / `false` 即开启。`OIH_PUBLIC_IPV6` 只在监听开启时生效；
+不是合法 IPv6 地址时忽略并打一条警告。
 
 ## 编译选项
 
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
-| `OIH_WITH_TLS` | `AUTO` | `ConnectSTCP`、`ConnectWss`、`CheckStatus(tls)` 的后端。`AUTO` 在本机编译时找到 OpenSSL 就启用；交叉编译时不查找 OpenSSL，需 `-DOIH_WITH_TLS=ON` 并提供目标平台的 OpenSSL 才启用。`OFF` 强制关闭 |
+| `OIH_WITH_TLS` | `AUTO` | `ConnectSTCP`、`ConnectWss`、`CheckStatus(tls)`、自动申请凭据的后端。`AUTO` 在本机编译时找到 OpenSSL 就启用；交叉编译时不查找 OpenSSL，需 `-DOIH_WITH_TLS=ON` 并提供目标平台的 OpenSSL 才启用。`OFF` 强制关闭 |
+| `OIH_WITH_SSH` | `AUTO` | `ConnectSSH`（libssh2）。查找方式与 `OIH_WITH_TLS` 相同：本机找到就启用，交叉编译时 `AUTO` 不查找 |
+| `OIH_WITH_GRPC` | `ON` | HTTP/2（h2c）与一元 gRPC：本地 `GatewayLoginManager`，以及自动申请凭据的客户端（后者还需要 TLS） |
+| `OIH_WITH_MDNS_RESPONDER` | `ON` | 在局域网通告 `_openiothub-gateway._tcp` |
 | `OIH_STATIC` | `OFF` | 静态链接可执行文件 |
 | `OIH_BUILD_TESTS` | `ON` | 编译单元测试（`ctest`） |
+
+关掉某一项时，对应源文件编译为空（或不加入构建），核心的其他文件不引用它依赖的平台接口。
+CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESPONDER`、`OIH_ENABLE_SSH`、
+`OIH_ENABLE_TUNTAP`（最后一项不由选项控制，只在 Linux / Android 上定义）。
+`tap` / `tun` 目前没有关闭用的 CMake 选项：非 Linux、非 Android 的平台不编译那段代码，收到请求直接关流。
+
+内存上限在 `include/oih/oih_config.h`（`OIH_GRPC_MAX_MESSAGE`、`OIH_H2_*` 等），都可以用 `-D` 覆盖。
+HPACK 静态表与 Huffman 树在 `src/core/oih_hpack_tables.h`，由 `tools/gen_hpack_tables.py` 从
+`golang.org/x/net/http2/hpack` 生成；正常构建不需要再跑这个脚本。
 
 ## 功能对照（相对 gateway-go）
 
@@ -37,45 +58,61 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 | 登录、断线重连、多服务器 | ✅ | |
 | 工作连接（`RequestNewWorkConn` / `GatewayWorkConn`） | ✅ | |
 | `ConnectTCP` / `ConnectUDP` | ✅ | 拨号失败会关闭流 |
-| `ConnectSTCP` | ✅ | 需要 OpenSSL 后端 |
+| `ConnectSTCP` | ✅ | 需要 OpenSSL 后端；信任库含 `SSL_CERT_FILE` |
 | `ConnectWs` / `ConnectWss` | ✅ | `wss` 需要 OpenSSL 后端 |
-| `ConnectSSH` | ❌ | 未实现（收到后关闭流） |
-| `ConnectSerialPort` | ✅ | POSIX 与 Windows；支持波特率、数据位、停止位、校验、RTS/CTS、读超时，RS485 相关选项未实现 |
+| `ConnectSSH` | ✅ | `OIH_WITH_SSH`。密码认证、不校验主机密钥、`xterm` 80×25 伪终端 + shell |
+| `ConnectSerialPort` | ✅ | POSIX 用伪终端做过往返测试。Windows 为 CreateFile + DCB + 重叠 I/O，MinGW 交叉编译通过，**未在 Windows 上运行验证**。RS485 相关选项未实现 |
 | `NewSubSession`、`Ping`、`CheckStatusRequest` | ✅ | |
 | P2P（`ReqNewP2PCtrlAsServer` / `AsClient`） | ✅ | KCP + FEC(10,3)，Reed-Solomon 编码与恢复均为自实现 |
 | `mDNSFind` | ✅ | 真实网络浏览，并入本机注册的服务 |
 | `scanPort` | ✅ | |
 | `GetSystemStatus` | ✅ | |
 | `ListenMulticastUDP` | ✅ | |
-| `GetIPv6Addr` | ✅ | 仅回连方向 |
-| IPv6 直连监听 | ❌ | 未实现 |
-| `tap` / `tun` | ❌ | 未实现（收到后关闭流） |
+| `GetIPv6Addr` | ✅ | 回连方向始终可用；监听端口见下一行 |
+| IPv6 直连监听 | ✅ | **默认关闭**。`--ipv6-listen` 或 `GatewayEnableIPv6Listen=1` |
+| `tap` / `tun` | ⚠️ | 仅 Linux / Android（`/dev/net/tun`）。musl 与 Android NDK 交叉编译通过，**未运行验证**（创建网卡需要 root） |
 | `DeleteGatewayJwt` | ✅ | 删除本地凭据、应答 `OK`、断开该服务器（Go 版为空实现） |
 | 终端二维码、内置 HTTP 页面（默认 34323） | ✅ | `/` 为页面，`/DisplayQrHandler` 返回 SVG |
-| 本地 gRPC `GatewayLoginManager`（55443） | ❌ | 未实现 |
-| mDNS 通告 `_openiothub-gateway._tcp` | ❌ | 未实现（本地 HTTP 服务只登记在 `mDNSFind` 的结果里，不对外广播） |
-| 首次运行自动向云端申请凭据 | ❌ | 未实现，凭据通过 `-t` 或配置文件提供 |
+| 本地 gRPC `GatewayLoginManager`（55443） | ✅ | h2c、一元调用；不提供 gRPC reflection。端口见 `--grpc-port` |
+| mDNS 通告 `_openiothub-gateway._tcp` | ✅ | 实例名 `OpenIoTHubGateway-<uuid>`，端口是本地 gRPC 端口；gRPC 没监听成功则不通告。退出时发 goodbye |
+| 首次运行自动向云端申请凭据 | ✅ | 配置里没有 token 时，经 TLS 上的 gRPC 调用 `GenerateJwtQRCodePair`。需要 TLS 与 gRPC；`OIH_IOT_MANAGER_ADDR=off` 关闭 |
 
 ## 与 gateway-go 的差异
 
 - **拨号失败会关闭流**。Go 版在 `ConnectTCP` 等拨号失败时不关流，访问端只能等自己的超时。
+  `ConnectSSH`（握手、认证、申请终端失败）与 `tap` / `tun`（创建失败）同样直接关流。
 - **`scanPort` 正常返回结果**。Go 版的实现在扫描结束时死锁。
 - **`DeleteGatewayJwt` 会真正删除凭据并断开连接**。Go 版收到后不做任何事。
-- 没有本地 gRPC 服务，也不在局域网广播自己的 mDNS 记录。
-- IPv6 只实现了 `GetIPv6Addr` 的回连，没有入站监听。
-- 交叉编译且 `OIH_WITH_TLS=AUTO` 时不含 TLS，`ConnectSTCP` / `ConnectWss` 不可用。
+- **IPv6 直连监听默认关闭**。这个入口在协议上没有任何认证（Go 版源码中标注为 TODO）：
+  任何能连到该端口的主机都可以借网关访问内网。需要时用 `--ipv6-listen` 显式开启。
+- **`GetIPv6Addr` 不访问公网回显网站**。设置了 `OIH_PUBLIC_IPV6` 时，应答里的地址就是这个值。
+  没设置时，把一个 UDP6 套接字 `connect` 到 `2001:4860:4860::8888`（不发送报文），用系统选出的源地址；
+  只接受 `2000::/3` 的全球单播地址。监听没开时，应答里的地址为空、端口为 0。
+- **`ConnectSSH` 的握手、认证、申请终端和启动 shell 共用 20 秒时限**（Go 版没有时限）。
+  远端 shell 结束或认证失败后关闭流。主机密钥不校验，与 Go 版的 `InsecureIgnoreHostKey` 一致。
+- **`tap` / `tun` 只在 Linux / Android 上创建 TAP**（`IFF_TAP | IFF_NO_PI`，流与网卡之间不封帧）。
+  接口名是 `OpenIoTHub-` 加 unix 时间的后 4 位（重名则顺延），地址 `192.168.69.1/24`，用 ioctl 配置，不调用 `ip` 命令。
+  其他平台（包括 macOS、Windows）收到请求直接关流。
+- **mDNS 通告只走 IPv4**。AAAA 记录仍写在 IPv4 报文里。不做名字探测（实例名与主机名用网关 UUID 保证唯一）。
+  只回应源地址落在本机某个接口子网内的查询。
+- **本地 gRPC 是自写的 HTTP/2 + HPACK**，只做一元调用，不提供 reflection。单条消息默认不超过 64 KiB。
+- **自动申请凭据遵循 `HTTPS_PROXY`**。代理不可达或协议不是 `http` 时直接失败，不会改走直连。
+  已有 token（配置文件、`-t` 或本地 gRPC 注入）时不再访问管理后端。
+- 交叉编译且 `OIH_WITH_TLS=AUTO`、`OIH_WITH_SSH=AUTO` 时不含 TLS 与 SSH，
+  `ConnectSTCP` / `ConnectWss` / `ConnectSSH` / 自动申请凭据不可用。
 
 ## 目标平台
 
-平台相关代码集中在 `src/platform/posix` 与 `src/platform/win32`。已在本工作区实际验证的构建
-（这些交叉构建按 `AUTO` 配置，因此不含 TLS）：
+平台相关代码集中在 `src/platform/posix`、`src/platform/win32`，以及可选的 `src/platform/ssh`。
+下面这些交叉构建按 `AUTO` 配置，因此不含 TLS 与 SSH。2026-12-02 在本机（darwin arm64）编译通过，
+编译器警告为 0；没有在对应的目标系统上运行。
 
 | 目标 | 构建方式 | 结果 |
 | --- | --- | --- |
-| 本机（darwin arm64） | 默认配置，OpenSSL 后端 | 通过 |
-| Windows x86_64、i686 | MinGW（`x86_64-w64-mingw32-gcc`、`i686-w64-mingw32-gcc`） | 通过 |
-| Linux x86_64、aarch64（musl，静态链接） | `cmake/toolchain-musl-clang.cmake`，clang + lld | 通过 |
-| Android arm64-v8a、armeabi-v7a（android-24） | Android NDK 工具链 | 通过 |
+| 本机（darwin arm64） | 默认配置，OpenSSL + libssh2 | 通过（含 ctest 与互操作，见下） |
+| Windows x86_64、i686 | MinGW（`x86_64-w64-mingw32-gcc`、`i686-w64-mingw32-gcc`） | 编译通过（含 Windows 串口） |
+| Linux x86_64、aarch64（musl，静态链接） | `cmake/toolchain-musl-clang.cmake`，clang + lld | 编译通过（含 `tap` / `tun`） |
+| Android arm64-v8a、armeabi-v7a（android-24） | Android NDK 工具链 | 编译通过（含 `tap` / `tun`） |
 
 ```bash
 # Windows x86_64
@@ -98,8 +135,17 @@ cmake -S gateway/gateway-c -B build/gateway-c-android-arm64-v8a \
 cmake --build build/gateway-c-android-arm64-v8a -j
 ```
 
-ESP32：核心与平台抽象层的划分就是为这个目标准备的，但 ESP-IDF 固件还没有实现。
+macOS arm64 的 Release 构建去掉符号后约 297 KB（补齐这些能力之前约 228 KB）。
+同一配置下关掉 TLS、SSH、gRPC 与 mDNS 通告后约 227 KB。libssh2 与 OpenSSL 是动态链接，不计入上述体积。
+
+ESP32：核心与平台抽象层的划分就是为这个目标准备的。上面这些能力都可以不编译
+（不要定义对应的 `OIH_ENABLE_*`，`oih_ipv6.c` 则整文件不加入工程）。
+`esp-idf/` 固件与 `src/platform/esp-idf/` 平台层另行维护。
 `reference/espgateway` 是一个已在真机验证过的独立移植，可以参考它的平台层写法。
+
+若固件要打开 mDNS 通告，平台层需要实现 `oih_pal.h` 里「网络接口」一节
+（`oih_pal_netif_addrs`、`oih_pal_mac_address`、`oih_sock_udp_join_group_on`、`oih_sock_udp_set_multicast_if`）。
+`tap` / `tun`（`oih_tuntap_*`）只在定义了 `OIH_ENABLE_TUNTAP` 时才会被调用。
 
 ## 测试
 
@@ -112,7 +158,14 @@ tests/interop/run.sh -server go -gateway c     # 与 Go 服务器的端到端互
 tests/interop/run.sh -server rs -gateway c     # 与 Rust 服务器
 ```
 
-本机 `ctest` 9 项全部通过，AddressSanitizer 与 ThreadSanitizer 构建同样全部通过。
-互操作测试中，对 server-go 为 24 通过、4 跳过（`stcp.public` 需要指定目标，
-`server.tls_login` 与 `server.https_proxy` 是 server-go 的既有限制，`gateway.local_grpc` 本实现不提供），
-对 server-rs 为 26 通过、2 跳过；指定 `OIH_STCP_TARGET` 后 `stcp.public` 也通过。
+2026-12-02，本机（darwin arm64）：
+
+- `ctest` 14 项全部通过（0 失败、0 跳过），含 HPACK、HTTP/2、本地 gRPC、mDNS 响应器，以及与 grpc-go 的回环互通（`go_interop`，含自动申请凭据的本地假后端）。
+- AddressSanitizer + UBSan、ThreadSanitizer 下同样 14 项通过。ASan 的 `go_interop` 曾因测试脚本把上一轮日志当成「已经监听」而失败，修正后复跑通过。
+- 互操作（`-include-unimplemented`，基座设置 `GatewayEnableIPv6Listen=1`、`OIH_PUBLIC_IPV6=::1`、`SSL_CERT_FILE`）：
+  对 server-go 为 **32 通过、0 失败、3 跳过**（`stcp.public` 未指定外网目标，
+  `server.tls_login` 与 `server.https_proxy` 是 server-go 的既有限制）；
+  对 server-rs 为 **34 通过、0 失败、1 跳过**（仅 `stcp.public`）。
+  `gateway.local_grpc`、`gateway.mdns_advertise`、`ipv6.gateway_listens`、`ipv6.gateway_dials`、
+  `ssh.shell`、`ssh.shell_exit`、`ssh.bad_password`、`stcp.local` 均通过。
+- 本次没有设置 `OIH_STCP_TARGET`，也没有访问外网。

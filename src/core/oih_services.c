@@ -495,6 +495,72 @@ static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char
     return true;
 }
 
+/* ---------------- tap / tun（可选，OIH_ENABLE_TUNTAP） ---------------- */
+
+#if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
+/* 虚拟网卡流：读一次得到一个帧，写一次交出一个帧。与 Go 版一样，流与网卡之间不做任何封帧 */
+typedef struct {
+    oih_stream_t base;
+    oih_tuntap_t *dev;
+} tuntap_stream_t;
+
+static int tuntap_read(oih_stream_t *s, void *buf, size_t len, int timeout_ms)
+{
+    return oih_tuntap_read(((tuntap_stream_t *)s)->dev, buf, len, timeout_ms);
+}
+
+static int tuntap_write(oih_stream_t *s, const void *buf, size_t len)
+{
+    return oih_tuntap_write(((tuntap_stream_t *)s)->dev, buf, len);
+}
+
+static void tuntap_close(oih_stream_t *s)
+{
+    oih_tuntap_shutdown(((tuntap_stream_t *)s)->dev);
+}
+
+static void tuntap_destroy(oih_stream_t *s)
+{
+    tuntap_stream_t *ts = (tuntap_stream_t *)s;
+    oih_tuntap_shutdown(ts->dev);
+    oih_tuntap_close(ts->dev);
+    free(ts);
+}
+
+/* 创建虚拟网卡并与流对接（对应 tapTun_linux.go 的 NewTap；tun 请求同样创建 TAP 设备）。
+ * 成功时接管 io 并返回 true（流式服务，无应答消息）；失败返回 false，由调用者关流。 */
+static bool svc_tuntap(oih_gateway_t *gw, oih_stream_t *io, const char *type)
+{
+    char err[160];
+    oih_tuntap_t *dev;
+    tuntap_stream_t *ts;
+
+    err[0] = '\0';
+    dev = oih_tuntap_open(err, sizeof(err));
+    if (!dev) {
+        OIH_LOGW(TAG, "%s: 创建虚拟网卡失败: %s", type, err[0] ? err : "not supported on this platform");
+        return false;
+    }
+    ts = (tuntap_stream_t *)calloc(1, sizeof(*ts));
+    if (!ts) {
+        oih_tuntap_close(dev);
+        return false;
+    }
+    ts->base.read = tuntap_read;
+    ts->base.write = tuntap_write;
+    ts->base.close = tuntap_close;
+    ts->base.destroy = tuntap_destroy;
+    ts->dev = dev;
+    OIH_LOGI(TAG, "%s: 虚拟网卡已创建，开始转发", type);
+    /* 网卡→流方向的缓冲要装得下一个完整的帧 */
+    oih_pump_join(io, &ts->base, gw->cfg.pump_buf, gw->cfg.udp_max_datagram, gw->cfg.handler_stack);
+    oih_stream_destroy(&ts->base);
+    oih_stream_destroy(io);
+    OIH_LOGI(TAG, "%s: 转发结束，虚拟网卡已销毁", type);
+    return true;
+}
+#endif
+
 /* ---------------- GetIPv6Addr（IPv6 直连的回连方向，PROTOCOL §9） ---------------- */
 
 typedef struct {
@@ -539,11 +605,39 @@ static void ipv6_connect_thread(void *p)
     OIH_LOGI(TAG, "IPv6 直连会话结束: %s", text);
 }
 
+/* 本机的公网 IPv6 地址（文本）；没有全球单播地址时返回 false。
+ *
+ * Go 版通过访问外部的"回显 IP"网站获得；这里改用路由表：把一个 UDP6 套接字 connect 到任意一个
+ * 全球单播地址（UDP 的 connect 不发送任何报文），系统为它选出的源地址就是本机对外使用的地址。
+ * IPv6 没有 NAT，该地址即访问端应当连接的地址。只依赖 PAL，离线、受限设备上同样可用。 */
+static bool local_global_ipv6(char *out, size_t cap)
+{
+    oih_addr_t probe, local;
+    oih_sock_t *s;
+    bool ok = false;
+
+    if (oih_addr_parse("2001:4860:4860::8888", 53, &probe) != OIH_OK) {
+        return false;
+    }
+    s = oih_sock_udp_open(OIH_AF_INET6, NULL, 0);
+    if (!s) {
+        return false;
+    }
+    memset(&local, 0, sizeof(local));
+    if (oih_sock_udp_connect(s, &probe) == OIH_OK && oih_sock_local_addr(s, &local) == OIH_OK &&
+        local.family == OIH_AF_INET6 && (local.ip[0] & 0xE0) == 0x20) { /* 2000::/3 */
+        oih_addr_ip_str(&local, out, cap);
+        ok = true;
+    }
+    oih_sock_close(s);
+    return ok;
+}
+
 static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *config)
 {
     cJSON *cfg = cJSON_Parse(config);
-    char ip[64];
-    int port;
+    char ip[64], my_ip[64], result[160];
+    int port, my_port;
     ipv6_task_t *task;
 
     if (!cJSON_IsObject(cfg)) {
@@ -555,8 +649,20 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
     port = oih_json_int(cfg, "Ipv6AddrPort", 0);
     cJSON_Delete(cfg);
 
-    /* 网关自己不开无认证的直连监听（PROTOCOL §14），所以回给访问端的地址为空 */
-    oih_msg_write_json_response(io, 0, "Success", "{\"RunId\":\"\",\"Ipv6AddrIp\":\"\",\"Ipv6AddrPort\":0}");
+    /* 无认证的直连监听默认不开（PROTOCOL §14）：没开时回给访问端的地址为空、端口为 0；
+     * 开启后（oih_gateway_start_ipv6_listener）带上监听端口与本机的公网 IPv6（取不到则为空串，
+     * 与 Go 版一致） */
+    oih_mutex_lock(gw->mx);
+    my_port = gw->ipv6_listen_port;
+    oih_strlcpy(my_ip, sizeof(my_ip), gw->public_ipv6); /* 应用指定的地址优先 */
+    oih_mutex_unlock(gw->mx);
+    if (my_port == 0) {
+        my_ip[0] = '\0';
+    } else if (my_ip[0] == '\0') {
+        local_global_ipv6(my_ip, sizeof(my_ip));
+    }
+    snprintf(result, sizeof(result), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"%s\",\"Ipv6AddrPort\":%d}", my_ip, my_port);
+    oih_msg_write_json_response(io, 0, "Success", result);
 
     task = (ipv6_task_t *)calloc(1, sizeof(*task));
     if (!task) {
@@ -603,8 +709,16 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
             return; /* io 已释放 */
         }
     } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {
-        /* 未实现的流式服务：直接关流（对端期待的是裸帧而不是应答消息） */
+#if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
+        if (svc_tuntap(gw, io, type)) {
+            free(config);
+            return; /* io 已释放 */
+        }
+        /* 创建失败（没有权限等）：直接关流（对端期待的是裸帧而不是应答消息） */
+#else
+        /* 本构建不含虚拟网卡支持：直接关流（对端期待的是裸帧而不是应答消息） */
         OIH_LOGW(TAG, "不支持的子服务: %s", type);
+#endif
     } else {
         oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
     }

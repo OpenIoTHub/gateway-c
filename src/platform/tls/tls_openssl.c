@@ -173,12 +173,13 @@ static void tls_destroy(oih_stream_t *io)
 
 /* ---------------- 拨号 ---------------- */
 
+static oih_stream_t *tls_handshake(oih_sock_t *sock, const char *host, const char *alpn, uint64_t deadline,
+                                   char *err, size_t errcap);
+
 oih_stream_t *oih_tls_dial(const char *host, int port, int timeout_ms, char *err, size_t errcap)
 {
-    oih_addr_t addrs[TLS_DIAL_MAX_ADDRS], literal;
+    oih_addr_t addrs[TLS_DIAL_MAX_ADDRS];
     oih_sock_t *sock = NULL;
-    tls_stream_t *t;
-    SSL *ssl;
     uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000);
     int n, i;
 
@@ -221,6 +222,46 @@ oih_stream_t *oih_tls_dial(const char *host, int port, int timeout_ms, char *err
         return NULL;
     }
 
+    return tls_handshake(sock, host, NULL, deadline, err, errcap);
+}
+
+oih_stream_t *oih_tls_client(oih_sock_t *sock, const char *host, const char *alpn, int timeout_ms, char *err,
+                             size_t errcap)
+{
+    uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000);
+
+    if (err && errcap > 0) {
+        err[0] = '\0';
+    }
+    if (!sock) {
+        return NULL;
+    }
+    if (!host || !host[0]) {
+        if (err) {
+            snprintf(err, errcap, "invalid host");
+        }
+        oih_sock_close(sock);
+        return NULL;
+    }
+    CRYPTO_THREAD_run_once(&g_ctx_once, tls_ctx_init);
+    if (!g_ctx) {
+        if (err) {
+            snprintf(err, errcap, "tls: cannot create context");
+        }
+        oih_sock_close(sock);
+        return NULL;
+    }
+    return tls_handshake(sock, host, alpn, deadline, err, errcap);
+}
+
+/* 在已连接的套接字上完成握手并包装成流。取得 sock 的所有权（失败时关闭它）。 */
+static oih_stream_t *tls_handshake(oih_sock_t *sock, const char *host, const char *alpn, uint64_t deadline,
+                                   char *err, size_t errcap)
+{
+    oih_addr_t literal;
+    tls_stream_t *t;
+    SSL *ssl;
+
     ssl = SSL_new(g_ctx);
     if (!ssl || SSL_set_fd(ssl, (int)oih_sock_native(sock)) != 1) {
         tls_error(err, errcap, "setup", NULL);
@@ -234,6 +275,22 @@ oih_stream_t *oih_tls_dial(const char *host, int port, int timeout_ms, char *err
     } else {
         SSL_set_tlsext_host_name(ssl, host);
         SSL_set1_host(ssl, host);
+    }
+    if (alpn && alpn[0]) {
+        /* ALPN 的线格式：每个协议名前带 1 字节长度 */
+        unsigned char wire[32];
+        size_t n = strlen(alpn);
+        if (n >= sizeof(wire)) {
+            n = sizeof(wire) - 1;
+        }
+        wire[0] = (unsigned char)n;
+        memcpy(wire + 1, alpn, n);
+        if (SSL_set_alpn_protos(ssl, wire, (unsigned int)(n + 1)) != 0) {
+            tls_error(err, errcap, "alpn", NULL);
+            SSL_free(ssl);
+            oih_sock_close(sock);
+            return NULL;
+        }
     }
 
     for (;;) {
@@ -255,6 +312,20 @@ oih_stream_t *oih_tls_dial(const char *host, int port, int timeout_ms, char *err
                 ERR_clear_error();
             } else {
                 tls_error(err, errcap, "handshake", ssl);
+            }
+            SSL_free(ssl);
+            oih_sock_close(sock);
+            return NULL;
+        }
+    }
+    if (alpn && alpn[0]) {
+        /* 要求对端确实选中了这个协议（HTTP/2 over TLS 必须经 ALPN 协商，RFC 9113 §3.2） */
+        const unsigned char *sel = NULL;
+        unsigned int sel_len = 0;
+        SSL_get0_alpn_selected(ssl, &sel, &sel_len);
+        if (!sel || sel_len != strlen(alpn) || memcmp(sel, alpn, sel_len) != 0) {
+            if (err) {
+                snprintf(err, errcap, "tls: server did not negotiate ALPN protocol %.20s", alpn);
             }
             SSL_free(ssl);
             oih_sock_close(sock);

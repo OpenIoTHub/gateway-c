@@ -89,6 +89,19 @@ int oih_gateway_login_info(oih_gateway_t *gw, char *run_id, size_t run_id_cap, c
 /* 注册一个本机服务（内容会被复制）。0 成功。 */
 int oih_gateway_register_service(oih_gateway_t *gw, const oih_service_entry_t *entry);
 
+/* 开启 IPv6 直连监听（PROTOCOL §9，实现在 oih_ipv6.c）：监听随机 TCP6 端口，访问端连入并发来
+ * 任意一条消息后，网关在该连接上作为 yamux Server。
+ * 注意：这个入口在协议上没有任何认证，任何能连到该端口的主机都可以借网关访问内网，
+ * 因此核心从不自动开启，由应用显式调用。开启后 GetIPv6Addr 的应答里会带上监听端口。
+ * 返回监听端口（> 0，已开启时返回现有端口）；系统不支持 IPv6 或资源不足时返回 OIH_ERR。
+ * 监听随 oih_gateway_stop 结束。 */
+int oih_gateway_start_ipv6_listener(oih_gateway_t *gw);
+/* 当前的 IPv6 直连监听端口；未开启为 0。 */
+int oih_gateway_ipv6_listen_port(oih_gateway_t *gw);
+/* 指定 GetIPv6Addr 对外报告的本机 IPv6 地址（IP 字面量）。NULL 或空串恢复自动探测
+ * （取本机路由表为全球单播目的地址选出的源地址）。0 成功，OIH_ERR 表示不是合法的 IPv6 地址。 */
+int oih_gateway_set_public_ipv6(oih_gateway_t *gw, const char *ip);
+
 /* 停止全部会话并等待处理线程退出（最多 wait_ms 毫秒）。返回仍在运行的线程数。 */
 int oih_gateway_stop(oih_gateway_t *gw, int wait_ms);
 /* 释放网关对象。仅当 oih_gateway_stop 返回 0 时才会真正释放内存。 */

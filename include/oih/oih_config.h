@@ -133,4 +133,46 @@
 #define OIH_FEC_RECOVER 1
 #endif
 
+/* ---- 可裁剪的能力 ----
+ * 下面的特性宏默认不定义：对应的源文件（oih_mdns_responder.c、oih_hpack.c / oih_h2.c / oih_grpc.c）
+ * 编译为空，核心也不会引用它们依赖的平台接口。CMake 构建按选项把它们定义为 1：
+ *   OIH_ENABLE_MDNS_RESPONDER  mDNS 通告（选项 OIH_WITH_MDNS_RESPONDER）
+ *   OIH_ENABLE_GRPC            HTTP/2 + 一元 gRPC 的服务端与客户端（选项 OIH_WITH_GRPC）
+ *   OIH_ENABLE_SSH             ConnectSSH（选项 OIH_WITH_SSH 且找到 libssh2）
+ *   OIH_ENABLE_TUNTAP          tap / tun 子服务（POSIX 平台）
+ */
+
+/* ---- gRPC / HTTP/2（OIH_ENABLE_GRPC） ---- */
+/* 单条 gRPC 消息上限（请求与应答）。                             ESP32 建议 4096 */
+#ifndef OIH_GRPC_MAX_MESSAGE
+#define OIH_GRPC_MAX_MESSAGE (64 * 1024)
+#endif
+/* gRPC 服务端同时处理的连接数（每条连接一个线程）。               ESP32 建议 2 */
+#ifndef OIH_GRPC_MAX_CONNS
+#define OIH_GRPC_MAX_CONNS 16
+#endif
+/* 每条 HTTP/2 连接的并发流上限。                                 ESP32 建议 2 */
+#ifndef OIH_H2_MAX_STREAMS
+#define OIH_H2_MAX_STREAMS 8
+#endif
+/* HPACK 动态表上限（协议默认 4096；经 SETTINGS 告知对端）。       ESP32 建议 512 */
+#ifndef OIH_H2_HEADER_TABLE_SIZE
+#define OIH_H2_HEADER_TABLE_SIZE 4096
+#endif
+/* 单个头部块（压缩后）与头部列表（解码后）的上限。                ESP32 建议 2048 */
+#ifndef OIH_H2_MAX_HEADER_BLOCK
+#define OIH_H2_MAX_HEADER_BLOCK 8192
+#endif
+/* 服务端连接的空闲超时：超时后发 GOAWAY 并关闭（客户端会按需重连）。 */
+#ifndef OIH_H2_IDLE_TIMEOUT_MS
+#define OIH_H2_IDLE_TIMEOUT_MS 120000
+#endif
+/* 等待连接前言的上限；一个帧的头部到达后，负载必须在这段时间内到齐。 */
+#ifndef OIH_H2_HANDSHAKE_TIMEOUT_MS
+#define OIH_H2_HANDSHAKE_TIMEOUT_MS 10000
+#endif
+#ifndef OIH_H2_WRITE_TIMEOUT_MS
+#define OIH_H2_WRITE_TIMEOUT_MS 10000
+#endif
+
 #endif /* OIH_CONFIG_H */

@@ -19,6 +19,7 @@
 #include <stddef.h>
 
 #define GWC_DEFAULT_HTTP_PORT 34323
+#define GWC_DEFAULT_GRPC_PORT 55443 /* 本地 gRPC（GatewayLoginManager），与 gateway-go 的 GRpcPort 一致 */
 #define GWC_DEFAULT_FILE_NAME "gateway-go.yaml" /* 与 gateway-go 共用同一个配置文件名 */
 
 typedef struct {

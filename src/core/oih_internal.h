@@ -57,6 +57,12 @@ struct oih_gateway {
 
     oih_service_rec_t *services;
     int n_services;
+
+    /* IPv6 直连监听（oih_ipv6.c）：未开启时恒为 0。受 mx 保护 */
+    int ipv6_listen_port;
+    int ipv6_pending; /* 尚未发来首条消息的入站连接数 */
+    /* GetIPv6Addr 对外报告的本机地址；空串表示自动探测（oih_gateway_set_public_ipv6） */
+    char public_ipv6[48];
 };
 
 /* ---- 线程计数 ---- */

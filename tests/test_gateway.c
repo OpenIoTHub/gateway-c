@@ -857,6 +857,102 @@ static void test_ipv6_back_connect(oih_yamux_t *relay)
     oih_msg_free(&resp);
 }
 
+/* 经中转会话查询网关的 IPv6 直连监听端口（GetIPv6Addr 应答里的 Ipv6AddrPort） */
+static int query_ipv6_listen_port(oih_yamux_t *relay)
+{
+    oih_msg_t resp;
+    cJSON *j, *port;
+    int v = -1;
+
+    if (!call(relay, OIH_MT_NEW_SERVICE,
+              service_body("GetIPv6Addr", "{\"RunId\":\"\",\"Ipv6AddrIp\":\"\",\"Ipv6AddrPort\":0}"),
+              OIH_MT_JSON_RESPONSE, &resp)) {
+        return -1;
+    }
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    port = cJSON_GetObjectItemCaseSensitive(j, "Ipv6AddrPort");
+    if (cJSON_IsNumber(port)) {
+        v = port->valueint;
+    }
+    CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(j, "Ipv6AddrIp")));
+    cJSON_Delete(j);
+    oih_msg_free(&resp);
+    return v;
+}
+
+/* IPv6 直连的监听方向（PROTOCOL §9）：默认关闭；开启后访问端直连、发一条消息、作为 yamux Client */
+static void test_ipv6_listen(oih_gateway_t *gw, oih_yamux_t *relay)
+{
+    oih_stream_t *conn;
+    oih_yamux_config_t cfg;
+    oih_yamux_t *direct;
+    oih_msg_t m;
+    char err[128];
+    uint8_t b;
+    int port;
+
+    /* 默认不监听：应答里的端口为 0 */
+    CHECK(oih_gateway_ipv6_listen_port(gw) == 0);
+    CHECK(query_ipv6_listen_port(relay) == 0);
+
+    port = oih_gateway_start_ipv6_listener(gw);
+    if (port == OIH_ERR) {
+        fprintf(stderr, "        (no IPv6 on this host, skipped)\n");
+        return;
+    }
+    CHECK(port > 0 && port <= 65535);
+    CHECK(oih_gateway_start_ipv6_listener(gw) == port); /* 重复开启返回同一个端口 */
+    CHECK(oih_gateway_ipv6_listen_port(gw) == port);
+    CHECK(query_ipv6_listen_port(relay) == port);
+
+    /* 应用可以指定对外报告的地址；非法值被拒绝 */
+    CHECK(oih_gateway_set_public_ipv6(gw, "not-an-address") == OIH_ERR);
+    CHECK(oih_gateway_set_public_ipv6(gw, "192.0.2.1") == OIH_ERR);
+    CHECK(oih_gateway_set_public_ipv6(gw, "2001:db8::42") == OIH_OK);
+    {
+        oih_msg_t resp;
+        cJSON *j;
+        CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("GetIPv6Addr", "{}"), OIH_MT_JSON_RESPONSE, &resp));
+        j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+        CHECK(strcmp(oih_json_str(j, "Ipv6AddrIp", ""), "2001:db8::42") == 0);
+        CHECK(oih_json_int(j, "Ipv6AddrPort", 0) == port);
+        cJSON_Delete(j);
+        oih_msg_free(&resp);
+    }
+    CHECK(oih_gateway_set_public_ipv6(gw, NULL) == OIH_OK);
+
+    /* 直连：先发任意一条消息（访问端现发 models.JsonResponse{}），随后访问端为 yamux Client */
+    conn = oih_stream_tcp_dial("::1", port, 5000, err, sizeof(err));
+    REQUIRE(conn != NULL);
+    REQUIRE(oih_msg_write_json_response(conn, 0, "", "") == OIH_OK);
+    oih_yamux_config_init(&cfg);
+    cfg.client = true;
+    direct = oih_yamux_create(conn, &cfg);
+    REQUIRE(direct != NULL);
+    CHECK(ping(direct));
+    CHECK(tcp_echo_via(direct, 50000, 37));
+    /* 直连会话不绑定 token：DeleteGatewayJwt 得到 models.Error，凭据不受影响 */
+    CHECK(call(direct, OIH_MT_DELETE_GATEWAY_JWT, NULL, OIH_MT_ERROR, &m));
+    oih_msg_free(&m);
+    CHECK(oih_gateway_logged(gw));
+    oih_yamux_destroy(direct);
+
+    /* 首条不是合法消息：连接被关闭，不提供任何服务 */
+    conn = oih_stream_tcp_dial("::1", port, 5000, err, sizeof(err));
+    REQUIRE(conn != NULL);
+    CHECK(conn->write(conn, "\x00\x00\x00\x05hello\x00\x00\x00\x02{}", 15) == 15);
+    CHECK(conn->read(conn, &b, 1, 5000) <= 0);
+    oih_stream_destroy(conn);
+
+    /* 只接受 IPv6 对端（与 Go 版的 tcp6 监听一致）：经 IPv4 连进来的连接立即被关闭 */
+    conn = oih_stream_tcp_dial("127.0.0.1", port, 2000, err, sizeof(err));
+    if (conn) {
+        oih_msg_write_json_response(conn, 0, "", "");
+        CHECK(conn->read(conn, &b, 1, 5000) <= 0);
+        oih_stream_destroy(conn);
+    }
+}
+
 static void test_delete_jwt(oih_gateway_t *gw, oih_yamux_t *mux, oih_yamux_t *relay)
 {
     oih_msg_t resp;
@@ -975,6 +1071,8 @@ int main(void)
     test_p2p(relay, false);
     fprintf(stderr, "[ RUN ] ipv6_back_connect\n");
     test_ipv6_back_connect(relay);
+    fprintf(stderr, "[ RUN ] ipv6_listen\n");
+    test_ipv6_listen(gw, relay);
     fprintf(stderr, "[ RUN ] delete_jwt\n");
     test_delete_jwt(gw, mux, relay);
 

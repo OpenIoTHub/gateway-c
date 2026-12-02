@@ -793,3 +793,39 @@ int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJ
     free(buf);
     return added;
 }
+
+/* ---------------- 域名线格式工具（供响应器 oih_mdns_responder.c 复用） ---------------- */
+
+int oih_mdns_name_from_text(const char *text, uint8_t *wire, size_t cap)
+{
+    dname_t d;
+    if (!text || dname_from_text(text, &d) != 0 || d.len > cap) {
+        return -1;
+    }
+    memcpy(wire, d.wire, d.len);
+    return (int)d.len;
+}
+
+int oih_mdns_name_read(const uint8_t *pkt, size_t len, size_t *off, uint8_t *wire, size_t cap)
+{
+    dname_t d;
+    if (dname_read(pkt, len, off, &d) != 0 || d.len > cap) {
+        return -1;
+    }
+    memcpy(wire, d.wire, d.len);
+    return (int)d.len;
+}
+
+bool oih_mdns_name_equal(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen)
+{
+    size_t i;
+    if (alen != blen) {
+        return false;
+    }
+    for (i = 0; i < alen; i++) {
+        if (lower(a[i]) != lower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
