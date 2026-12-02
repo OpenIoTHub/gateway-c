@@ -58,6 +58,14 @@ if(CONFIG_OIH_TLS)
 else()
     list(APPEND srcs "${GWC_ROOT}/src/platform/tls/tls_none.c")
 endif()
+# 管理页“从服务器获取配置”：一元 gRPC 客户端（HTTP/2 + HPACK）与桌面版同一份 autosetup.c。
+if(CONFIG_OIH_APP_CLOUD_LOGIN)
+    list(APPEND srcs
+        "${GWC_CORE}/oih_h2.c"
+        "${GWC_CORE}/oih_hpack.c"
+        "${GWC_CORE}/oih_grpc.c"
+        "${GWC_ROOT}/src/app/autosetup.c")
+endif()
 
 idf_component_register(
     SRCS ${srcs}
@@ -69,6 +77,7 @@ idf_component_register(
     PRIV_INCLUDE_DIRS
         "${GWC_CORE}"
         "${GWC_TP}/ikcp"
+        "${GWC_ROOT}/src/app"
     PRIV_REQUIRES
         lwip esp_netif esp_timer esp_hw_support esp_system heap
         mbedtls nvs_flash app_update bootloader_support esp_partition
@@ -77,6 +86,18 @@ idf_component_register(
 
 # 第三方代码保持原样，不套用工程的告警级别
 set_source_files_properties(${third_party_srcs} PROPERTIES COMPILE_OPTIONS "-w")
+
+if(CONFIG_OIH_APP_CLOUD_LOGIN)
+    # 桌面版的缺省缓冲对 ESP32 太大。只做一次申请凭据的客户端调用。
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC
+        OIH_ENABLE_GRPC=1
+        OIH_GRPC_MAX_MESSAGE=4096
+        OIH_GRPC_MAX_CONNS=2
+        OIH_H2_MAX_STREAMS=2
+        OIH_H2_HEADER_TABLE_SIZE=512
+        OIH_H2_MAX_HEADER_BLOCK=2048)
+    target_include_directories(${COMPONENT_LIB} PUBLIC "${GWC_ROOT}/src/app")
+endif()
 
 # ---- 编译期配置：Kconfig → oih_config.h 的宏 ----
 # PUBLIC：固件应用层看到的缺省值与核心一致。

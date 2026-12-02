@@ -44,6 +44,7 @@ typedef struct {
     oih_sock_t *sock;
     int fd;
     mbedtls_ssl_context ssl;
+    mbedtls_ssl_config *own_conf; /* 非空：这份连接自带配置（例如要 ALPN），销毁时释放 */
     oih_mutex_t *mx; /* 串行化对 ssl 的调用 */
     bool shutdown_sent;
 } tls_stream_t;
@@ -225,6 +226,10 @@ static void tls_close(oih_stream_t *io)
 static void tls_free(tls_stream_t *t)
 {
     mbedtls_ssl_free(&t->ssl);
+    if (t->own_conf) {
+        mbedtls_ssl_config_free(t->own_conf);
+        free(t->own_conf);
+    }
     if (t->sock) {
         oih_sock_close(t->sock);
     }
@@ -397,6 +402,136 @@ oih_stream_t *oih_tls_dial(const char *host, int port, int timeout_ms, char *err
         return NULL;
     }
 
+    t->base.read = tls_read;
+    t->base.write = tls_write;
+    t->base.close = tls_close;
+    t->base.destroy = tls_destroy;
+    return &t->base;
+}
+
+/* 在已连接的套接字上握手。alpn 目前只接受 "h2"（管理后端的 gRPC）。 */
+oih_stream_t *oih_tls_client(oih_sock_t *sock, const char *host, const char *alpn, int timeout_ms, char *err,
+                             size_t errcap)
+{
+    static const char *alpn_h2[] = { "h2", NULL };
+    oih_thread_t *th;
+    tls_stream_t *t;
+    handshake_arg_t hs;
+    mbedtls_ssl_config *conf = NULL;
+    uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000);
+    int rc;
+
+    if (err && errcap > 0) {
+        err[0] = '\0';
+    }
+    if (!sock || !host || !host[0]) {
+        if (sock) {
+            oih_sock_close(sock);
+        }
+        if (err) {
+            snprintf(err, errcap, "invalid address");
+        }
+        return NULL;
+    }
+    if (alpn && strcmp(alpn, "h2") != 0) {
+        oih_sock_close(sock);
+        if (err) {
+            snprintf(err, errcap, "tls: unsupported alpn");
+        }
+        return NULL;
+    }
+    if (!tls_conf_get()) {
+        oih_sock_close(sock);
+        if (err) {
+            snprintf(err, errcap, "tls: cannot create context");
+        }
+        return NULL;
+    }
+    t = (tls_stream_t *)calloc(1, sizeof(*t));
+    if (alpn) {
+        conf = (mbedtls_ssl_config *)calloc(1, sizeof(*conf));
+        if (conf) {
+            mbedtls_ssl_config_init(conf);
+            if (mbedtls_ssl_config_defaults(conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                            MBEDTLS_SSL_PRESET_DEFAULT) != 0 ||
+                esp_crt_bundle_attach(conf) != ESP_OK) {
+                mbedtls_ssl_config_free(conf);
+                free(conf);
+                conf = NULL;
+            } else {
+                mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+                mbedtls_ssl_conf_rng(conf, tls_rng, NULL);
+                mbedtls_ssl_conf_min_tls_version(conf, MBEDTLS_SSL_VERSION_TLS1_2);
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+                psa_crypto_init();
+#endif
+                if (mbedtls_ssl_conf_alpn_protocols(conf, alpn_h2) != 0) {
+                    mbedtls_ssl_config_free(conf);
+                    free(conf);
+                    conf = NULL;
+                }
+            }
+        }
+    }
+    if (!t || (alpn && !conf)) {
+        if (t) {
+            free(t);
+        }
+        if (conf) {
+            mbedtls_ssl_config_free(conf);
+            free(conf);
+        }
+        oih_sock_close(sock);
+        if (err) {
+            snprintf(err, errcap, "out of memory");
+        }
+        return NULL;
+    }
+    mbedtls_ssl_init(&t->ssl);
+    t->sock = sock;
+    t->fd = (int)oih_sock_native(sock);
+    t->own_conf = conf;
+    t->mx = oih_mutex_new();
+    rc = t->mx ? mbedtls_ssl_setup(&t->ssl, conf ? conf : &s_conf) : MBEDTLS_ERR_SSL_ALLOC_FAILED;
+    if (rc == 0) {
+        rc = mbedtls_ssl_set_hostname(&t->ssl, host);
+    }
+    if (rc != 0) {
+        if (err) {
+            snprintf(err, errcap, "tls: setup failed (-0x%04x)", (unsigned)-rc);
+        }
+        tls_free(t);
+        return NULL;
+    }
+    mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
+    memset(&hs, 0, sizeof(hs));
+    hs.t = t;
+    hs.deadline = deadline;
+    hs.err = err;
+    hs.errcap = errcap;
+    th = oih_thread_create(handshake_thread, &hs, CONFIG_OIH_TLS_HANDSHAKE_STACK);
+    if (!th) {
+        if (err) {
+            snprintf(err, errcap, "tls: cannot start handshake thread (out of memory)");
+        }
+        tls_free(t);
+        return NULL;
+    }
+    oih_thread_join(th);
+    if (!hs.ok) {
+        tls_free(t);
+        return NULL;
+    }
+    if (alpn) {
+        const char *got = mbedtls_ssl_get_alpn_protocol(&t->ssl);
+        if (!got || strcmp(got, alpn) != 0) {
+            if (err) {
+                snprintf(err, errcap, "tls: server did not select %s", alpn);
+            }
+            tls_free(t);
+            return NULL;
+        }
+    }
     t->base.read = tls_read;
     t->base.write = tls_write;
     t->base.close = tls_close;

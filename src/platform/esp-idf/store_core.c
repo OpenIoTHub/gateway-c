@@ -14,6 +14,9 @@
 #define KEY_HTTP_PORT "http_port"
 #define KEY_WIFI_SSID "wifi_ssid"
 #define KEY_WIFI_PASS "wifi_pass"
+#define KEY_ACTIVE    "active"
+
+int oih_store_active_get(oih_store_t *s, char run_id[OIH_STORE_RUNID_CAP]);
 
 static void token_key(int slot, char out[16])
 {
@@ -320,6 +323,11 @@ int oih_store_token_del(oih_store_t *s, const char *run_id)
     }
     free(buf);
     if (rc == OIH_STORE_OK) {
+        char active[OIH_STORE_RUNID_CAP];
+        if (oih_store_active_get(s, active) == 1 && strcmp(active, run_id) == 0 &&
+            s->ops->erase(s->ctx, KEY_ACTIVE) != OIH_KV_OK) {
+            return OIH_STORE_ERR_IO;
+        }
         rc = commit(s);
     }
     return rc;
@@ -335,6 +343,39 @@ int oih_store_token_clear(oih_store_t *s)
         if (s->ops->erase(s->ctx, key) != OIH_KV_OK) {
             return OIH_STORE_ERR_IO;
         }
+    }
+    if (s->ops->erase(s->ctx, KEY_ACTIVE) != OIH_KV_OK) {
+        return OIH_STORE_ERR_IO;
+    }
+    return commit(s);
+}
+
+int oih_store_active_get(oih_store_t *s, char run_id[OIH_STORE_RUNID_CAP])
+{
+    int rc;
+
+    run_id[0] = '\0';
+    rc = s->ops->get_str(s->ctx, KEY_ACTIVE, run_id, OIH_STORE_RUNID_CAP);
+    if (rc == OIH_KV_NOT_FOUND || run_id[0] == '\0') {
+        run_id[0] = '\0';
+        return 0;
+    }
+    return rc == OIH_KV_OK ? 1 : OIH_STORE_ERR_IO;
+}
+
+int oih_store_active_set(oih_store_t *s, const char *run_id)
+{
+    int rc;
+
+    if (!run_id || run_id[0] == '\0') {
+        rc = s->ops->erase(s->ctx, KEY_ACTIVE);
+    } else if (strlen(run_id) >= OIH_STORE_RUNID_CAP) {
+        return OIH_STORE_ERR_INVALID;
+    } else {
+        rc = s->ops->set_str(s->ctx, KEY_ACTIVE, run_id);
+    }
+    if (rc != OIH_KV_OK) {
+        return OIH_STORE_ERR_IO;
     }
     return commit(s);
 }

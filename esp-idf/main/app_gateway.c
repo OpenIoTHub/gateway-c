@@ -18,6 +18,8 @@ static const char *TAG = "gateway";
 /* NVS 的槽位数 + 1 个来自 Kconfig 的开发用 token */
 #define APP_MAX_SERVERS (CONFIG_OIH_MAX_SERVERS + 1)
 
+static void logout_except(const char *keep);
+
 static oih_gateway_t *s_gw;
 static oih_mutex_t *s_mx; /* 保护 s_servers / s_n / s_gen */
 static app_server_info_t s_servers[APP_MAX_SERVERS];
@@ -178,10 +180,28 @@ int app_gateway_start(void)
         return -1;
     }
     n = app_config_token_count();
-    for (i = 0; i < n; i++) {
-        if (app_config_token_get(i, token, OIH_STORE_TOKEN_CAP, NULL) == OIH_STORE_OK &&
-            login(token, true) != OIH_OK) {
-            ESP_LOGE(TAG, "第 %d 个已保存的 token 无法登录", i + 1);
+    if (n > 0) {
+        char active[OIH_STORE_RUNID_CAP];
+        char id[OIH_STORE_RUNID_CAP];
+        int have = app_config_active_get(active);
+        int found = 0;
+
+        if (have == 1) {
+            for (i = 0; i < n; i++) {
+                if (app_config_token_get(i, token, OIH_STORE_TOKEN_CAP, id) == OIH_STORE_OK &&
+                    strcmp(id, active) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        /* 没有选中项，或选中项已经不在列表里：用第一份，开机仍能登录。 */
+        if (!found && app_config_token_get(0, token, OIH_STORE_TOKEN_CAP, active) == OIH_STORE_OK) {
+            app_config_active_set(active);
+            found = 1;
+        }
+        if (found && login(token, true) != OIH_OK) {
+            ESP_LOGE(TAG, "选中的配置无法登录（%s）", active);
         }
     }
     free(token);
@@ -191,7 +211,7 @@ int app_gateway_start(void)
             ESP_LOGE(TAG, "固件内置的 token 无法解析");
         }
     } else if (n == 0) {
-        ESP_LOGW(TAG, "还没有网关 token：请打开状态网页填写（或由配网页面一并提交）");
+        ESP_LOGW(TAG, "还没有网关配置：打开管理页，从服务器获取或粘贴 token");
     }
     return 0;
 }
@@ -227,13 +247,18 @@ int app_gateway_add_token(const char *token, char *msg, size_t msgcap)
     }
     rc = app_config_token_put(token, run_id, &replaced);
     if (rc == OIH_STORE_ERR_FULL) {
-        snprintf(msg, msgcap, "已达到可同时登录的服务器数量上限（%d），请先删除一个", CONFIG_OIH_MAX_SERVERS);
+        snprintf(msg, msgcap, "已保存的配置已满（%d），请先删除一个", OIH_STORE_MAX_TOKENS);
         return -1;
     }
     if (rc != OIH_STORE_OK) {
         snprintf(msg, msgcap, "保存 token 失败（NVS 写入出错）");
         return -1;
     }
+    if (app_config_active_set(run_id) != OIH_STORE_OK) {
+        snprintf(msg, msgcap, "配置已保存，但写入“当前登录”失败");
+        return -1;
+    }
+    logout_except(run_id);
     rc = login(token, true);
     if (rc != OIH_OK) {
         snprintf(msg, msgcap, "token 已保存，但启动登录失败（内存不足？重启后会再次尝试）");
@@ -241,6 +266,106 @@ int app_gateway_add_token(const char *token, char *msg, size_t msgcap)
     }
     snprintf(msg, msgcap, "%s %s（服务器 %s:%d）", replaced ? "已更新" : "已添加", run_id, claims.host,
              claims.tcp_port);
+    return 0;
+}
+
+/* 退出除 keep 以外的已登录会话。token 仍留在 NVS。 */
+static void logout_except(const char *keep)
+{
+    app_server_info_t cur[APP_MAX_SERVERS];
+    int n, i;
+
+    oih_mutex_lock(s_mx);
+    n = s_n < APP_MAX_SERVERS ? s_n : APP_MAX_SERVERS;
+    memcpy(cur, s_servers, (size_t)n * sizeof(*cur));
+    oih_mutex_unlock(s_mx);
+    for (i = 0; i < n; i++) {
+        if (keep && strcmp(cur[i].run_id, keep) == 0) {
+            continue;
+        }
+        oih_gateway_del_server(s_gw, cur[i].run_id);
+        list_remove(cur[i].run_id);
+        ESP_LOGI(TAG, "已退出 %s 的登录（配置仍保存）", cur[i].run_id);
+    }
+}
+
+int app_gateway_configs(app_saved_cfg_t *out, int max)
+{
+    char active[OIH_STORE_RUNID_CAP];
+    char *token;
+    int n, i, w = 0;
+    int have = app_config_active_get(active);
+
+    if (max <= 0) {
+        return 0;
+    }
+    if (have != 1) {
+        active[0] = '\0';
+    }
+    token = (char *)malloc(OIH_STORE_TOKEN_CAP);
+    if (!token) {
+        return 0;
+    }
+    n = app_config_token_count();
+    for (i = 0; i < n && w < max; i++) {
+        oih_token_t claims;
+        if (app_config_token_get(i, token, OIH_STORE_TOKEN_CAP, NULL) != OIH_STORE_OK ||
+            oih_jwt_parse(token, &claims) != OIH_OK) {
+            continue;
+        }
+        memset(&out[w], 0, sizeof(out[w]));
+        oih_strlcpy(out[w].run_id, sizeof(out[w].run_id), claims.run_id);
+        oih_strlcpy(out[w].host, sizeof(out[w].host), claims.host);
+        out[w].tcp_port = claims.tcp_port;
+        out[w].active = active[0] && strcmp(active, claims.run_id) == 0;
+        out[w].online = oih_gateway_is_online(s_gw, claims.run_id);
+        w++;
+    }
+    free(token);
+    return w;
+}
+
+int app_gateway_use(const char *run_id, char *msg, size_t msgcap)
+{
+    char *token;
+    char id[OIH_STORE_RUNID_CAP];
+    int n, i, rc;
+
+    if (!run_id || !run_id[0]) {
+        snprintf(msg, msgcap, "缺少配置");
+        return -1;
+    }
+    token = (char *)malloc(OIH_STORE_TOKEN_CAP);
+    if (!token) {
+        snprintf(msg, msgcap, "内存不足");
+        return -1;
+    }
+    n = app_config_token_count();
+    rc = -1;
+    for (i = 0; i < n; i++) {
+        if (app_config_token_get(i, token, OIH_STORE_TOKEN_CAP, id) == OIH_STORE_OK && strcmp(id, run_id) == 0) {
+            rc = 0;
+            break;
+        }
+    }
+    if (rc != 0) {
+        free(token);
+        snprintf(msg, msgcap, "列表里没有这个配置");
+        return -1;
+    }
+    if (app_config_active_set(run_id) != OIH_STORE_OK) {
+        free(token);
+        snprintf(msg, msgcap, "写入“当前登录”失败");
+        return -1;
+    }
+    logout_except(run_id);
+    rc = login(token, true);
+    free(token);
+    if (rc != OIH_OK) {
+        snprintf(msg, msgcap, "已选中该配置，但登录失败（内存不足？重启后会再次尝试）");
+        return -1;
+    }
+    snprintf(msg, msgcap, "已改用 %s 登录", run_id);
     return 0;
 }
 

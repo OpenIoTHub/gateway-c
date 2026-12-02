@@ -21,6 +21,9 @@
 
 #include "app_config.h"
 #include "app_gateway.h"
+#if CONFIG_OIH_APP_CLOUD_LOGIN
+#include "autosetup.h"
+#endif
 #include "net.h"
 #include "prov_boot.h"
 #include "prov_env.h"
@@ -118,6 +121,9 @@ static const char k_index_html[] =
     "button.alt{background:#444}#wbox{display:none}"
     "small{color:#888}</style></head><body><h2>OpenIoTHub 网关</h2>"
     "<div id=\"servers\"></div>"
+    "<div class=\"card\"><b>配置</b><p>从服务器领取一份新配置并登录。换用其他配置时，原来的退出登录但仍留在列表里。</p>"
+    "<div id=\"cfgs\">加载中…</div>"
+    "<button onclick=\"cloud()\">从服务器获取配置并登录</button><div id=\"cmsg\"></div></div>"
     "<div class=\"card\"><b>添加网关 token</b>"
     "<textarea id=\"tk\" rows=\"3\" placeholder=\"粘贴服务器签发的网关 token（JWT）\"></textarea>"
     "<button onclick=\"addTk()\">保存并登录</button><div id=\"msg\"></div></div>"
@@ -147,8 +153,16 @@ static const char k_index_html[] =
     "+'<div>服务器 '+esc(v.host)+':'+v.tcp_port+' <b id=\"on'+i+'\"></b></div>'"
     "+'<small>'+esc(v.run_id)+'</small> <button class=\"d\" data-id=\"'+esc(v.run_id)+'\" "
     "onclick=\"delTk(this.dataset.id)\">解绑</button></div>'});"
-    "if(!s.servers.length)h='<div class=\"card\">还没有登录任何服务器，请在下方粘贴网关 token。</div>';"
+    "if(!s.servers.length)h='<div class=\"card\">当前没有登录。用上面的配置列表选择一份，或从服务器获取。</div>';"
     "document.getElementById('servers').innerHTML=h}"
+    "var cf='';(s.configs||[]).forEach(function(c){"
+    "cf+='<div style=\"margin:8px 0\">'+esc(c.host)+':'+c.tcp_port"
+    "+(c.active?' <b class=\"ok\">当前</b>':'')"
+    "+(c.online?' <b class=\"ok\">在线</b>':' <span class=\"bad\">未登录</span>')"
+    "+'<br><small>'+esc(c.run_id)+'</small> ';"
+    "if(!c.active)cf+='<button class=\"d\" data-id=\"'+esc(c.run_id)+'\" onclick=\"useCfg(this.dataset.id)\">使用</button> ';"
+    "cf+='<button class=\"d\" data-id=\"'+esc(c.run_id)+'\" onclick=\"delTk(this.dataset.id)\">删除</button></div>'});"
+    "var cel=document.getElementById('cfgs');if(cel)cel.innerHTML=cf||'还没有保存的配置';"
     "s.servers.forEach(function(v,i){var e=document.getElementById('on'+i);"
     "if(e){e.className=v.online?'ok':'bad';e.textContent=v.online?'在线':'离线'}});"
     "document.getElementById('info').innerHTML='gateway-c '+esc(s.version)+' · '+esc(s.target)+' · ESP-IDF '+esc(s.idf)"
@@ -167,8 +181,12 @@ static const char k_index_html[] =
     "function addTk(){var t=document.getElementById('tk').value.trim();if(!t)return;"
     "post('/token',t).then(function(x){document.getElementById('msg').textContent=x.t;"
     "if(x.ok){document.getElementById('tk').value='';load()}})}"
-    "function delTk(id){if(!confirm('解绑后需要重新填写 token 才能再次登录，确定解绑？'))return;"
+    "function delTk(id){if(!confirm('删除后这份配置无法再选，确定删除？'))return;"
     "post('/token_delete',id).then(function(x){alert(x.t);load()})}"
+    "function useCfg(id){if(!confirm('改用这份配置登录？当前登录的配置会退出，但仍保留在列表里。'))return;"
+    "post('/config_use',id).then(function(x){document.getElementById('cmsg').textContent=x.t;if(x.ok)load()})}"
+    "function cloud(){var m=document.getElementById('cmsg');m.textContent='正在向服务器申请配置…';"
+    "post('/cloud_login','1').then(function(x){m.textContent=x.t;if(x.ok)load()})}"
     "function scanWifi(){var n=document.getElementById('nmsg');n.textContent='扫描中，连接可能短暂中断…';"
     "fetch('/scan').then(function(r){return r.json()}).then(function(l){"
     "var s=document.getElementById('ssid');s.innerHTML='';"
@@ -334,6 +352,20 @@ static esp_err_t status_get(httpd_req_t *req)
         cJSON_AddBoolToObject(o, "online", servers[i].online);
         cJSON_AddBoolToObject(o, "persistent", servers[i].persistent);
         cJSON_AddItemToArray(arr, o);
+    }
+    {
+        app_saved_cfg_t cfgs[OIH_STORE_MAX_TOKENS];
+        int nc = app_gateway_configs(cfgs, OIH_STORE_MAX_TOKENS);
+        arr = cJSON_AddArrayToObject(root, "configs");
+        for (i = 0; i < nc; i++) {
+            o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "run_id", cfgs[i].run_id);
+            cJSON_AddStringToObject(o, "host", cfgs[i].host);
+            cJSON_AddNumberToObject(o, "tcp_port", cfgs[i].tcp_port);
+            cJSON_AddBoolToObject(o, "active", cfgs[i].active);
+            cJSON_AddBoolToObject(o, "online", cfgs[i].online);
+            cJSON_AddItemToArray(arr, o);
+        }
     }
 
     /* 线程与栈水位：给 Kconfig 里的栈大小找依据 */
@@ -630,6 +662,59 @@ static esp_err_t reprovision_post(httpd_req_t *req)
 
 #endif /* CONFIG_OIH_APP_NET_WIFI */
 
+static esp_err_t config_use_post(httpd_req_t *req)
+{
+    char body[96];
+    char msg[160];
+    char *run_id;
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (read_body(req, body, sizeof(body)) < 0) {
+        return ESP_OK;
+    }
+    run_id = trim(body);
+    if (app_gateway_use(run_id, msg, sizeof(msg)) != 0) {
+        return send_text(req, "400 Bad Request", msg);
+    }
+    return send_text(req, "200 OK", msg);
+}
+
+static esp_err_t cloud_login_post(httpd_req_t *req)
+{
+    char msg[200];
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
+        return ESP_OK;
+    }
+#if CONFIG_OIH_APP_CLOUD_LOGIN
+    {
+        autosetup_result_t got;
+        char err[160];
+        int rc = autosetup_request(&got, err, sizeof(err));
+
+        if (rc == AUTOSETUP_DISABLED) {
+            return send_text(req, "501 Not Implemented", "本固件不能向管理后端申请配置");
+        }
+        if (rc != AUTOSETUP_OK) {
+            snprintf(msg, sizeof(msg), "申请失败：%s", err[0] ? err : "未知错误");
+            return send_text(req, "502 Bad Gateway", msg);
+        }
+        ESP_LOGI(TAG, "已从管理后端取得配置 %s", got.run_id[0] ? got.run_id : "(run id 在 token 里)");
+        if (app_gateway_add_token(got.token, msg, sizeof(msg)) != 0) {
+            return send_text(req, "400 Bad Request", msg);
+        }
+        return send_text(req, "200 OK", msg);
+    }
+#else
+    return send_text(req, "501 Not Implemented", "本固件未启用从服务器获取配置");
+#endif
+}
+
 /* ---------------- 启动 ---------------- */
 
 esp_err_t web_ui_start(int port)
@@ -640,6 +725,8 @@ esp_err_t web_ui_start(int port)
         { .uri = "/status", .method = HTTP_GET, .handler = status_get },
         { .uri = "/token", .method = HTTP_POST, .handler = token_post },
         { .uri = "/token_delete", .method = HTTP_POST, .handler = token_delete_post },
+        { .uri = "/config_use", .method = HTTP_POST, .handler = config_use_post },
+        { .uri = "/cloud_login", .method = HTTP_POST, .handler = cloud_login_post },
         { .uri = "/factory_reset", .method = HTTP_POST, .handler = factory_reset_post },
         { .uri = "/reboot", .method = HTTP_POST, .handler = reboot_post },
 #if CONFIG_OIH_APP_NET_WIFI
@@ -661,7 +748,7 @@ esp_err_t web_ui_start(int port)
     cfg.ctrl_port = (uint16_t)(ESP_HTTPD_DEF_CTRL_PORT + 1); /* 与配网模式的 httpd 错开（两者不同时运行，仅为清晰） */
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 3; /* 套接字留给转发的流 */
-    cfg.stack_size = 8192;
+    cfg.stack_size = 12288; /* 从服务器申请配置时，gRPC 客户端在这个任务里跑 */
     cfg.max_uri_handlers = 16;
     err = httpd_start(&srv, &cfg);
     if (err != ESP_OK) {

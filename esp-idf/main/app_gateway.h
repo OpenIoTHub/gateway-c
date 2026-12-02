@@ -23,8 +23,21 @@ typedef struct {
 int app_gateway_start(void);
 oih_gateway_t *app_gateway(void);
 
-/* 当前的服务器列表，返回条数。 */
+/* 当前已登录的服务器，返回条数。 */
 int app_gateway_servers(app_server_info_t *out, int max);
+
+typedef struct {
+    char run_id[64];
+    char host[128];
+    int tcp_port;
+    bool active; /* 选中的那一份：开机和切换时用它登录 */
+    bool online;
+} app_saved_cfg_t;
+
+/* 已保存的配置（含未登录的）。返回条数。 */
+int app_gateway_configs(app_saved_cfg_t *out, int max);
+/* 改用已保存的配置登录。当前这份退出登录但 token 仍留在列表里。0 成功。 */
+int app_gateway_use(const char *run_id, char *msg, size_t msgcap);
 
 /* 添加一个网关 token：保存到 NVS 并立即登录（同 RunId 的旧会话先被替换）。
  * 0 成功；失败时 msg 给出原因（中文，可直接展示）。 */

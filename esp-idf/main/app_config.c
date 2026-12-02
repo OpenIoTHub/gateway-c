@@ -19,7 +19,8 @@ int app_config_init(void)
     if (!s_mx || oih_kv_nvs_open(APP_NVS_NAMESPACE, &ops, &ctx) != OIH_KV_OK) {
         return -1;
     }
-    if (oih_store_open(&s_store, ops, ctx, CONFIG_OIH_MAX_SERVERS) != OIH_STORE_OK) {
+    /* 槽位用来保存多份配置；同时登录的只有“当前”那一份。 */
+    if (oih_store_open(&s_store, ops, ctx, OIH_STORE_MAX_TOKENS) != OIH_STORE_OK) {
         return -1;
     }
     /* UUID 写不进 NVS 时仍然可用（本次开机内有效），所以不把它当作致命错误 */
@@ -91,6 +92,24 @@ int app_config_token_del(const char *run_id)
     int rc;
     oih_mutex_lock(s_mx);
     rc = oih_store_token_del(&s_store, run_id);
+    oih_mutex_unlock(s_mx);
+    return rc;
+}
+
+int app_config_active_get(char run_id[OIH_STORE_RUNID_CAP])
+{
+    int rc;
+    oih_mutex_lock(s_mx);
+    rc = oih_store_active_get(&s_store, run_id);
+    oih_mutex_unlock(s_mx);
+    return rc;
+}
+
+int app_config_active_set(const char *run_id)
+{
+    int rc;
+    oih_mutex_lock(s_mx);
+    rc = oih_store_active_set(&s_store, run_id);
     oih_mutex_unlock(s_mx);
     return rc;
 }

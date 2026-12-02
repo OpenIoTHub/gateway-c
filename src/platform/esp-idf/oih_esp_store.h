@@ -9,6 +9,7 @@
  *                                  （RunId 不单独保存：它就在 token 的 payload 里）
  *   logconfig                      不保存（固件日志只走串口，级别由 Kconfig 决定）
  *   —（ESP32 特有）                 "wifi_ssid" / "wifi_pass"
+ *   —                              "active"     当前登录的 RunId（其余 token 只保存、不登录）
  *   —                              "ver"        存储格式版本
  *
  * 本文件分两层：
@@ -105,8 +106,13 @@ int oih_store_token_get(oih_store_t *s, int index, char *token, size_t cap, char
 int oih_store_token_put(oih_store_t *s, const char *token, char run_id_out[OIH_STORE_RUNID_CAP], bool *replaced);
 /* 删除 RunId 对应的 token。OIH_STORE_OK / OIH_STORE_NOT_FOUND。 */
 int oih_store_token_del(oih_store_t *s, const char *run_id);
-/* 删除全部 token（解绑），保留 UUID 与 Wi-Fi。 */
+/* 删除全部 token（解绑），保留 UUID 与 Wi-Fi。同时清除“当前登录”标记。 */
 int oih_store_token_clear(oih_store_t *s);
+
+/* 当前登录的 RunId。1 有，0 没有，<0 出错。 */
+int oih_store_active_get(oih_store_t *s, char run_id[OIH_STORE_RUNID_CAP]);
+/* run_id 为空则清除标记。 */
+int oih_store_active_set(oih_store_t *s, const char *run_id);
 
 /* 恢复出厂：清空全部键（UUID 会在下次读取时重新生成）。 */
 int oih_store_factory_reset(oih_store_t *s);

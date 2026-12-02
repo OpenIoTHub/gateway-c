@@ -112,6 +112,15 @@ menu "OpenIoTHub gateway firmware"
         bool "Firmware upgrade from the web page (/ota)"
         default y
 
+    config OIH_APP_CLOUD_LOGIN
+        bool "Fetch a gateway token from the management server on the web page"
+        depends on OIH_TLS
+        default y
+        help
+            管理页提供“从服务器获取配置并登录”：向 api.iot-manager.iothub.cloud:50051
+            调用 GenerateJwtQRCodePair（与 gateway-go 的 AutoLoginAndDisplayQRCode 相同）。
+            不会在开机时自动申请。取得的 token 写入配置列表并登录，原来正在登录的配置退出但仍保留。
+
     config OIH_APP_RESET_GPIO
         int "Factory reset button GPIO (-1 = disabled)"
         range -1 48

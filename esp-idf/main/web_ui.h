@@ -8,8 +8,10 @@
  *   POST /wifi               保存新的 Wi-Fi 并重启
  *   POST /reprovision        重启进入配网（保留已保存的 Wi-Fi 与 token）
  *   POST /reboot             重启
- *   POST /token              添加网关 token（请求体为 token 原文）
- *   POST /token_delete       解绑（请求体为 RunId）
+ *   POST /token              添加网关 token（请求体为 token 原文），并改用它登录
+ *   POST /token_delete       删除一份已保存的配置（请求体为 RunId）
+ *   POST /config_use         改用已保存的配置登录（旧的退出登录但仍保留）
+ *   POST /cloud_login        向管理后端申请一份新配置并登录
  *   GET  /ota  POST /ota     固件升级（CONFIG_OIH_APP_OTA）
  *   POST /factory_reset      恢复出厂
  *

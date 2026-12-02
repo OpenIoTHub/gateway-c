@@ -27,6 +27,10 @@ int app_config_token_count(void);
 int app_config_token_get(int index, char *token, size_t cap, char run_id[OIH_STORE_RUNID_CAP]);
 int app_config_token_put(const char *token, char run_id_out[OIH_STORE_RUNID_CAP], bool *replaced);
 int app_config_token_del(const char *run_id);
+/* 当前登录的 RunId。1 有，0 没有，<0 出错。 */
+int app_config_active_get(char run_id[OIH_STORE_RUNID_CAP]);
+/* 空串清除标记。 */
+int app_config_active_set(const char *run_id);
 
 /* 恢复出厂：清空全部配置。调用者随后应重启。 */
 int app_config_factory_reset(void);
