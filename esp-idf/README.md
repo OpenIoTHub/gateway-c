@@ -30,7 +30,7 @@ QEMU 测试用 `tools/qemu-e2e.sh`。它在芯片 defaults 之后叠上 `sdkconf
 | WPS | `OIH_APP_PROV_WPS`（缺省开） | 先点配网页上的按钮，再按路由器的 WPS 键 |
 | 蓝牙 | NimBLE，见 `sdkconfig.defaults.ble` | 连接与热点同名的设备，向特征 `4f494802-b5a3-4f91-a259-8e8389d10c01` 写入 `{"ssid","pass","token"}`。服务 UUID 是 `4f494801-b5a3-4f91-a259-8e8389d10c01` |
 
-ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，网页扫描能看到 5 GHz。AirKiss 和 ESP-Touch 仍然只能收 2.4 GHz 上的广播。
+ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，连上路由器后的管理页扫描能看到 5 GHz。配网热点上有手机时只扫 2.4 GHz，并在每个信道之间回到热点信道，否则全频段扫描会让热点从手机上消失；5 GHz 的名称在配网页里手动输入。有手机连着热点时会暂停 AirKiss / ESP-Touch，手机离开后再听。这两种一键配网仍然只能收 2.4 GHz 上的广播。
 
 连上路由器之后，管理页在 `http://<设备IP>:34323/`（NVS 里改过端口就以 NVS 为准）。mDNS 主机名是 `oih-gateway-<uuid 前 8 位>.local`。页上可以看在线状态和扫码、改 Wi-Fi、重新进入配网、重启、升级固件、恢复出厂。设置了 `OIH_APP_WEB_PASSWORD` 时，写操作要 HTTP Basic，用户名 `admin`。
 

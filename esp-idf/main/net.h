@@ -33,8 +33,10 @@ typedef struct {
 } net_link_info_t;
 
 void net_link_info(net_link_info_t *out);
-/* 扫描附近 AP，返回 JSON 数组（调用者 free）。失败时为 "[]"。 */
-char *net_wifi_scan_json(int max_ap);
+/* 扫描附近 AP，返回 JSON 数组（调用者 free）。失败时为 "[]"。
+ * keep_link 非 0：只扫 2.4 GHz，并在每个信道之间回到当前信道发信标，
+ * 这样配网热点上已连接的手机不会因为全频段扫描而掉线。 */
+char *net_wifi_scan_json(int max_ap, int keep_link);
 /* 双频芯片在 Wi-Fi 已经 start 之后打开 2.4 GHz + 5 GHz。其他构建是空操作。 */
 void net_wifi_apply_band_mode(void);
 

@@ -242,7 +242,7 @@ static int cmp_rssi_desc(const void *a, const void *b)
     return ((const wifi_ap_record_t *)b)->rssi - ((const wifi_ap_record_t *)a)->rssi;
 }
 
-char *net_wifi_scan_json(int max_ap)
+char *net_wifi_scan_json(int max_ap, int keep_link)
 {
     wifi_scan_config_t sc;
     wifi_ap_record_t *recs;
@@ -260,6 +260,21 @@ char *net_wifi_scan_json(int max_ap)
     recs = (wifi_ap_record_t *)calloc((size_t)max_ap, sizeof(*recs));
     n = (uint16_t)max_ap;
     memset(&sc, 0, sizeof(sc));
+    sc.scan_time.active.min = WIFI_ACTIVE_SCAN_MIN_DEFAULT_TIME;
+    sc.scan_time.active.max = WIFI_ACTIVE_SCAN_MAX_DEFAULT_TIME;
+    sc.scan_time.passive = WIFI_PASSIVE_SCAN_DEFAULT_TIME;
+    sc.home_chan_dwell_time = WIFI_SCAN_HOME_CHANNEL_DWELL_DEFAULT_TIME;
+    if (keep_link) {
+        /* 全频段一次扫完会离开热点信道好几秒，手机把热点判成消失。
+         * 只扫 2.4 GHz，并且每个信道之间回到热点信道发信标。5 GHz 名称由用户手输。 */
+        sc.channel_bitmap.ghz_2_channels = WIFI_CHANNEL_1 | WIFI_CHANNEL_2 | WIFI_CHANNEL_3 | WIFI_CHANNEL_4 |
+                                           WIFI_CHANNEL_5 | WIFI_CHANNEL_6 | WIFI_CHANNEL_7 | WIFI_CHANNEL_8 |
+                                           WIFI_CHANNEL_9 | WIFI_CHANNEL_10 | WIFI_CHANNEL_11 | WIFI_CHANNEL_12 |
+                                           WIFI_CHANNEL_13;
+        sc.scan_time.active.max = 80;
+        sc.home_chan_dwell_time = 120;
+        sc.coex_background_scan = true;
+    }
     if (!recs || esp_wifi_scan_start(&sc, true) != ESP_OK || esp_wifi_scan_get_ap_records(&n, recs) != ESP_OK) {
         free(recs);
         return strdup("[]");
@@ -300,9 +315,10 @@ char *net_wifi_scan_json(int max_ap)
 
 #else
 
-char *net_wifi_scan_json(int max_ap)
+char *net_wifi_scan_json(int max_ap, int keep_link)
 {
     (void)max_ap;
+    (void)keep_link;
     return strdup("[]");
 }
 

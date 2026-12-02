@@ -561,7 +561,7 @@ static esp_err_t admin_scan_get(httpd_req_t *req)
     esp_err_t rc;
 
     ESP_LOGI(TAG, "管理页正在扫描 Wi-Fi，连接可能短暂中断");
-    json = net_wifi_scan_json(20);
+    json = net_wifi_scan_json(20, 0);
     if (!json) {
         return httpd_resp_send_500(req);
     }

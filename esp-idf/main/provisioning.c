@@ -48,6 +48,8 @@ static SemaphoreHandle_t s_radio;
 static SemaphoreHandle_t s_commit;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile int s_saved;
+/* 连在配网热点上的手机数。有人连着时不能让 SmartConfig 改信道，否则热点会消失。 */
+static volatile int s_ap_clients;
 
 #if CONFIG_OIH_APP_PROV_SMARTCONFIG
 static char s_sc_ssid[33];
@@ -166,7 +168,7 @@ static void sc_start_locked(void)
 {
     smartconfig_start_config_t cfg = SMARTCONFIG_START_CONFIG_DEFAULT();
 
-    if (s_sc_running || s_hold_sc || s_saved || s_phase != 0) {
+    if (s_sc_running || s_hold_sc || s_saved || s_phase != 0 || s_ap_clients > 0) {
         return;
     }
 #if CONFIG_OIH_APP_PROV_WPS
@@ -259,7 +261,7 @@ static const char k_portal_html[] =
     "button{background:#07c160;color:#fff;border:0}#wps{display:none;background:#1677ff}"
     "#st,#how{color:#444;line-height:1.45}small{color:#888}</style></head><body>"
     "<h2>OpenIoTHub 网关配网</h2><div id=\"how\">正在确认这颗芯片支持哪些配网方式…</div>"
-    "<div id=\"st\">正在扫描附近的 Wi-Fi…</div>"
+    "<div id=\"st\">正在扫描 2.4GHz Wi-Fi…</div>"
     "<select id=\"ssid\"></select>"
     "<input id=\"manual\" placeholder=\"或手动输入 Wi-Fi 名称\">"
     "<input id=\"pass\" type=\"password\" placeholder=\"Wi-Fi 密码（开放网络留空）\">"
@@ -272,7 +274,7 @@ static const char k_portal_html[] =
     "fetch('/info').then(function(r){return r.json()}).then(function(i){"
     "var m=i.methods||[],h=[],k;"
     "function has(x){for(k=0;k<m.length;k++)if(m[k]===x)return 1;return 0}"
-    "if(has('softap'))h.push('1. 手机连上热点「'+i.ap+'」，在本页选择 Wi-Fi。');"
+    "if(has('softap'))h.push('1. 手机连上热点「'+i.ap+'」，在本页选择 Wi-Fi。列表只含 2.4GHz，5GHz 请手动输入名称。');"
     "if(has('airkiss'))h.push('2. 手机先连目标 2.4GHz Wi-Fi，用云亿连或 OpenIoTHub 的「设备配网」（AirKiss），或用 ESP-Touch。5GHz 请用本页。');"
     "if(has('wps')){h.push('3. 点下方按钮，再按路由器的 WPS 键。');document.getElementById('wps').style.display='block'}"
     "if(has('ble'))h.push('4. 蓝牙连接「'+i.ap+'」，向特征 '+i.ble_chr+' 写入 JSON：{\"ssid\":\"名称\",\"pass\":\"密码\"}，token 可选。');"
@@ -379,7 +381,7 @@ static esp_err_t scan_get(httpd_req_t *req)
     sc_stop_locked();
     radio_unlock();
 
-    json = net_wifi_scan_json(20);
+    json = net_wifi_scan_json(20, 1);
 
     radio_lock();
 #if CONFIG_OIH_APP_PROV_SMARTCONFIG
@@ -542,6 +544,15 @@ static void sc_give_up(const char *why)
 
 static void sc_drive(void)
 {
+    /* 手机连着热点时，SmartConfig 改信道会把信标挤掉，热点从手机上消失。 */
+    if (s_phase == 0 && (s_ap_clients > 0 || s_hold_sc)) {
+        if (s_sc_running) {
+            ESP_LOGI(TAG, "热点正在使用，暂停 AirKiss / ESP-Touch");
+            sc_stop();
+        }
+    } else if (s_phase == 0 && s_ap_clients == 0 && !s_hold_sc) {
+        sc_start();
+    }
     if (s_phase == 0 && s_sc_have) {
         wifi_config_t cfg;
 
@@ -603,6 +614,15 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     (void)base;
+    if (id == WIFI_EVENT_AP_STACONNECTED) {
+        s_ap_clients++;
+        ESP_LOGI(TAG, "手机已连上热点（%d 个）", s_ap_clients);
+    } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
+        if (s_ap_clients > 0) {
+            s_ap_clients--;
+        }
+        ESP_LOGI(TAG, "手机离开热点（还剩 %d 个）", s_ap_clients);
+    }
 #if CONFIG_OIH_APP_PROV_SMARTCONFIG
     if (id == WIFI_EVENT_STA_DISCONNECTED && s_phase == 1) {
         const wifi_event_sta_disconnected_t *e = (const wifi_event_sta_disconnected_t *)data;
