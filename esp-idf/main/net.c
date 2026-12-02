@@ -1,7 +1,11 @@
 #include "net.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include "cJSON.h"
+#include "esp_mac.h"
 
 #include "sdkconfig.h"
 
@@ -108,8 +112,9 @@ esp_err_t net_wifi_start(const char *ssid, const char *pass)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_lost_ip, NULL));
 
     memset(&cfg, 0, sizeof(cfg));
-    strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
-    strlcpy((char *)cfg.sta.password, pass ? pass : "", sizeof(cfg.sta.password));
+    /* SSID / 密码字段本身就是定长，32 字节的名称放得下，不能用会截成 31 的 strlcpy */
+    memcpy(cfg.sta.ssid, ssid, strnlen(ssid, sizeof(cfg.sta.ssid)));
+    memcpy(cfg.sta.password, pass ? pass : "", strnlen(pass ? pass : "", sizeof(cfg.sta.password)));
     /* 有密码时不接受开放网络（防止被同名的开放热点劫持） */
     cfg.sta.threshold.authmode = (pass && pass[0]) ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
     cfg.sta.pmf_cfg.capable = true;
@@ -122,6 +127,7 @@ esp_err_t net_wifi_start(const char *ssid, const char *pass)
     esp_wifi_set_ps(WIFI_PS_NONE);
 #endif
     ESP_ERROR_CHECK(esp_wifi_start());
+    net_wifi_apply_band_mode();
     ESP_LOGI(TAG, "正在连接 Wi-Fi \"%s\"", ssid);
     return ESP_OK;
 }
@@ -181,3 +187,123 @@ esp_err_t net_eth_start(void)
 }
 
 #endif /* CONFIG_OIH_APP_NET_OPENETH */
+
+static void format_mac(char *buf, size_t cap, const uint8_t mac[6])
+{
+    snprintf(buf, cap, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+void net_link_info(net_link_info_t *out)
+{
+    uint8_t mac[6] = { 0 };
+
+    memset(out, 0, sizeof(*out));
+    net_ip_str(out->ip, sizeof(out->ip));
+#if CONFIG_OIH_APP_NET_WIFI
+    strlcpy(out->kind, "wifi", sizeof(out->kind));
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            memcpy(out->ssid, ap.ssid, sizeof(ap.ssid));
+            out->ssid[sizeof(out->ssid) - 1] = '\0';
+            out->rssi = ap.rssi;
+            out->channel = ap.primary;
+        }
+    }
+#elif CONFIG_OIH_APP_NET_OPENETH
+    strlcpy(out->kind, "eth", sizeof(out->kind));
+    if (esp_read_mac(mac, ESP_MAC_ETH) != ESP_OK) {
+        esp_read_mac(mac, ESP_MAC_BASE);
+    }
+#else
+    strlcpy(out->kind, "none", sizeof(out->kind));
+    esp_read_mac(mac, ESP_MAC_BASE);
+#endif
+    format_mac(out->mac, sizeof(out->mac), mac);
+}
+
+void net_wifi_apply_band_mode(void)
+{
+#if CONFIG_OIH_APP_NET_WIFI && CONFIG_SOC_WIFI_SUPPORT_5G
+    esp_err_t err = esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Wi-Fi 工作在 2.4 GHz + 5 GHz");
+    } else {
+        ESP_LOGW(TAG, "无法打开 5 GHz：%s", esp_err_to_name(err));
+    }
+#endif
+}
+
+#if CONFIG_OIH_APP_NET_WIFI
+
+static int cmp_rssi_desc(const void *a, const void *b)
+{
+    return ((const wifi_ap_record_t *)b)->rssi - ((const wifi_ap_record_t *)a)->rssi;
+}
+
+char *net_wifi_scan_json(int max_ap)
+{
+    wifi_scan_config_t sc;
+    wifi_ap_record_t *recs;
+    cJSON *arr;
+    char *json;
+    uint16_t n;
+    int i;
+
+    if (max_ap < 1) {
+        max_ap = 1;
+    }
+    if (max_ap > 20) {
+        max_ap = 20;
+    }
+    recs = (wifi_ap_record_t *)calloc((size_t)max_ap, sizeof(*recs));
+    n = (uint16_t)max_ap;
+    memset(&sc, 0, sizeof(sc));
+    if (!recs || esp_wifi_scan_start(&sc, true) != ESP_OK || esp_wifi_scan_get_ap_records(&n, recs) != ESP_OK) {
+        free(recs);
+        return strdup("[]");
+    }
+    qsort(recs, n, sizeof(*recs), cmp_rssi_desc);
+    arr = cJSON_CreateArray();
+    for (i = 0; arr && i < (int)n; i++) {
+        cJSON *o;
+        int j, seen = 0;
+        if (recs[i].ssid[0] == '\0') {
+            continue;
+        }
+        for (j = 0; j < i; j++) {
+            if (strcmp((const char *)recs[j].ssid, (const char *)recs[i].ssid) == 0) {
+                seen = 1;
+                break;
+            }
+        }
+        if (seen) {
+            continue; /* 已按信号从强到弱排过，同名只留最强的一条 */
+        }
+        o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "ssid", (const char *)recs[i].ssid);
+        cJSON_AddNumberToObject(o, "rssi", recs[i].rssi);
+        cJSON_AddNumberToObject(o, "auth", recs[i].authmode);
+        cJSON_AddNumberToObject(o, "ch", recs[i].primary);
+        cJSON_AddStringToObject(o, "band", recs[i].primary >= 36 ? "5GHz" : "2.4GHz");
+        cJSON_AddItemToArray(arr, o);
+    }
+    free(recs);
+    json = arr ? cJSON_PrintUnformatted(arr) : NULL;
+    cJSON_Delete(arr);
+    if (!json) {
+        return strdup("[]");
+    }
+    return json;
+}
+
+#else
+
+char *net_wifi_scan_json(int max_ap)
+{
+    (void)max_ap;
+    return strdup("[]");
+}
+
+#endif /* CONFIG_OIH_APP_NET_WIFI */

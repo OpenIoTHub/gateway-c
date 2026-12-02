@@ -42,6 +42,32 @@ menu "OpenIoTHub gateway firmware"
             range 60 3600
             default 300
 
+        config OIH_APP_PROV_SMARTCONFIG
+            bool "AirKiss and ESP-Touch during SoftAP provisioning"
+            default y
+            help
+                配网热点开着的同时监听这两种一键配网。手机连着目标路由器（须为 2.4 GHz）时，
+                云亿连 / OpenIoTHub 的「设备配网」走 AirKiss，乐鑫 ESP-Touch 应用走 ESP-Touch。
+                5 GHz 网络请改用网页、WPS 或蓝牙。
+
+        config OIH_APP_PROV_WPS
+            bool "WPS push-button on the provisioning page"
+            default y
+            help
+                配网页上提供按钮：先点按钮，再按路由器的 WPS 键。
+                和 SmartConfig 不能同时抓包，点下去时会暂停 SmartConfig，失败后再恢复。
+
+        config OIH_APP_PROV_BLE
+            bool "BLE provisioning (JSON write) while SoftAP is up"
+            depends on BT_NIMBLE_ENABLED
+            default y
+            help
+                芯片带 NimBLE 时，用和热点相同的名字广播蓝牙。手机向约定特征写入
+                {"ssid":"...","pass":"...","token":"..."}，token 可省略。
+                正常联网运行时释放蓝牙占用的内存，不留给网关转发。
+                初代 ESP32 缺省不打开蓝牙（DRAM 较紧），见 sdkconfig.defaults.esp32。
+                其余在发布列表里的芯片由 sdkconfig.defaults.ble 打开 NimBLE。
+
         config OIH_APP_WIFI_PS_NONE
             bool "Disable Wi-Fi modem sleep (lower latency, higher power draw)"
             default y
@@ -78,7 +104,7 @@ menu "OpenIoTHub gateway firmware"
         string "Password for changing settings on the web page (empty = no protection)"
         default ""
         help
-            非空时，写操作（添加/删除 token、固件升级、恢复出厂）需要 HTTP Basic 认证，
+            非空时，写操作（添加/删除 token、改 Wi-Fi、重新配网、重启、固件升级、恢复出厂）需要 HTTP Basic 认证，
             用户名 admin、密码为这里的值。查看状态与二维码不需要认证。
             留空时局域网内任何人都可以升级固件或恢复出厂（与 gateway-go 的内置页面一样没有认证）。
 
@@ -94,7 +120,8 @@ menu "OpenIoTHub gateway firmware"
         default 28 if IDF_TARGET_ESP32C5
         default 0
         help
-            低电平有效（内部上拉）。按住 5 秒清除全部配置（Wi-Fi、token、UUID）并重启。
+            低电平有效（内部上拉）。按住 2 秒后松开进入配网（不删除已保存的 Wi-Fi 和 token，
+            断电再开机会继续连接原来的网络）。按住 5 秒清除全部配置（Wi-Fi、token、UUID）并重启。
             缺省取开发板的 BOOT 键：ESP32 / S2 / S3 为 GPIO0，C2 / C3 / C6 为 GPIO9，C5 为 GPIO28。
 
     config OIH_APP_STATS_INTERVAL_SEC

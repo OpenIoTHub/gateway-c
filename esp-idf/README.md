@@ -6,7 +6,7 @@ ESP32 系列上的 OpenIoTHub 网关。协议核心是仓库里的 `gateway/gate
 
 ## 构建
 
-缺省是 Wi-Fi STA（第一次上电没有凭据时开 SoftAP 配网）。芯片靠 `IDF_TARGET` 选，各芯片共用 `sdkconfig.defaults`。
+缺省是 Wi-Fi STA。没有凭据、按键要求、或连不上已保存的网络时进入配网。芯片靠 `IDF_TARGET` 选。`scripts/release/build-esp32.sh` 会在 `sdkconfig.defaults` 之后附上 `sdkconfig.defaults.<芯片>`（若存在）；esp32s3、esp32c3、esp32c6、esp32c5 再附上 `sdkconfig.defaults.ble`。初代 esp32 不附带蓝牙，DRAM 较紧。
 
 ```sh
 . tools/idf-env.sh
@@ -14,22 +14,39 @@ idf.py -B build-<芯片> -D IDF_TARGET=<芯片> -D SDKCONFIG=build-<芯片>/sdkc
     -D SDKCONFIG_DEFAULTS=sdkconfig.defaults build
 ```
 
-QEMU 测试再叠上 `sdkconfig.defaults.qemu`（用仿真的 OpenCores 以太网代替 Wi-Fi，没有按键）：
+QEMU 测试用 `tools/qemu-e2e.sh`。它在芯片 defaults 之后叠上 `sdkconfig.defaults.qemu`（仿真以太网代替 Wi-Fi，没有按键，并关掉蓝牙）。
 
-```sh
-idf.py -B build-qemu-esp32c3 -D IDF_TARGET=esp32c3 -D SDKCONFIG=build-qemu-esp32c3/sdkconfig \
-    -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build
-```
+## 配网与管理页
+
+热点名是 `OIH-Gateway-` 加上 SoftAP MAC 的末两字节，开放网络，页面在 `http://192.168.4.1/`。手机连上后 DNS 被指到本机，系统的联网探测会打开这个页面。
+
+同时能开的方式取决于芯片和 Kconfig：
+
+| 方式 | 条件 | 用法 |
+| --- | --- | --- |
+| SoftAP 网页 | 有 Wi-Fi | 选择附近的网络，可以一并粘贴网关 token |
+| AirKiss | `OIH_APP_PROV_SMARTCONFIG`（缺省开） | 手机先连目标 **2.4 GHz** Wi-Fi，用云亿连或 OpenIoTHub 的「设备配网」 |
+| ESP-Touch | 同上，和 AirKiss 一起听 | 乐鑫 ESP-Touch |
+| WPS | `OIH_APP_PROV_WPS`（缺省开） | 先点配网页上的按钮，再按路由器的 WPS 键 |
+| 蓝牙 | NimBLE，见 `sdkconfig.defaults.ble` | 连接与热点同名的设备，向特征 `4f494802-b5a3-4f91-a259-8e8389d10c01` 写入 `{"ssid","pass","token"}`。服务 UUID 是 `4f494801-b5a3-4f91-a259-8e8389d10c01` |
+
+ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，网页扫描能看到 5 GHz。AirKiss 和 ESP-Touch 仍然只能收 2.4 GHz 上的广播。
+
+连上路由器之后，管理页在 `http://<设备IP>:34323/`（NVS 里改过端口就以 NVS 为准）。mDNS 主机名是 `oih-gateway-<uuid 前 8 位>.local`。页上可以看在线状态和扫码、改 Wi-Fi、重新进入配网、重启、升级固件、恢复出厂。设置了 `OIH_APP_WEB_PASSWORD` 时，写操作要 HTTP Basic，用户名 `admin`。
+
+按键缺省是开发板的 BOOT。按住 2 秒松开进入配网，已保存的 Wi-Fi 和 token 都还在，断电再开机会继续连原来的网络。按住 5 秒恢复出厂。连不上已保存的 Wi-Fi 时会自己进入配网，缺省 300 秒内没人提交就重启再试。
+
+蓝牙只在配网阶段初始化。进入正常联网之前调用 `esp_bt_mem_release()`，把控制器占用的内存还给网关。配网用的静态缓冲仍然留在固件里，大约两三千字节。
 
 分区表是 4 MB Flash、两个 1920 KB 的 OTA 分区（`partitions.csv`）。下面的体积是 `idf.py size` 的静态数字，优化是体积优先（`-Os`）。运行时堆只在 QEMU 的 esp32c3 上量过。
 
 | 构建 | 镜像 (.bin) | Flash 代码 | Flash 只读数据 | 静态 DRAM | DRAM 总量 | 分区剩余 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| esp32c3，Wi-Fi | 1,036,560 | 738,236 | 211,260 | 107,382 (33%) | 321,296 | 47% |
-| esp32，Wi-Fi | 981,280 | 667,100 | 206,112 | 37,532 (21%) | 180,736 | 50% |
-| esp32c3，QEMU 以太网 | 701,584 | 462,310 | 185,280 | 63,208 (20%) | 321,296 | 64% |
+| esp32c3，Wi-Fi + NimBLE | 1,321,664 | 962,164 | 250,252 | 131,808 (41%) | 321,296 | 33% |
+| esp32，Wi-Fi（无蓝牙） | 1,053,152 | 727,344 | 217,272 | 38,880 (22%) | 180,736 | 46% |
+| esp32c3，QEMU 以太网 | 704,608 | 462,766 | 187,848 | 63,208 (20%) | 321,296 | 64% |
 
-esp32 的引导程序是 26,240 字节，引导分区只剩约 8%。esp32s3、esp32c6、esp32s2 用同一条命令、同一份 `sdkconfig.defaults`，这次没有单独统计体积。
+C3 的静态 DRAM 把配网用的 NimBLE 算了进去。正常联网前 `esp_bt_mem_release()` 会把控制器那一块还回堆，网关转发时不再占着。初代 esp32 的静态 DRAM 几乎没变。esp32 的引导程序是 26,240 字节，引导分区只剩约 8%。同一套配网代码在 esp32s3、esp32c6、esp32c5 上也能编过（另加 `sdkconfig.defaults.ble`）：镜像大约 1.23 MB、1.51 MB、1.54 MB，OTA 分区分别剩 38%、23%、22%。
 
 QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention + 10 KiB + 7 KiB RTC。初始化结束时空闲约 159 KiB。一次成功的 8 MiB 回显期间历史最低约 85 KiB，结束后空闲约 140 KiB。
 

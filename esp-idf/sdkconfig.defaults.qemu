@@ -9,6 +9,10 @@
 CONFIG_OIH_APP_NET_OPENETH=y
 CONFIG_ETH_USE_OPENETH=y
 
+# 仿真环境没有蓝牙控制器。若前面的 defaults 打开了 NimBLE，这里关掉。
+# CONFIG_BT_ENABLED is not set
+# CONFIG_BT_NIMBLE_ENABLED is not set
+
 # 没有按键
 CONFIG_OIH_APP_RESET_GPIO=-1
 

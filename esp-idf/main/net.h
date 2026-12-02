@@ -23,4 +23,19 @@ bool net_has_ip(void);
 /* 当前的 IPv4 地址文本；没有地址时为空串。 */
 void net_ip_str(char *buf, size_t cap);
 
+typedef struct {
+    char kind[8]; /* "wifi"、"eth" 或 "none" */
+    char ssid[33];
+    int rssi;
+    int channel;
+    char mac[18];
+    char ip[16];
+} net_link_info_t;
+
+void net_link_info(net_link_info_t *out);
+/* 扫描附近 AP，返回 JSON 数组（调用者 free）。失败时为 "[]"。 */
+char *net_wifi_scan_json(int max_ap);
+/* 双频芯片在 Wi-Fi 已经 start 之后打开 2.4 GHz + 5 GHz。其他构建是空操作。 */
+void net_wifi_apply_band_mode(void);
+
 #endif /* OIH_APP_NET_H */

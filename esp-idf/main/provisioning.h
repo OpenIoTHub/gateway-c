@@ -1,5 +1,6 @@
 /*
- * SoftAP + captive portal 网页配网（由 reference/espgateway 迁移）。
+ * 配网：SoftAP 网页，以及这份构建支持的 AirKiss / ESP-Touch、WPS、蓝牙。
+ * 用户提交后把凭据写入 NVS 并重启，本函数不返回。
  */
 #ifndef OIH_APP_PROVISIONING_H
 #define OIH_APP_PROVISIONING_H

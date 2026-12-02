@@ -1,9 +1,11 @@
 /*
  * gateway-c 的 ESP32 固件入口。
  *
- *   [NVS 无 Wi-Fi 凭据] ─→ SoftAP 配网（保存后重启）
- *   [有凭据] ─→ 连接 Wi-Fi ─→（可选）SNTP 校时 ─→ 启动网关核心，用 NVS 里的 token 登录各服务器
- *            ─→ 内置网页（状态 / 二维码 / 填写 token / 固件升级 / 恢复出厂）─→ mDNS 通告
+ *   [无凭据 / 用户要求 / 连不上已保存的网络] ─→ 配网（SoftAP，以及芯片支持的
+ *            AirKiss、ESP-Touch、WPS、蓝牙）─→ 写入 NVS 后重启
+ *   [有凭据] ─→ 连接 Wi-Fi ─→ 释放用不到的蓝牙内存 ─→（可选）SNTP 校时
+ *            ─→ 启动网关核心，用 NVS 里的 token 登录各服务器
+ *            ─→ 内置管理页（状态 / 二维码 / token / 改 Wi-Fi / 升级 / 恢复出厂）─→ mDNS 通告
  *
  * 协议核心是 gateway-c 的 src/core（与桌面版同一份代码），本目录只是它在 ESP-IDF 上的宿主。
  * QEMU 测试构建（CONFIG_OIH_APP_NET_OPENETH）把 Wi-Fi 换成仿真的以太网卡，其余流程相同。
@@ -13,7 +15,6 @@
 
 #include "sdkconfig.h"
 
-#include "esp_attr.h"
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -35,6 +36,8 @@
 #include "oih/oih_net.h"
 #include "oih/oih_pal.h"
 #include "pal_esp.h"
+#include "prov_ble.h"
+#include "prov_boot.h"
 #include "provisioning.h"
 #include "web_ui.h"
 
@@ -78,38 +81,38 @@ static void log_stats(void)
 
 #if CONFIG_OIH_APP_NET_WIFI
 
-/* 软件重启后仍然保留的标志：下次开机直接进入配网模式（Wi-Fi 连不上时的回退） */
-#define FORCE_PROV_MAGIC 0x50524F56u
-static RTC_NOINIT_ATTR uint32_t s_force_prov;
-
 /* 连接 Wi-Fi；没有凭据或回退条件满足时进入配网模式（不返回）。 */
 static void bring_up_network(void)
 {
     char ssid[OIH_STORE_SSID_CAP], pass[OIH_STORE_PASS_CAP];
     bool stored = app_config_get_wifi(ssid, pass) == 1;
     bool have = stored;
+    uint32_t why = prov_boot_take();
 
     if (!have && CONFIG_OIH_APP_WIFI_SSID[0] != '\0') {
         strlcpy(ssid, CONFIG_OIH_APP_WIFI_SSID, sizeof(ssid));
         strlcpy(pass, CONFIG_OIH_APP_WIFI_PASSWORD, sizeof(pass));
         have = true;
     }
-    if (s_force_prov == FORCE_PROV_MAGIC) {
-        /* 上次开机连不上已保存的 Wi-Fi：给用户一个重新配网的机会，超时后重启再试 */
-        s_force_prov = 0;
+    if (why == PROV_BOOT_USER) {
+        ESP_LOGW(TAG, "进入配网模式（提交新的 Wi-Fi 前一直保持；断电再开则继续用已保存的网络）");
+        provisioning_run(0);
+    }
+    if (why == PROV_BOOT_FALLBACK) {
         ESP_LOGW(TAG, "已保存的 Wi-Fi 连接不上，进入配网模式（%d 秒内无人操作则重启重试）",
                  CONFIG_OIH_APP_PROV_TIMEOUT_SEC);
         provisioning_run(have ? CONFIG_OIH_APP_PROV_TIMEOUT_SEC : 0);
     }
-    s_force_prov = 0;
     if (!have) {
         ESP_LOGI(TAG, "没有 Wi-Fi 凭据，进入配网模式");
         provisioning_run(0);
     }
+    /* 配网才会用到蓝牙。正常路径把它的内存还给网关，必须在 esp_wifi_init 之前。 */
+    prov_ble_release_unused();
     ESP_ERROR_CHECK(net_wifi_start(ssid, pass));
     if (CONFIG_OIH_APP_WIFI_FALLBACK_SEC > 0 && stored) {
         if (!net_wait_ip(CONFIG_OIH_APP_WIFI_FALLBACK_SEC * 1000)) {
-            s_force_prov = FORCE_PROV_MAGIC;
+            prov_boot_request_fallback();
             ESP_LOGW(TAG, "%d 秒内没有连上 Wi-Fi，重启进入配网模式", CONFIG_OIH_APP_WIFI_FALLBACK_SEC);
             esp_restart();
         }
@@ -134,6 +137,7 @@ static void bring_up_network(void)
 
 static void bring_up_network(void)
 {
+    prov_ble_release_unused();
     ESP_ERROR_CHECK(net_eth_start());
     net_wait_ip(-1);
 }

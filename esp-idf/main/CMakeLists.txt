@@ -1,5 +1,8 @@
-# 固件应用层：联网、配网、凭据、状态网页、mDNS 通告、OTA、恢复出厂。
+# 固件应用层：联网、配网、凭据、管理网页、mDNS 通告、OTA、恢复出厂。
 # 协议核心在 components/oih_gateway（gateway-c 的 src/core）。
+# bt 始终列在依赖里：MINIMAL_BUILD 只加载被依赖组件的 Kconfig，
+# 否则 sdkconfig.defaults.ble 里的 CONFIG_BT_* 会被当成未知符号丢掉。
+# BT_ENABLED=n 时这个组件几乎是空的。
 idf_component_register(
     SRCS
         "app_main.c"
@@ -7,6 +10,9 @@ idf_component_register(
         "app_gateway.c"
         "net.c"
         "provisioning.c"
+        "prov_boot.c"
+        "prov_env.c"
+        "prov_ble.c"
         "web_ui.c"
         "mdns_svc.c"
         "factory_reset.c"
@@ -15,7 +21,7 @@ idf_component_register(
     PRIV_REQUIRES
         oih_gateway
         nvs_flash esp_netif esp_event esp_wifi esp_eth esp_timer esp_system
-        esp_hw_support esp_http_server lwip
+        esp_hw_support esp_http_server lwip wpa_supplicant bt
         app_update esp_app_format esp_driver_gpio
 )
 

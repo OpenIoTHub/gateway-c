@@ -22,6 +22,8 @@
 #include "app_config.h"
 #include "app_gateway.h"
 #include "net.h"
+#include "prov_boot.h"
+#include "prov_env.h"
 #include "oih/oih_net.h"
 #include "oih/oih_util.h"
 #include "pal_esp.h"
@@ -110,16 +112,26 @@ static const char k_index_html[] =
     ".card{border:1px solid #ddd;border-radius:10px;padding:12px;margin:12px 0;overflow-wrap:anywhere}"
     "img{display:block;width:min(70vw,300px);height:auto;margin:8px auto}"
     ".ok{color:#07c160}.bad{color:#d33}.tip{color:green;text-align:center;margin:6px 0}"
-    "textarea,button{width:100%;box-sizing:border-box;font-size:1em;padding:8px;margin:4px 0;"
+    "select,textarea,input,button{width:100%;box-sizing:border-box;font-size:1em;padding:8px;margin:4px 0;"
     "border-radius:8px;border:1px solid #bbb}"
     "button{background:#07c160;color:#fff;border:0}button.d{background:#d33;width:auto;padding:4px 10px}"
+    "button.alt{background:#444}#wbox{display:none}"
     "small{color:#888}</style></head><body><h2>OpenIoTHub 网关</h2>"
     "<div id=\"servers\"></div>"
     "<div class=\"card\"><b>添加网关 token</b>"
     "<textarea id=\"tk\" rows=\"3\" placeholder=\"粘贴服务器签发的网关 token（JWT）\"></textarea>"
     "<button onclick=\"addTk()\">保存并登录</button><div id=\"msg\"></div></div>"
+    "<div class=\"card\"><b>网络</b><div id=\"net\">加载中…</div>"
+    "<div id=\"wbox\"><select id=\"ssid\"></select>"
+    "<input id=\"manual\" placeholder=\"或手动输入 Wi-Fi 名称\">"
+    "<input id=\"pass\" type=\"password\" placeholder=\"新的 Wi-Fi 密码（开放网络留空）\">"
+    "<button class=\"alt\" onclick=\"scanWifi()\">扫描附近的 Wi-Fi</button>"
+    "<button onclick=\"saveWifi()\">保存 Wi-Fi 并重启</button>"
+    "<button class=\"alt\" onclick=\"forget()\">重新配网</button>"
+    "<div id=\"nmsg\"></div></div></div>"
     "<div class=\"card\" id=\"info\">加载中…</div>"
-    "<p style=\"text-align:center\"><a href=\"/ota\">固件升级 / 恢复出厂</a></p>"
+    "<p style=\"text-align:center\"><a href=\"/ota\">固件升级 / 恢复出厂</a> "
+    "<button class=\"d\" onclick=\"reboot()\">重启</button></p>"
     "<script>"
     "var sig=null;"
     "function esc(s){return String(s).replace(/[&<>\"']/g,function(c){return '&#'+c.charCodeAt(0)+';'})}"
@@ -140,8 +152,16 @@ static const char k_index_html[] =
     "s.servers.forEach(function(v,i){var e=document.getElementById('on'+i);"
     "if(e){e.className=v.online?'ok':'bad';e.textContent=v.online?'在线':'离线'}});"
     "document.getElementById('info').innerHTML='gateway-c '+esc(s.version)+' · '+esc(s.target)+' · ESP-IDF '+esc(s.idf)"
-    "+'<br>网关 ID '+esc(s.uuid)+'<br>地址 '+esc(s.ip)+' · 已运行 '+s.uptime+' 秒'"
-    "+'<br>空闲内存 '+s.heap_free+' 字节（最低 '+s.heap_min+'）'}).catch(function(){})}"
+    "+'<br>网关 ID '+esc(s.uuid)+'<br>已运行 '+s.uptime+' 秒'"
+    "+'<br>空闲内存 '+s.heap_free+' 字节（最低 '+s.heap_min+'）';"
+    "var box=document.getElementById('wbox');"
+    "var band=s.channel>=36?'5GHz':(s.channel>0?'2.4GHz':'');"
+    "if(s.link==='wifi'){box.style.display='block';"
+    "document.getElementById('net').innerHTML=(s.ssid?esc(s.ssid)+' · '+s.rssi+' dBm · 信道 '+s.channel+' '+band:'未连接')"
+    "+'<br>'+esc(s.ip||'')+' · '+esc(s.mac)+(s.radio?'<br><small>射频 '+esc(s.radio)+' GHz</small>':'')"
+    "+((s.methods&&s.methods.length)?'<br><small>配网 '+esc(s.methods.join('、'))+'</small>':'')}"
+    "else{box.style.display='none';document.getElementById('net').innerHTML="
+    "(s.link==='eth'?'以太网':'无链路')+' · '+esc(s.ip||'')+' · '+esc(s.mac)}}).catch(function(){})}"
     "function post(u,b){return fetch(u,{method:'POST',body:b}).then(function(r){"
     "return r.text().then(function(t){return {ok:r.ok,t:t}})})}"
     "function addTk(){var t=document.getElementById('tk').value.trim();if(!t)return;"
@@ -149,6 +169,20 @@ static const char k_index_html[] =
     "if(x.ok){document.getElementById('tk').value='';load()}})}"
     "function delTk(id){if(!confirm('解绑后需要重新填写 token 才能再次登录，确定解绑？'))return;"
     "post('/token_delete',id).then(function(x){alert(x.t);load()})}"
+    "function scanWifi(){var n=document.getElementById('nmsg');n.textContent='扫描中，连接可能短暂中断…';"
+    "fetch('/scan').then(function(r){return r.json()}).then(function(l){"
+    "var s=document.getElementById('ssid');s.innerHTML='';"
+    "l.forEach(function(a){var o=document.createElement('option');o.value=a.ssid;"
+    "o.textContent=a.ssid+' · '+a.rssi+'dBm · '+(a.band||'')+(a.auth?'':' · 开放');s.appendChild(o)});"
+    "n.textContent=l.length?('扫到 '+l.length+' 个'):'没有扫到 Wi-Fi'}).catch(function(){n.textContent='扫描失败'})}"
+    "function saveWifi(){var ssid=document.getElementById('manual').value||document.getElementById('ssid').value;"
+    "if(!ssid){alert('请选择或输入 Wi-Fi 名称');return}"
+    "post('/wifi',JSON.stringify({ssid:ssid,pass:document.getElementById('pass').value}))"
+    ".then(function(x){document.getElementById('nmsg').textContent=x.ok?'已保存，设备正在重启…':x.t})}"
+    "function forget(){if(!confirm('进入配网热点？已保存的 Wi-Fi 还在，断电再开机会继续连接它。'))return;"
+    "post('/reprovision','1').then(function(x){document.getElementById('nmsg').textContent=x.t})}"
+    "function reboot(){if(!confirm('重启设备？'))return;"
+    "post('/reboot','1').then(function(x){document.getElementById('nmsg').textContent=x.t})}"
     "load();setInterval(load,5000);"
     "</script></body></html>";
 
@@ -252,22 +286,34 @@ static esp_err_t status_get(httpd_req_t *req)
     uint32_t alive = 0, peak = 0, failed = 0;
     const esp_partition_t *running = esp_ota_get_running_partition();
     cJSON *root = cJSON_CreateObject(), *arr, *o;
-    char ip[16];
+    net_link_info_t link;
+    const char *methods[8];
     char *text;
-    int i, n;
+    int i, n, nm;
     esp_err_t rc;
 
     if (!root) {
         return httpd_resp_send_500(req);
     }
-    net_ip_str(ip, sizeof(ip));
+    net_link_info(&link);
     cJSON_AddStringToObject(root, "version", OIH_GATEWAY_VERSION);
     cJSON_AddStringToObject(root, "target", CONFIG_IDF_TARGET);
     cJSON_AddStringToObject(root, "idf", esp_get_idf_version());
     cJSON_AddStringToObject(root, "build", esp_app_get_description()->date);
     cJSON_AddStringToObject(root, "partition", running ? running->label : "");
     cJSON_AddStringToObject(root, "uuid", app_config_uuid());
-    cJSON_AddStringToObject(root, "ip", ip);
+    cJSON_AddStringToObject(root, "ip", link.ip);
+    cJSON_AddStringToObject(root, "link", link.kind);
+    cJSON_AddStringToObject(root, "ssid", link.ssid);
+    cJSON_AddNumberToObject(root, "rssi", link.rssi);
+    cJSON_AddNumberToObject(root, "channel", link.channel);
+    cJSON_AddStringToObject(root, "mac", link.mac);
+    cJSON_AddStringToObject(root, "radio", prov_env_band());
+    arr = cJSON_AddArrayToObject(root, "methods");
+    nm = prov_env_methods(methods, 8);
+    for (i = 0; i < nm; i++) {
+        cJSON_AddItemToArray(arr, cJSON_CreateString(methods[i]));
+    }
     cJSON_AddNumberToObject(root, "uptime", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddNumberToObject(root, "heap_free", (double)esp_get_free_heap_size());
     cJSON_AddNumberToObject(root, "heap_min", (double)esp_get_minimum_free_heap_size());
@@ -492,6 +538,98 @@ static esp_err_t factory_reset_post(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t reboot_post(httpd_req_t *req)
+{
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
+        return ESP_OK;
+    }
+    ESP_LOGI(TAG, "经网页重启");
+    send_text(req, "200 OK", "设备正在重启…");
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
+    return ESP_OK;
+}
+
+#if CONFIG_OIH_APP_NET_WIFI
+
+static esp_err_t admin_scan_get(httpd_req_t *req)
+{
+    char *json;
+    esp_err_t rc;
+
+    ESP_LOGI(TAG, "管理页正在扫描 Wi-Fi，连接可能短暂中断");
+    json = net_wifi_scan_json(20);
+    if (!json) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    rc = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return rc;
+}
+
+static esp_err_t wifi_post(httpd_req_t *req)
+{
+    char body[256];
+    cJSON *o;
+    const cJSON *ssid, *pass;
+    int rc;
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (read_body(req, body, sizeof(body)) < 0) {
+        return ESP_OK;
+    }
+    o = cJSON_Parse(body);
+    ssid = o ? cJSON_GetObjectItemCaseSensitive(o, "ssid") : NULL;
+    pass = o ? cJSON_GetObjectItemCaseSensitive(o, "pass") : NULL;
+    if (!cJSON_IsString(pass)) {
+        pass = o ? cJSON_GetObjectItemCaseSensitive(o, "password") : NULL;
+    }
+    if (!cJSON_IsString(ssid) || ssid->valuestring[0] == '\0') {
+        cJSON_Delete(o);
+        return send_text(req, "400 Bad Request", "缺少 Wi-Fi 名称");
+    }
+    rc = app_config_set_wifi(ssid->valuestring, cJSON_IsString(pass) ? pass->valuestring : "");
+    cJSON_Delete(o);
+    if (rc != OIH_STORE_OK) {
+        return send_text(req, "400 Bad Request",
+                         rc == OIH_STORE_ERR_INVALID ? "Wi-Fi 名称或密码长度不合法（密码需 8~64 个字符）" : "写入配置失败");
+    }
+    ESP_LOGI(TAG, "经管理页更新 Wi-Fi，即将重启");
+    send_text(req, "200 OK", "已保存，设备正在重启…");
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    esp_restart();
+    return ESP_OK;
+}
+
+static esp_err_t reprovision_post(httpd_req_t *req)
+{
+    char ap[32], msg[160];
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
+        return ESP_OK;
+    }
+    prov_ap_name(ap, sizeof(ap));
+    snprintf(msg, sizeof(msg), "正在进入配网，热点 %s。断电再开机会继续连接原来的 Wi-Fi。", ap);
+    ESP_LOGW(TAG, "经管理页进入配网");
+    prov_boot_request_user();
+    send_text(req, "200 OK", msg);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    esp_restart();
+    return ESP_OK;
+}
+
+#endif /* CONFIG_OIH_APP_NET_WIFI */
+
 /* ---------------- 启动 ---------------- */
 
 esp_err_t web_ui_start(int port)
@@ -503,6 +641,12 @@ esp_err_t web_ui_start(int port)
         { .uri = "/token", .method = HTTP_POST, .handler = token_post },
         { .uri = "/token_delete", .method = HTTP_POST, .handler = token_delete_post },
         { .uri = "/factory_reset", .method = HTTP_POST, .handler = factory_reset_post },
+        { .uri = "/reboot", .method = HTTP_POST, .handler = reboot_post },
+#if CONFIG_OIH_APP_NET_WIFI
+        { .uri = "/scan", .method = HTTP_GET, .handler = admin_scan_get },
+        { .uri = "/wifi", .method = HTTP_POST, .handler = wifi_post },
+        { .uri = "/reprovision", .method = HTTP_POST, .handler = reprovision_post },
+#endif
 #if CONFIG_OIH_APP_OTA
         { .uri = "/ota", .method = HTTP_GET, .handler = ota_page_get },
         { .uri = "/ota", .method = HTTP_POST, .handler = ota_post },
@@ -517,8 +661,8 @@ esp_err_t web_ui_start(int port)
     cfg.ctrl_port = (uint16_t)(ESP_HTTPD_DEF_CTRL_PORT + 1); /* 与配网模式的 httpd 错开（两者不同时运行，仅为清晰） */
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 3; /* 套接字留给转发的流 */
-    cfg.stack_size = 6144;
-    cfg.max_uri_handlers = 12;
+    cfg.stack_size = 8192;
+    cfg.max_uri_handlers = 16;
     err = httpd_start(&srv, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "内置网页启动失败：%s", esp_err_to_name(err));

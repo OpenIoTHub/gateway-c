@@ -1,0 +1,7 @@
+# 初代 ESP32 的 DRAM 比 C3/S3/C6/C5 紧。蓝牙控制器的内存在链接时就占着，
+# 即使配完网再释放，静态区仍然挤占网关转发用的堆。缺省不打开蓝牙配网。
+# 需要时在 menuconfig 里打开 Bluetooth → NimBLE，并确认
+# OpenIoTHub gateway firmware → BLE provisioning 为打开。
+# 同时建议：
+#   CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y
+#   CONFIG_BTDM_CTRL_BLE_MAX_CONN=1

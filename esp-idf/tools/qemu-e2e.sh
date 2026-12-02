@@ -81,8 +81,17 @@ wait_tcp() { # host port seconds
 # ---- 1. 固件 ----
 if [ -z "${OIH_QEMU_SKIP_BUILD:-}" ]; then
     echo "==> 构建 QEMU 测试固件（${TARGET}）"
+    DEFAULTS="sdkconfig.defaults"
+    if [ -f "$PROJ/sdkconfig.defaults.$TARGET" ]; then
+        DEFAULTS="$DEFAULTS;sdkconfig.defaults.$TARGET"
+    fi
+    case "$TARGET" in
+        esp32s3|esp32c3|esp32c6|esp32c5) DEFAULTS="$DEFAULTS;sdkconfig.defaults.ble" ;;
+    esac
+    # qemu 文件在最后，把蓝牙关掉
+    DEFAULTS="$DEFAULTS;sdkconfig.defaults.qemu"
     (cd "$PROJ" && idf.py -B "$BUILD" -D IDF_TARGET="$TARGET" -D SDKCONFIG="$BUILD/sdkconfig" \
-        -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu" build) >"$WORK/build.log" 2>&1 ||
+        -D "SDKCONFIG_DEFAULTS=$DEFAULTS" build) >"$WORK/build.log" 2>&1 ||
         { tail -n 40 "$WORK/build.log"; echo "固件构建失败，完整日志：$WORK/build.log" >&2; exit 1; }
 fi
 if [ -z "${OIH_QEMU_REUSE_FLASH:-}" ]; then
