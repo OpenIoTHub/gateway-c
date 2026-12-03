@@ -54,7 +54,6 @@ jobs:
           name: firmware-${{ matrix.chip }}
           path: dist/firmware/
           if-no-files-found: error
-          retention-days: 30
 
   site:
     name: 刷机站点
@@ -81,7 +80,6 @@ jobs:
           name: site
           path: dist/site/
           if-no-files-found: error
-          retention-days: 30
 
       - name: 是否部署
         id: deploy
