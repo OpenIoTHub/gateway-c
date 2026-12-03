@@ -51,7 +51,7 @@ ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，连上路由器后
 
 网关收下凭据后不验证 Wi-Fi 密码就重启。密码不对时连不上，`OIH_APP_WIFI_FALLBACK_SEC`（缺省 120 秒）后回到配网模式。随凭据写入的 token 会成为当前使用的配置。旧固件只有前两个特征，也不认分片：应用对它只写 Wi-Fi，联网后再经局域网添加。
 
-ESP32、S2、S3、C5、C61、P4 的构建会打开外置 PSRAM（`sdkconfig.defaults.psram`）。板上有颗粒时，大于 4 KB 的分配优先放进 PSRAM：每条流转发缓冲提到 64 KB（4 MB 及以上提到 128 KB），数据泵提到 16 KB 或 32 KB，单流吞吐不再被 4 KB 窗口卡住。没有颗粒时照常启动，缓冲保持原来的省内存配置。S3 按八线初始化（`sdkconfig.defaults.esp32s3`，封装内 8 MB 颗粒）；四线的 2 MB 颗粒初始化失败时退回片内内存。C3 和 C6 的 ESP-IDF 没有外置 PSRAM 驱动。
+ESP32、S2、S3、C5、C61、P4 的构建会打开外置 PSRAM（`sdkconfig.defaults.psram`）。板上有颗粒时，大于 4 KB 的分配优先放进 PSRAM：每条流转发缓冲提到 64 KB（4 MB 及以上提到 128 KB），数据泵提到 16 KB 或 32 KB，单流吞吐不再被 4 KB 窗口卡住。没有颗粒时照常启动，缓冲保持原来的省内存配置。S3 同一份固件先试八线、不应答再试四线，时钟是 40 MHz（`sdkconfig.defaults.esp32s3`）：这个速度不用按线宽做时序扫描，两种接法都能初始化。C5、初代 ESP32、S2、C61 的控制器只有四线，P4 是十六线，都没有第二种接法要选。C3 和 C6 的 ESP-IDF 没有外置 PSRAM 驱动。
 
 分区表是 4 MB Flash、两个 1920 KB 的 OTA 分区（`partitions.csv`）。下面的体积是 `idf.py size` 的静态数字，优化是体积优先（`-Os`）。运行时堆只在 QEMU 的 esp32c3 上量过。
 

@@ -33,6 +33,24 @@ if(CONFIG_SPIRAM)
     idf_component_optional_requires(PRIVATE esp_psram)
 endif()
 
+# S3 在 esp_psram 里挂上四线/八线自动选择。--wrap 让 IDF 的调用进到 psram_auto_s3.c。
+if(CONFIG_IDF_TARGET_ESP32S3 AND CONFIG_SPIRAM)
+    if(NOT CONFIG_SPIRAM_MODE_OCT OR NOT CONFIG_SPIRAM_SPEED_40M)
+        message(FATAL_ERROR
+            "ESP32-S3 要在同一份固件里试四线和八线 PSRAM，必须是八线、40 MHz（sdkconfig.defaults.esp32s3）。"
+            "80 MHz 的八线要做时序扫描，扫描在编译时绑死线宽。")
+    endif()
+    idf_component_get_property(psram_lib esp_psram COMPONENT_LIB)
+    idf_component_get_property(psram_dir esp_psram COMPONENT_DIR)
+    target_sources(${psram_lib} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/psram_auto_s3.c")
+    target_include_directories(${psram_lib} PRIVATE "${psram_dir}/device")
+    target_link_options(${psram_lib} INTERFACE
+        "LINKER:--wrap=esp_psram_impl_enable"
+        "LINKER:--wrap=esp_psram_impl_get_physical_size"
+        "LINKER:--wrap=esp_psram_impl_get_available_size"
+        "LINKER:--wrap=esp_psram_impl_get_cs_io")
+endif()
+
 # QEMU 的 open_eth 驱动（main/openeth_mac.c）要用到 ESP-IDF 组件里未公开的寄存器头文件。
 # 只在启用该驱动的构建里编译，避免 Wi-Fi 目标去包含这块仅供仿真的代码。
 if(CONFIG_ETH_USE_OPENETH)
