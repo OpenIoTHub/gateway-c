@@ -1,10 +1,10 @@
-// 刷机页面的文案。三十种语言：英语、简体中文、繁体中文、日语、韩语、西班牙语、葡萄牙语、
-// 法语、德语、意大利语、荷兰语、波兰语、捷克语、匈牙利语、罗马尼亚语、瑞典语、丹麦语、
-// 书面挪威语、芬兰语、希腊语、俄语、乌克兰语、阿拉伯语、印地语、孟加拉语、印尼语、马来语、
-// 越南语、泰语、土耳其语。
-// 浏览器语言按 navigator.languages 的顺序匹配（en-GB、da-DK 这类地区变体用对应的语言；
+// 刷机页面的文案。三十五种语言：英语、简体中文、繁体中文、日语、韩语、西班牙语、葡萄牙语、
+// 法语、德语、意大利语、荷兰语、波兰语、捷克语、斯洛伐克语、匈牙利语、罗马尼亚语、克罗地亚语、
+// 瑞典语、丹麦语、书面挪威语、芬兰语、冰岛语、爱沙尼亚语、希腊语、俄语、乌克兰语、保加利亚语、
+// 阿拉伯语、印地语、孟加拉语、印尼语、马来语、越南语、泰语、土耳其语。
+// 浏览器语言按 navigator.languages 的顺序匹配（en-GB、is-IS 这类地区变体用对应的语言；
 // zh-TW、zh-HK、zh-Hant 用繁体，zh-CN、zh-Hans 用简体；挪威语的 no、nn 用书面挪威语），
-// 三十种都对不上时用英语。
+// 三十五种都对不上时用英语。
 // 阿拉伯语的 dir 是 rtl，页面据此从右向左排。
 //
 // 文案里的标记只这四种，由 renderInline 生成对应元素，文本一律进 textContent：
@@ -1723,9 +1723,294 @@
         langAuto: "Bahasa sistem",
       },
     },
+    is: {
+      name: "Íslenska",
+      htmlLang: "is",
+      messages: {
+        docTitle: "Fastbúnaður OpenIoTHub-gáttar · flasha ESP32 í vafranum",
+        docDescription:
+          "Flashaðu fastbúnað OpenIoTHub-gáttarinnar (gateway-c) á ESP32-borð í vafranum. Ekkert þarf að setja upp.",
+        title: "Fastbúnaður OpenIoTHub-gáttar",
+        lead:
+          "Breyttu ESP32-borði í OpenIoTHub-gátt (云亿连) sem nær í tæki á staðarnetinu þínu. Tengdu það með USB við tölvu og flashaðu af þessari síðu. Ekkert þarf að setja upp.",
+        metaLoading: "Hleð upplýsingum um fastbúnað…",
+        metaVersion: "Fastbúnaður {version}",
+        metaBuilt: "smíðað {when}",
+        metaCommit: "commit",
+        metaFail: "Ekki tókst að hlaða upplýsingum um fastbúnaðinn",
+        installTitle: "Flasha fastbúnað",
+        installSteps: [
+          "Tengdu borðið við tölvuna með USB-snúru sem {b}flytur gögn{/b}.",
+          "Smelltu á hnappinn hér að neðan og veldu raðtengi borðsins af listanum.",
+          "Síðan þekkir flöguna og velur samsvarandi fastbúnað. Fylgdu leiðbeiningunum; skrifunin tekur eina til tvær mínútur.",
+        ],
+        btnInstall: "Tengja og flasha",
+        unsupported:
+          "Þessi vafri styður ekki raðtengi vefsins. Opnaðu síðuna á tölvu í nýlegri útgáfu af Chrome eða Edge, eða sæktu fastbúnaðarskrá hér að neðan og flashaðu henni með esptool.",
+        notAllowed: "Raðtengi vefsins virkar aðeins á HTTPS-síðum og á localhost.",
+        notes: [
+          "Flash-glugginn er á ensku. {i}Erase device{/i} eyðir öllu Flash-minninu: merktu við á nýju borði, eða þegar þú vilt eyða vistuðu Wi-Fi og stillingum gáttarinnar. Láttu það ómerkt ef þú vilt aðeins uppfæra og halda stillingunum.",
+          "Ef tengið er ekki á listanum skaltu setja upp rekilinn fyrir USB-í-raðtengi-flögu borðsins (CP210x eða CH34x).",
+          "Ef tenging tekst ekki, haltu {k}BOOT{/k} inni og ýttu á {k}RESET{/k} (eða stingdu snúrunni aftur í) svo flagan fari í niðurhalsstillingu, og reyndu aftur. Ýttu á {k}RESET{/k} þegar skrifuninni er lokið.",
+        ],
+        chipsTitle: "Studdar flögur og niðurhal",
+        colChip: "Flaga",
+        colApp: "Uppfærslupakki (OTA á vef)",
+        colFactory: "Heilmynd (esptool)",
+        chipsLoading: "Hleð…",
+        chipsNote:
+          "Fastbúnaðurinn er smíðaður fyrir 4 MB Flash. Útgáfur fyrir ESP32-S3, C3, C6 og C5 innihalda Bluetooth-uppsetningu; útgáfan fyrir upprunalega ESP32 gerir það ekki.",
+        setupTitle: "Eftir flash: tengjast Wi-Fi",
+        setupSteps: [
+          "Við ræsingu opnar borðið aðgangsstað sem heitir {c}OIH-Gateway-XXXX{/c}. Tengdu símann við hann og uppsetningarsíðan ætti að opnast af sjálfu sér. Annars opnaðu {c}http://192.168.4.1/{/c}.",
+          "Veldu Wi-Fi-netið og sláðu inn lykilorðið. Þú getur líka notað uppsetningu tækis í appinu 云亿连 / OpenIoTHub (AirKiss eða Bluetooth).",
+          "Þegar borðið er á beininum er stjórnsíðan á {c}http://<device IP>:34323/{/c}. Skannaðu QR-kóðann þar með appinu til að bæta við þessari gátt.",
+        ],
+        setupHint: "Haltu {k}BOOT{/k} inni í 2 sekúndur og slepptu til að fara aftur í uppsetningu. Haltu í 5 sekúndur til að endurstilla á verksmiðjustillingar.",
+        otaTitle: "Þegar í gangi: uppfæra í gegnum vefinn",
+        otaBody:
+          "Ef tækið er þegar á netinu þarf ekki USB-snúru. Sæktu {b}uppfærslupakkann{/b} fyrir flöguna úr töflunni hér að ofan, opnaðu {c}http://<device IP>:34323/ota{/c} á tækinu og hladdu skránni upp. Wi-Fi og stillingar gáttarinnar haldast. Ef nýi fastbúnaðurinn fer ekki í gang fer tækið aftur í fyrri útgáfu.",
+        esptoolTitle: "Flasha með esptool",
+        esptoolBody:
+          "Sæktu {b}heilmyndina{/b} fyrir flöguna og skrifaðu hana frá vistfangi 0. Hún nær frá ræsihleðslunni að forritsskiptingunni og skrifar yfir stillingasvæðið á milli, svo vistað Wi-Fi og stillingar gáttarinnar eyðast.",
+        footerSource: "Uppruni:",
+        footerTool: "Flash-hluti:",
+        loadError: "Ekki tókst að hlaða fastbúnaðarlistanum ({reason}). Endurhladdu síðuna og reyndu aftur.",
+        langLabel: "Tungumál",
+        langAuto: "Tungumál kerfisins",
+      },
+    },
+    et: {
+      name: "Eesti",
+      htmlLang: "et",
+      messages: {
+        docTitle: "OpenIoTHubi lüüsi püsivara · kirjuta ESP32 brauseris",
+        docDescription:
+          "Kirjuta OpenIoTHubi lüüsi püsivara (gateway-c) ESP32-plaadile brauseris. Midagi ei pea paigaldama.",
+        title: "OpenIoTHubi lüüsi püsivara",
+        lead:
+          "Tee ESP32-plaadist OpenIoTHubi lüüs (云亿连), millega pääsed kohaliku võrgu seadmeteni. Ühenda see USB-ga arvutiga ja kirjuta püsivara sellelt lehelt. Midagi ei pea paigaldama.",
+        metaLoading: "Püsivara andmete laadimine…",
+        metaVersion: "Püsivara {version}",
+        metaBuilt: "ehitatud {when}",
+        metaCommit: "commit",
+        metaFail: "Püsivara andmeid ei õnnestunud laadida",
+        installTitle: "Kirjuta püsivara",
+        installSteps: [
+          "Ühenda plaat arvutiga USB-kaabliga, mis {b}edastab andmeid{/b}.",
+          "Klõpsa allolevat nuppu ja vali loendist plaadi jadaport.",
+          "Leht tunneb kiibi ära ja valib sobiva püsivara. Järgi juhiseid; kirjutamine võtab minuti või kaks.",
+        ],
+        btnInstall: "Ühenda ja kirjuta",
+        unsupported:
+          "See brauser ei toeta veebi jadaporti. Ava leht arvutis Chrome’i või Edge’i värske versiooniga või laadi alt püsivarafail alla ja kirjuta see esptooliga.",
+        notAllowed: "Veebi jadaport töötab ainult HTTPS-lehtedel ja localhostis.",
+        notes: [
+          "Kirjutamisaken on inglise keeles. {i}Erase device{/i} kustutab kogu Flashi: märgi see uuel plaadil või kui tahad kustutada salvestatud Wi-Fi ja lüüsi sätted. Jäta märkimata, kui tahad ainult uuendada ja sätted alles jätta.",
+          "Kui porti loendis pole, paigalda plaadi USB-jada-kiibi (CP210x või CH34x) draiver.",
+          "Kui ühendust ei teki, hoia {k}BOOT{/k} all ja vajuta {k}RESET{/k} (või ühenda kaabel uuesti), et kiip läheks allalaadimisrežiimi, ja proovi uuesti. Vajuta pärast kirjutamist {k}RESET{/k}.",
+        ],
+        chipsTitle: "Toetatud kiibid ja allalaadimised",
+        colChip: "Kiip",
+        colApp: "Uuenduspakett (veebi-OTA)",
+        colFactory: "Täispilt (esptool)",
+        chipsLoading: "Laadimine…",
+        chipsNote:
+          "Püsivara on ehitatud 4 MB Flashi jaoks. ESP32-S3, C3, C6 ja C5 järgud sisaldavad Bluetoothi seadistust; algse ESP32 järk mitte.",
+        setupTitle: "Pärast kirjutamist: ühendu Wi-Figa",
+        setupSteps: [
+          "Käivitumisel avab plaat pääsupunkti nimega {c}OIH-Gateway-XXXX{/c}. Ühenda telefon sellega ja seadistusleht peaks ise avanema. Kui ei, ava {c}http://192.168.4.1/{/c}.",
+          "Vali Wi-Fi-võrk ja sisesta parool. Võid kasutada ka seadme seadistust rakenduses 云亿连 / OpenIoTHub (AirKiss või Bluetooth).",
+          "Kui plaat on ruuteris, on haldusleht aadressil {c}http://<device IP>:34323/{/c}. Skanni sealne QR-kood rakendusega, et see lüüs lisada.",
+        ],
+        setupHint: "Hoia {k}BOOT{/k} 2 sekundit all ja vabasta, et seadistusse tagasi minna. Hoia 5 sekundit, et taastada tehasesätted.",
+        otaTitle: "Juba töötab: uuenda veebi kaudu",
+        otaBody:
+          "Kui seade on juba võrgus, pole USB-kaablit vaja. Laadi ülaltoodud tabelist selle kiibi {b}uuenduspakett{/b}, ava seadmes {c}http://<device IP>:34323/ota{/c} ja laadi fail üles. Wi-Fi ja lüüsi sätted jäävad alles. Kui uus püsivara ei käivitu, läheb seade tagasi eelmisele versioonile.",
+        esptoolTitle: "Kirjuta esptooliga",
+        esptoolBody:
+          "Laadi kiibi {b}täispilt{/b} alla ja kirjuta see aadressilt 0. See ulatub alglaadurist rakenduse partitsioonini ja kirjutab nendevahelise sätete ala üle, nii et salvestatud Wi-Fi ja lüüsi sätted kustutatakse.",
+        footerSource: "Lähtekood:",
+        footerTool: "Kirjutamise komponent:",
+        loadError: "Püsivara loendit ei õnnestunud laadida ({reason}). Värskenda lehte ja proovi uuesti.",
+        langLabel: "Keel",
+        langAuto: "Süsteemi keel",
+      },
+    },
+    sk: {
+      name: "Slovenčina",
+      htmlLang: "sk",
+      messages: {
+        docTitle: "Firmware brány OpenIoTHub · zápis ESP32 v prehliadači",
+        docDescription:
+          "Nahrajte firmware brány OpenIoTHub (gateway-c) na dosku ESP32 v prehliadači. Nič netreba inštalovať.",
+        title: "Firmware brány OpenIoTHub",
+        lead:
+          "Urobte z dosky ESP32 bránu OpenIoTHub (云亿连), cez ktorú sa dostanete k zariadeniam v miestnej sieti. Pripojte ju cez USB k počítaču a nahrajte firmware z tejto stránky. Nič netreba inštalovať.",
+        metaLoading: "Načítavajú sa informácie o firmvéri…",
+        metaVersion: "Firmware {version}",
+        metaBuilt: "zostavené {when}",
+        metaCommit: "commit",
+        metaFail: "Informácie o firmvéri sa nepodarilo načítať",
+        installTitle: "Nahrať firmware",
+        installSteps: [
+          "Pripojte dosku k počítaču káblom USB, ktorý {b}prenáša dáta{/b}.",
+          "Kliknite na tlačidlo nižšie a zo zoznamu vyberte sériový port dosky.",
+          "Stránka rozpozná čip a vyberie zodpovedajúci firmware. Postupujte podľa pokynov; zápis trvá minútu alebo dve.",
+        ],
+        btnInstall: "Pripojiť a nahrať",
+        unsupported:
+          "Tento prehliadač nepodporuje webový sériový port. Otvorte stránku na počítači v aktuálnej verzii Chrome alebo Edge, alebo si stiahnite súbor firmvéru nižšie a nahrajte ho pomocou esptool.",
+        notAllowed: "Webový sériový port funguje len na stránkach HTTPS a na localhost.",
+        notes: [
+          "Okno zápisu je po anglicky. {i}Erase device{/i} vymaže celú pamäť Flash: zaškrtnite ho pri novej doske, alebo keď chcete vymazať uloženú Wi-Fi a nastavenia brány. Nezaškrtávajte ho, ak chcete len aktualizovať a nastavenia ponechať.",
+          "Ak port v zozname nie je, nainštalujte ovládač USB-sériového čipu dosky (CP210x alebo CH34x).",
+          "Ak sa nepripojí, podržte {k}BOOT{/k} a stlačte {k}RESET{/k} (alebo kábel znova zapojte), aby čip prešiel do režimu sťahovania, a skúste to znova. Po dokončení zápisu stlačte {k}RESET{/k}.",
+        ],
+        chipsTitle: "Podporované čipy a súbory",
+        colChip: "Čip",
+        colApp: "Aktualizačný balík (webové OTA)",
+        colFactory: "Úplný obraz (esptool)",
+        chipsLoading: "Načítava sa…",
+        chipsNote:
+          "Firmware je zostavený pre 4 MB Flash. Zostavenia ESP32-S3, C3, C6 a C5 obsahujú nastavenie cez Bluetooth; zostavenie pôvodného ESP32 nie.",
+        setupTitle: "Po nahratí: pripojenie k Wi-Fi",
+        setupSteps: [
+          "Po spustení doska otvorí hotspot s názvom {c}OIH-Gateway-XXXX{/c}. Pripojte sa k nemu telefónom a stránka nastavenia by sa mala otvoriť sama. Ak nie, otvorte {c}http://192.168.4.1/{/c}.",
+          "Vyberte sieť Wi-Fi a zadajte heslo. Môžete použiť aj nastavenie zariadenia v aplikácii 云亿连 / OpenIoTHub (AirKiss alebo Bluetooth).",
+          "Keď bude doska na smerovači, stránka správy je na {c}http://<device IP>:34323/{/c}. Naskenujte tam QR kód aplikáciou a pridajte túto bránu.",
+        ],
+        setupHint: "Podržte {k}BOOT{/k} 2 sekundy a pustite, aby ste znova vstúpili do nastavenia. Podržaním na 5 sekúnd obnovíte výrobné nastavenia.",
+        otaTitle: "Už beží: aktualizácia cez web",
+        otaBody:
+          "Ak je zariadenie už online, USB kábel netreba. Stiahnite v tabuľke vyššie {b}aktualizačný balík{/b} pre jeho čip, na zariadení otvorte {c}http://<device IP>:34323/ota{/c} a nahrajte súbor. Wi-Fi a nastavenia brány ostanú. Keď sa nový firmware nespustí, zariadenie sa vráti k predchádzajúcej verzii.",
+        esptoolTitle: "Zápis pomocou esptool",
+        esptoolBody:
+          "Stiahnite {b}úplný obraz{/b} čipu a zapíšte ho od adresy 0. Siaha od zavádzača po oddiel aplikácie a prepíše oblasť nastavení medzi nimi, takže uložená Wi-Fi a nastavenia brány sa vymažú.",
+        footerSource: "Zdroj:",
+        footerTool: "Súčasť na zápis:",
+        loadError: "Zoznam firmvéru sa nepodarilo načítať ({reason}). Obnovte stránku a skúste to znova.",
+        langLabel: "Jazyk",
+        langAuto: "Jazyk systému",
+      },
+    },
+    hr: {
+      name: "Hrvatski",
+      htmlLang: "hr",
+      messages: {
+        docTitle: "Firmware pristupnika OpenIoTHub · zapis ESP32 u pregledniku",
+        docDescription:
+          "Zapišite firmware pristupnika OpenIoTHub (gateway-c) na pločicu ESP32 u pregledniku. Ništa ne treba instalirati.",
+        title: "Firmware pristupnika OpenIoTHub",
+        lead:
+          "Pretvorite pločicu ESP32 u pristupnik OpenIoTHub (云亿连) kojim dosežete uređaje u lokalnoj mreži. Priključite je USB-om na računalo i zapišite firmware s ove stranice. Ništa ne treba instalirati.",
+        metaLoading: "Učitavanje podataka o firmwareu…",
+        metaVersion: "Firmware {version}",
+        metaBuilt: "izgrađeno {when}",
+        metaCommit: "commit",
+        metaFail: "Podatke o firmwareu nije bilo moguće učitati",
+        installTitle: "Zapis firmwarea",
+        installSteps: [
+          "Priključite pločicu na računalo USB kabelom koji {b}prenosi podatke{/b}.",
+          "Kliknite gumb ispod i s popisa odaberite serijski priključak pločice.",
+          "Stranica prepoznaje čip i bira odgovarajući firmware. Slijedite upute; zapis traje minutu ili dvije.",
+        ],
+        btnInstall: "Povežite i zapišite",
+        unsupported:
+          "Ovaj preglednik ne podržava web-serijski priključak. Otvorite stranicu na računalu u novijoj inačici Chromea ili Edgea, ili preuzmite datoteku firmwarea ispod i zapišite je esptoolom.",
+        notAllowed: "Web-serijski priključak radi samo na HTTPS stranicama i na localhostu.",
+        notes: [
+          "Prozor zapisa je na engleskome. {i}Erase device{/i} briše cijeli Flash: označite ga na novoj pločici ili kad želite obrisati spremljeni Wi-Fi i postavke pristupnika. Nemojte ga označiti ako samo ažurirate i želite zadržati postavke.",
+          "Ako priključka nema na popisu, instalirajte upravljački program USB-serijskog čipa pločice (CP210x ili CH34x).",
+          "Ako se ne poveže, držite {k}BOOT{/k} i pritisnite {k}RESET{/k} (ili ponovno priključite kabel) da čip uđe u način preuzimanja, pa pokušajte opet. Nakon zapisa pritisnite {k}RESET{/k}.",
+        ],
+        chipsTitle: "Podržani čipovi i preuzimanja",
+        colChip: "Čip",
+        colApp: "Paket ažuriranja (web OTA)",
+        colFactory: "Potpuna slika (esptool)",
+        chipsLoading: "Učitavanje…",
+        chipsNote:
+          "Firmware je izgrađen za 4 MB Flasha. Inačice ESP32-S3, C3, C6 i C5 uključuju postavljanje preko Bluetootha; inačica izvornog ESP32 ne.",
+        setupTitle: "Nakon zapisa: spojite se na Wi-Fi",
+        setupSteps: [
+          "Pri pokretanju pločica otvara pristupnu točku imena {c}OIH-Gateway-XXXX{/c}. Spojite se telefonom i stranica postavljanja trebala bi se sama otvoriti. Ako ne, otvorite {c}http://192.168.4.1/{/c}.",
+          "Odaberite Wi-Fi mrežu i unesite lozinku. Možete upotrijebiti i postavljanje uređaja u aplikaciji 云亿连 / OpenIoTHub (AirKiss ili Bluetooth).",
+          "Kad je pločica na usmjerivaču, stranica upravljanja je na {c}http://<device IP>:34323/{/c}. Skenirajte tamošnji QR kôd aplikacijom da biste dodali ovaj pristupnik.",
+        ],
+        setupHint: "Držite {k}BOOT{/k} 2 sekunde i pustite da biste opet ušli u postavljanje. Držite 5 sekundi za vraćanje na tvorničke postavke.",
+        otaTitle: "Već radi: ažuriranje preko weba",
+        otaBody:
+          "Ako je uređaj već na mreži, USB kabel nije potreban. Preuzmite u tablici iznad {b}paket ažuriranja{/b} za njegov čip, na uređaju otvorite {c}http://<device IP>:34323/ota{/c} i prenesite datoteku. Wi-Fi i postavke pristupnika ostaju. Ako se novi firmware ne pokrene, uređaj se vraća na prethodnu inačicu.",
+        esptoolTitle: "Zapis pomoću esptoola",
+        esptoolBody:
+          "Preuzmite {b}potpunu sliku{/b} čipa i zapišite je od adrese 0. Ona seže od bootloadera do particije aplikacije i prepisuje područje postavki između njih, pa se spremljeni Wi-Fi i postavke pristupnika brišu.",
+        footerSource: "Izvor:",
+        footerTool: "Sastavnica zapisa:",
+        loadError: "Popis firmwarea nije bilo moguće učitati ({reason}). Osvježite stranicu i pokušajte ponovno.",
+        langLabel: "Jezik",
+        langAuto: "Jezik sustava",
+      },
+    },
+    bg: {
+      name: "Български",
+      htmlLang: "bg",
+      messages: {
+        docTitle: "Фърмуер на шлюза OpenIoTHub · запис на ESP32 в браузъра",
+        docDescription:
+          "Запишете фърмуера на шлюза OpenIoTHub (gateway-c) на платка ESP32 в браузъра. Нищо не трябва да се инсталира.",
+        title: "Фърмуер на шлюза OpenIoTHub",
+        lead:
+          "Превърнете платка ESP32 в шлюз OpenIoTHub (云亿连), чрез който стигате до устройствата в локалната мрежа. Свържете я по USB към компютър и запишете фърмуера от тази страница. Нищо не трябва да се инсталира.",
+        metaLoading: "Зареждане на сведения за фърмуера…",
+        metaVersion: "Фърмуер {version}",
+        metaBuilt: "изграден {when}",
+        metaCommit: "къмит",
+        metaFail: "Сведенията за фърмуера не можаха да се заредят",
+        installTitle: "Запис на фърмуера",
+        installSteps: [
+          "Свържете платката с компютъра чрез USB кабел, който {b}пренася данни{/b}.",
+          "Щракнете бутона по-долу и изберете от списъка серийния порт на платката.",
+          "Страницата разпознава чипа и избира съответния фърмуер. Следвайте указанията; записът отнема една-две минути.",
+        ],
+        btnInstall: "Свързване и запис",
+        unsupported:
+          "Този браузър не поддържа уеб серийния порт. Отворете страницата на компютър с актуална версия на Chrome или Edge, или изтеглете файл с фърмуер по-долу и го запишете с esptool.",
+        notAllowed: "Уеб серийният порт работи само на страници HTTPS и на localhost.",
+        notes: [
+          "Прозорецът за запис е на английски. {i}Erase device{/i} изтрива цялата Flash: отметнете го при нова платка или когато искате да изтриете запазените Wi-Fi и настройките на шлюза. Не го отмятайте, ако искате само да обновите и да запазите настройките.",
+          "Ако портът липсва в списъка, инсталирайте драйвера на USB-серийния чип на платката (CP210x или CH34x).",
+          "Ако не се свързва, задръжте {k}BOOT{/k} и натиснете {k}RESET{/k} (или включете кабела отново), за да влезе чипът в режим на изтегляне, и опитайте пак. След записа натиснете {k}RESET{/k}.",
+        ],
+        chipsTitle: "Поддържани чипове и изтегляния",
+        colChip: "Чип",
+        colApp: "Пакет за обновяване (уеб OTA)",
+        colFactory: "Пълен образ (esptool)",
+        chipsLoading: "Зареждане…",
+        chipsNote:
+          "Фърмуерът е изграден за 4 MB Flash. Изгражданията за ESP32-S3, C3, C6 и C5 включват настройка по Bluetooth; изграждането за оригиналния ESP32 — не.",
+        setupTitle: "След записа: свързване към Wi-Fi",
+        setupSteps: [
+          "При стартиране платката отваря точка за достъп с име {c}OIH-Gateway-XXXX{/c}. Свържете се с нея от телефона и страницата за настройка би трябвало да се отвори сама. Ако не, отворете {c}http://192.168.4.1/{/c}.",
+          "Изберете Wi-Fi мрежата и въведете паролата. Може да използвате и настройката на устройство в приложението 云亿连 / OpenIoTHub (AirKiss или Bluetooth).",
+          "Когато платката е на рутера, страницата за управление е на {c}http://<device IP>:34323/{/c}. Сканирайте QR кода там с приложението, за да добавите този шлюз.",
+        ],
+        setupHint: "Задръжте {k}BOOT{/k} 2 секунди и пуснете, за да влезете отново в настройката. Задръжте 5 секунди за връщане към фабричните настройки.",
+        otaTitle: "Вече работи: обновяване през уеб",
+        otaBody:
+          "Ако устройството вече е онлайн, USB кабел не е нужен. Изтеглете от таблицата по-горе {b}пакета за обновяване{/b} за неговия чип, отворете на устройството {c}http://<device IP>:34323/ota{/c} и качете файла. Wi-Fi и настройките на шлюза се запазват. Ако новият фърмуер не стартира, устройството се връща към предишната версия.",
+        esptoolTitle: "Запис с esptool",
+        esptoolBody:
+          "Изтеглете {b}пълния образ{/b} за чипа и го запишете от адрес 0. Той обхваща от програмата за начално зареждане до дяла на приложението и презаписва зоната с настройки между тях, така че запазените Wi-Fi и настройки на шлюза се изтриват.",
+        footerSource: "Изходен код:",
+        footerTool: "Компонент за запис:",
+        loadError: "Списъкът с фърмуер не можа да се зареди ({reason}). Презаредете страницата и опитайте отново.",
+        langLabel: "Език",
+        langAuto: "Език на системата",
+      },
+    },
   };
 
-  const order = ["en", "zh", "zh-Hant", "ja", "ko", "es", "pt", "fr", "it", "de", "nl", "pl", "cs", "hu", "ro", "sv", "da", "nb", "fi", "el", "ru", "uk", "ar", "hi", "bn", "id", "ms", "vi", "th", "tr"];
+  const order = ["en", "zh", "zh-Hant", "ja", "ko", "es", "pt", "fr", "it", "de", "nl", "pl", "cs", "sk", "hu", "ro", "hr", "sv", "da", "nb", "fi", "is", "et", "el", "ru", "uk", "bg", "ar", "hi", "bn", "id", "ms", "vi", "th", "tr"];
 
   // 语言标签里取我们支持的那一种。中文先看文字和地区：繁体（Hant、TW、HK、MO）与简体分开，
   // 只有「zh」或简体标记时用简体。其余语言只看主标签，所以 pt-BR 与 pt-PT 都是葡萄牙语。
