@@ -1,7 +1,8 @@
-// 刷机页面的文案。十五种语言：英语、简体中文、繁体中文、日语、韩语、西班牙语、葡萄牙语、
-// 法语、德语、俄语、阿拉伯语、印地语、印尼语、越南语、土耳其语。
+// 刷机页面的文案。二十种语言：英语、简体中文、繁体中文、日语、韩语、西班牙语、葡萄牙语、
+// 法语、德语、意大利语、荷兰语、波兰语、俄语、乌克兰语、阿拉伯语、印地语、印尼语、
+// 越南语、泰语、土耳其语。
 // 浏览器语言按 navigator.languages 的顺序匹配（en-GB、ar-SA 这类地区变体用对应的语言；
-// zh-TW、zh-HK、zh-Hant 用繁体，zh-CN、zh-Hans 用简体），十五种都对不上时用英语。
+// zh-TW、zh-HK、zh-Hant 用繁体，zh-CN、zh-Hans 用简体），二十种都对不上时用英语。
 // 阿拉伯语的 dir 是 rtl，页面据此从右向左排。
 //
 // 文案里的标记只这四种，由 renderInline 生成对应元素，文本一律进 textContent：
@@ -865,9 +866,294 @@
         langAuto: "Sistem dili",
       },
     },
+    it: {
+      name: "Italiano",
+      htmlLang: "it",
+      messages: {
+        docTitle: "Firmware del gateway OpenIoTHub · flash di un ESP32 nel browser",
+        docDescription:
+          "Flasha il firmware del gateway OpenIoTHub (gateway-c) su una scheda ESP32 dal browser. Niente da installare.",
+        title: "Firmware del gateway OpenIoTHub",
+        lead:
+          "Trasforma una scheda ESP32 in un gateway OpenIoTHub (云亿连) per raggiungere i dispositivi della rete locale. Collegalo via USB a un computer e flashalo da questa pagina. Niente da installare.",
+        metaLoading: "Caricamento delle informazioni sul firmware…",
+        metaVersion: "Firmware {version}",
+        metaBuilt: "compilato il {when}",
+        metaCommit: "commit",
+        metaFail: "Impossibile caricare le informazioni sul firmware",
+        installTitle: "Flash del firmware",
+        installSteps: [
+          "Collega la scheda al computer con un cavo USB che {b}trasmetta dati{/b}.",
+          "Fai clic sul pulsante qui sotto e scegli la porta seriale della scheda dall'elenco.",
+          "La pagina riconosce il chip e seleziona il firmware corrispondente. Segui le istruzioni; la scrittura richiede uno o due minuti.",
+        ],
+        btnInstall: "Connetti e flasha",
+        unsupported:
+          "Questo browser non supporta la porta seriale web. Apri la pagina su un computer con una versione recente di Chrome o Edge, oppure scarica un firmware qui sotto e flashalo con esptool.",
+        notAllowed: "La porta seriale web funziona solo sulle pagine HTTPS e su localhost.",
+        notes: [
+          "La finestra di flash è in inglese. {i}Erase device{/i} cancella tutta la Flash: selezionala su una scheda nuova, o se vuoi eliminare il Wi-Fi e la configurazione del gateway salvati. Lasciala deselezionata per aggiornare mantenendo le impostazioni.",
+          "Se la porta non compare, installa il driver del chip USB-seriale della scheda (CP210x o CH34x).",
+          "Se non si connette, tieni premuto {k}BOOT{/k} e premi {k}RESET{/k} (oppure ricollega il cavo) per entrare in modalità download, poi riprova. Premi {k}RESET{/k} al termine della scrittura.",
+        ],
+        chipsTitle: "Chip supportati e download",
+        colChip: "Chip",
+        colApp: "Pacchetto di aggiornamento (OTA web)",
+        colFactory: "Immagine completa (esptool)",
+        chipsLoading: "Caricamento…",
+        chipsNote:
+          "Il firmware è compilato per 4 MB di Flash. Le build ESP32-S3, C3, C6 e C5 includono la configurazione Bluetooth; quella dell'ESP32 originale no.",
+        setupTitle: "Dopo il flash: collegati al Wi-Fi",
+        setupSteps: [
+          "All'avvio la scheda apre un hotspot chiamato {c}OIH-Gateway-XXXX{/c}. Collegati con il telefono e la pagina di configurazione dovrebbe aprirsi da sola. Altrimenti apri {c}http://192.168.4.1/{/c}.",
+          "Scegli la rete Wi-Fi e inserisci la password. Puoi anche usare la configurazione dispositivo nell'app 云亿连 / OpenIoTHub (AirKiss o Bluetooth).",
+          "Quando la scheda è sul router, la pagina di amministrazione è su {c}http://<device IP>:34323/{/c}. Scansiona il codice QR con l'app per aggiungere questo gateway.",
+        ],
+        setupHint: "Tieni premuto {k}BOOT{/k} per 2 secondi e rilascia per tornare alla configurazione. Tienilo premuto 5 secondi per il ripristino di fabbrica.",
+        otaTitle: "Già in funzione: aggiorna dal web",
+        otaBody:
+          "Se il dispositivo è già online, il cavo USB non serve. Scarica dalla tabella sopra il {b}pacchetto di aggiornamento{/b} del suo chip, apri {c}http://<device IP>:34323/ota{/c} sul dispositivo e carica il file. Wi-Fi e configurazione del gateway restano. Se il nuovo firmware non si avvia, il dispositivo torna alla versione precedente.",
+        esptoolTitle: "Flash con esptool",
+        esptoolBody:
+          "Scarica l'{b}immagine completa{/b} del chip e scrivila all'indirizzo 0. Va dal bootloader alla partizione dell'app e sovrascrive l'area delle impostazioni in mezzo, quindi il Wi-Fi e la configurazione del gateway salvati vengono cancellati.",
+        footerSource: "Sorgente:",
+        footerTool: "Componente di flash:",
+        loadError: "Impossibile caricare l'elenco dei firmware ({reason}). Aggiorna la pagina e riprova.",
+        langLabel: "Lingua",
+        langAuto: "Lingua di sistema",
+      },
+    },
+    pl: {
+      name: "Polski",
+      htmlLang: "pl",
+      messages: {
+        docTitle: "Oprogramowanie bramy OpenIoTHub · wgraj ESP32 w przeglądarce",
+        docDescription:
+          "Wgraj oprogramowanie bramy OpenIoTHub (gateway-c) na płytkę ESP32 w przeglądarce. Nic nie trzeba instalować.",
+        title: "Oprogramowanie bramy OpenIoTHub",
+        lead:
+          "Zrób z płytki ESP32 bramę OpenIoTHub (云亿连), przez którą dosięgniesz urządzeń w sieci lokalnej. Podłącz ją przez USB do komputera i wgraj oprogramowanie na tej stronie. Nic nie trzeba instalować.",
+        metaLoading: "Wczytywanie informacji o oprogramowaniu…",
+        metaVersion: "Oprogramowanie {version}",
+        metaBuilt: "zbudowano {when}",
+        metaCommit: "commit",
+        metaFail: "Nie udało się wczytać informacji o oprogramowaniu",
+        installTitle: "Wgraj oprogramowanie",
+        installSteps: [
+          "Podłącz płytkę do komputera kablem USB, który {b}przesyła dane{/b}.",
+          "Kliknij przycisk poniżej i wybierz z listy port szeregowy płytki.",
+          "Strona rozpozna układ i wybierze odpowiednie oprogramowanie. Postępuj zgodnie z podpowiedziami; zapis trwa minutę lub dwie.",
+        ],
+        btnInstall: "Połącz i wgraj",
+        unsupported:
+          "Ta przeglądarka nie obsługuje portu szeregowego w internecie. Otwórz stronę na komputerze w aktualnym Chrome lub Edge albo pobierz plik poniżej i wgraj go przez esptool.",
+        notAllowed: "Port szeregowy w internecie działa tylko na stronach HTTPS i na localhost.",
+        notes: [
+          "Okno wgrywania jest po angielsku. {i}Erase device{/i} kasuje całą pamięć Flash: zaznacz na nowej płytce albo gdy chcesz usunąć zapisane Wi-Fi i ustawienia bramy. Nie zaznaczaj, jeśli tylko aktualizujesz i chcesz zachować ustawienia.",
+          "Jeśli portu nie ma na liście, zainstaluj sterownik układu USB-szeregowego płytki (CP210x lub CH34x).",
+          "Jeśli nie łączy, przytrzymaj {k}BOOT{/k} i naciśnij {k}RESET{/k} (albo włóż kabel ponownie), aby układ wszedł w tryb pobierania, i spróbuj jeszcze raz. Po zakończeniu zapisu naciśnij {k}RESET{/k}.",
+        ],
+        chipsTitle: "Obsługiwane układy i pliki",
+        colChip: "Układ",
+        colApp: "Pakiet aktualizacji (OTA przez WWW)",
+        colFactory: "Pełny obraz (esptool)",
+        chipsLoading: "Wczytywanie…",
+        chipsNote:
+          "Oprogramowanie jest zbudowane pod 4 MB Flash. Wersje ESP32-S3, C3, C6 i C5 zawierają konfigurację przez Bluetooth; wersja pierwotnego ESP32 jej nie ma.",
+        setupTitle: "Po wgraniu: połącz z Wi-Fi",
+        setupSteps: [
+          "Po starcie płytka otwiera hotspot o nazwie {c}OIH-Gateway-XXXX{/c}. Połącz się z niego telefonem, a strona konfiguracji powinna otworzyć się sama. Jeśli nie, otwórz {c}http://192.168.4.1/{/c}.",
+          "Wybierz sieć Wi-Fi i wpisz hasło. Możesz też użyć konfiguracji urządzenia w aplikacji 云亿连 / OpenIoTHub (AirKiss lub Bluetooth).",
+          "Gdy płytka połączy się z routerem, strona zarządzania jest pod {c}http://<device IP>:34323/{/c}. Zeskanuj znajdujący się tam kod QR aplikacją, aby dodać tę bramę.",
+        ],
+        setupHint: "Przytrzymaj {k}BOOT{/k} przez 2 sekundy i puść, aby wrócić do konfiguracji. Przytrzymaj 5 sekund, aby przywrócić ustawienia fabryczne.",
+        otaTitle: "Już działa: aktualizacja przez WWW",
+        otaBody:
+          "Jeśli urządzenie jest już online, kabel USB nie jest potrzebny. Pobierz z tabeli powyżej {b}pakiet aktualizacji{/b} dla jego układu, otwórz na urządzeniu {c}http://<device IP>:34323/ota{/c} i wgraj plik. Wi-Fi i ustawienia bramy zostają. Jeśli nowe oprogramowanie się nie uruchomi, urządzenie wraca do poprzedniej wersji.",
+        esptoolTitle: "Wgrywanie przez esptool",
+        esptoolBody:
+          "Pobierz {b}pełny obraz{/b} układu i zapisz go od adresu 0. Sięga od bootloadera do partycji aplikacji i nadpisuje obszar ustawień pomiędzy nimi, więc zapisane Wi-Fi i ustawienia bramy zostaną usunięte.",
+        footerSource: "Źródło:",
+        footerTool: "Składnik wgrywania:",
+        loadError: "Nie udało się wczytać listy oprogramowania ({reason}). Odśwież stronę i spróbuj ponownie.",
+        langLabel: "Język",
+        langAuto: "Język systemu",
+      },
+    },
+    nl: {
+      name: "Nederlands",
+      htmlLang: "nl",
+      messages: {
+        docTitle: "OpenIoTHub-gatewayfirmware · een ESP32 flashen in de browser",
+        docDescription:
+          "Flash de OpenIoTHub-gatewayfirmware (gateway-c) vanuit de browser op een ESP32-board. Niets te installeren.",
+        title: "OpenIoTHub-gatewayfirmware",
+        lead:
+          "Maak van een ESP32-board een OpenIoTHub-gateway (云亿连) waarmee je apparaten in je lokale netwerk bereikt. Sluit hem via USB op een computer aan en flash hem vanaf deze pagina. Niets te installeren.",
+        metaLoading: "Firmwaregegevens laden…",
+        metaVersion: "Firmware {version}",
+        metaBuilt: "gebouwd op {when}",
+        metaCommit: "commit",
+        metaFail: "Firmwaregegevens konden niet worden geladen",
+        installTitle: "Firmware flashen",
+        installSteps: [
+          "Sluit het board met een USB-kabel die {b}gegevens doorgeeft{/b} op de computer aan.",
+          "Klik op de knop hieronder en kies de seriële poort van het board uit de lijst.",
+          "De pagina herkent de chip en kiest de bijbehorende firmware. Volg de aanwijzingen; het schrijven duurt een à twee minuten.",
+        ],
+        btnInstall: "Verbinden en flashen",
+        unsupported:
+          "Deze browser ondersteunt de web-seriële poort niet. Open deze pagina op een computer in een actuele versie van Chrome of Edge, of download hieronder een firmwarebestand en flash het met esptool.",
+        notAllowed: "De web-seriële poort werkt alleen op HTTPS-pagina's en op localhost.",
+        notes: [
+          "Het flashvenster is Engels. {i}Erase device{/i} wist de hele Flash: aanvinken bij een nieuw board, of als je opgeslagen wifi en gateway-instellingen wilt wissen. Niet aanvinken als je alleen wilt bijwerken en de instellingen wilt houden.",
+          "Staat de poort niet in de lijst, installeer dan het stuurprogramma van de USB-naar-serieel-chip van het board (CP210x of CH34x).",
+          "Lukt de verbinding niet, houd {k}BOOT{/k} ingedrukt en tik op {k}RESET{/k} (of steek de kabel opnieuw in) zodat de chip in de downloadmodus komt, en probeer het opnieuw. Druk na het schrijven eenmaal op {k}RESET{/k}.",
+        ],
+        chipsTitle: "Ondersteunde chips en downloads",
+        colChip: "Chip",
+        colApp: "Updatepakket (web-OTA)",
+        colFactory: "Volledige image (esptool)",
+        chipsLoading: "Laden…",
+        chipsNote:
+          "De firmware is gebouwd voor 4 MB Flash. De builds voor ESP32-S3, C3, C6 en C5 bevatten Bluetooth-configuratie; die voor de oorspronkelijke ESP32 niet.",
+        setupTitle: "Na het flashen: verbind met wifi",
+        setupSteps: [
+          "Bij het opstarten opent het board een hotspot met de naam {c}OIH-Gateway-XXXX{/c}. Verbind je telefoon ermee; de instelpagina hoort vanzelf te openen. Doet hij dat niet, open dan {c}http://192.168.4.1/{/c}.",
+          "Kies het wifinetwerk en vul het wachtwoord in. Je kunt ook apparaatconfiguratie in de app 云亿连 / OpenIoTHub gebruiken (AirKiss of Bluetooth).",
+          "Zodra het board op de router zit, staat de beheerpagina op {c}http://<device IP>:34323/{/c}. Scan de QR-code daar met de app om deze gateway toe te voegen.",
+        ],
+        setupHint: "Houd {k}BOOT{/k} 2 seconden ingedrukt en laat los om opnieuw in te stellen. Houd hem 5 seconden ingedrukt voor een fabrieksreset.",
+        otaTitle: "Draait al: bijwerken via het web",
+        otaBody:
+          "Is het apparaat al online, dan is geen USB-kabel nodig. Download in de tabel hierboven het {b}updatepakket{/b} voor zijn chip, open op het apparaat {c}http://<device IP>:34323/ota{/c} en upload het bestand. Wifi en gateway-instellingen blijven behouden. Start de nieuwe firmware niet, dan gaat het apparaat terug naar de vorige versie.",
+        esptoolTitle: "Flashen met esptool",
+        esptoolBody:
+          "Download de {b}volledige image{/b} voor de chip en schrijf die vanaf adres 0. Hij loopt van de bootloader tot de app-partitie en overschrijft het instellingengebied daartussen, dus opgeslagen wifi en gateway-instellingen worden gewist.",
+        footerSource: "Bron:",
+        footerTool: "Flashonderdeel:",
+        loadError: "De firmwarelijst kon niet worden geladen ({reason}). Vernieuw de pagina en probeer het opnieuw.",
+        langLabel: "Taal",
+        langAuto: "Systeemtaal",
+      },
+    },
+    th: {
+      name: "ไทย",
+      htmlLang: "th",
+      messages: {
+        docTitle: "เฟิร์มแวร์เกตเวย์ OpenIoTHub · เขียน ESP32 ในเบราว์เซอร์",
+        docDescription:
+          "เขียนเฟิร์มแวร์เกตเวย์ OpenIoTHub (gateway-c) ลงบอร์ด ESP32 จากเบราว์เซอร์ ไม่ต้องติดตั้งเครื่องมือ",
+        title: "เฟิร์มแวร์เกตเวย์ OpenIoTHub",
+        lead:
+          "เปลี่ยนบอร์ด ESP32 ให้เป็นเกตเวย์ OpenIoTHub (云亿连) ที่เข้าถึงอุปกรณ์ในเครือข่ายภายในได้ เสียบ USB เข้าคอมพิวเตอร์แล้วเขียนเฟิร์มแวร์จากหน้านี้ ไม่ต้องติดตั้งอะไร",
+        metaLoading: "กำลังโหลดข้อมูลเฟิร์มแวร์…",
+        metaVersion: "เฟิร์มแวร์ {version}",
+        metaBuilt: "สร้างเมื่อ {when}",
+        metaCommit: "คอมมิต",
+        metaFail: "โหลดข้อมูลเฟิร์มแวร์ไม่สำเร็จ",
+        installTitle: "เขียนเฟิร์มแวร์",
+        installSteps: [
+          "ต่อบอร์ดเข้ากับคอมพิวเตอร์ด้วยสาย USB ที่{b}ส่งข้อมูลได้{/b}",
+          "คลิกปุ่มด้านล่าง แล้วเลือกพอร์ตอนุกรมของบอร์ดจากรายการ",
+          "หน้านี้จะรู้จำชิปและเลือกเฟิร์มแวร์ที่ตรงกัน ทำตามคำแนะนำ การเขียนใช้เวลาประมาณหนึ่งถึงสองนาที",
+        ],
+        btnInstall: "เชื่อมต่อและเขียน",
+        unsupported:
+          "เบราว์เซอร์นี้ไม่รองรับพอร์ตอนุกรมบนเว็บ เปิดหน้านี้บนคอมพิวเตอร์ด้วย Chrome หรือ Edge รุ่นใหม่ หรือดาวน์โหลดไฟล์เฟิร์มแวร์ด้านล่างแล้วเขียนด้วย esptool",
+        notAllowed: "พอร์ตอนุกรมบนเว็บใช้ได้เฉพาะหน้า HTTPS และ localhost",
+        notes: [
+          "หน้าต่างเขียนเฟิร์มแวร์เป็นภาษาอังกฤษ {i}Erase device{/i} จะลบ Flash ทั้งก้อน: เลือกเมื่อเป็นบอร์ดใหม่ หรือเมื่อต้องการล้าง Wi-Fi และการตั้งค่าเกตเวย์ที่บันทึกไว้ ไม่ต้องเลือกถ้าต้องการอัปเดตโดยคงการตั้งค่าไว้",
+          "ถ้าไม่เห็นพอร์ตในรายการ ให้ติดตั้งไดรเวอร์ชิป USB เป็นอนุกรมของบอร์ด (CP210x หรือ CH34x)",
+          "ถ้าเชื่อมต่อไม่ได้ ให้กด {k}BOOT{/k} ค้างแล้วกด {k}RESET{/k} (หรือถอดสายแล้วเสียบใหม่) เพื่อให้ชิปเข้าโหมดดาวน์โหลด แล้วลองอีกครั้ง เมื่อเขียนเสร็จให้กด {k}RESET{/k} หนึ่งครั้ง",
+        ],
+        chipsTitle: "ชิปที่รองรับและไฟล์ดาวน์โหลด",
+        colChip: "ชิป",
+        colApp: "แพ็กเกจอัปเดต (OTA ผ่านเว็บ)",
+        colFactory: "อิมเมจทั้งก้อน (esptool)",
+        chipsLoading: "กำลังโหลด…",
+        chipsNote:
+          "เฟิร์มแวร์สร้างสำหรับ Flash ขนาด 4 MB รุ่น ESP32-S3, C3, C6 และ C5 มีการตั้งค่าผ่านบลูทูธ ส่วน ESP32 รุ่นแรกไม่มี",
+        setupTitle: "หลังเขียนเสร็จ: เชื่อม Wi-Fi",
+        setupSteps: [
+          "เมื่อเปิดเครื่อง บอร์ดจะเปิดฮอตสปอตชื่อ {c}OIH-Gateway-XXXX{/c} เชื่อมจากโทรศัพท์แล้วหน้าตั้งค่าควรเปิดขึ้นเอง ถ้าไม่เปิด ให้เปิด {c}http://192.168.4.1/{/c}",
+          "เลือกเครือข่าย Wi-Fi แล้วใส่รหัสผ่าน หรือใช้การตั้งค่าอุปกรณ์ในแอป 云亿连 / OpenIoTHub (AirKiss หรือบลูทูธ) ก็ได้",
+          "เมื่อบอร์ดเชื่อมกับเราเตอร์แล้ว หน้าจัดการอยู่ที่ {c}http://<device IP>:34323/{/c} สแกนคิวอาร์โค้ดบนหน้านั้นด้วยแอปเพื่อเพิ่มเกตเวย์นี้",
+        ],
+        setupHint: "กด {k}BOOT{/k} ค้าง 2 วินาทีแล้วปล่อยเพื่อเข้าการตั้งค่าอีกครั้ง กดค้าง 5 วินาทีเพื่อคืนค่าจากโรงงาน",
+        otaTitle: "อุปกรณ์ทำงานอยู่แล้ว: อัปเดตผ่านเว็บ",
+        otaBody:
+          "ถ้าอุปกรณ์ออนไลน์อยู่แล้ว ไม่ต้องใช้สาย USB ดาวน์โหลด{b}แพ็กเกจอัปเดต{/b}ของชิปนั้นจากตารางด้านบน เปิด {c}http://<device IP>:34323/ota{/c} บนอุปกรณ์แล้วอัปโหลดไฟล์ Wi-Fi และการตั้งค่าเกตเวย์ยังอยู่ ถ้าเฟิร์มแวร์ใหม่เริ่มทำงานไม่สำเร็จ อุปกรณ์จะกลับไปรุ่นก่อนหน้า",
+        esptoolTitle: "เขียนด้วย esptool",
+        esptoolBody:
+          "ดาวน์โหลด{b}อิมเมจทั้งก้อน{/b}ของชิปแล้วเขียนตั้งแต่ที่อยู่ 0 อิมเมจนี้ครอบคลุมตั้งแต่บูตโหลดเดอร์ถึงพาร์ติชันแอป และเขียนทับบริเวณการตั้งค่าที่อยู่ตรงกลาง ดังนั้น Wi-Fi และการตั้งค่าเกตเวย์ที่บันทึกไว้จะถูกลบ",
+        footerSource: "ซอร์ส:",
+        footerTool: "ส่วนเขียนเฟิร์มแวร์:",
+        loadError: "โหลดรายการเฟิร์มแวร์ไม่สำเร็จ ({reason}) รีเฟรชหน้าแล้วลองอีกครั้ง",
+        langLabel: "ภาษา",
+        langAuto: "ภาษาของระบบ",
+      },
+    },
+    uk: {
+      name: "Українська",
+      htmlLang: "uk",
+      messages: {
+        docTitle: "Прошивка шлюзу OpenIoTHub · записати ESP32 у браузері",
+        docDescription:
+          "Запишіть прошивку шлюзу OpenIoTHub (gateway-c) на плату ESP32 у браузері. Нічого встановлювати не потрібно.",
+        title: "Прошивка шлюзу OpenIoTHub",
+        lead:
+          "Перетворіть плату ESP32 на шлюз OpenIoTHub (云亿连), через який можна дістатися до пристроїв у локальній мережі. Підключіть її через USB до комп’ютера і запишіть прошивку на цій сторінці. Нічого встановлювати не потрібно.",
+        metaLoading: "Завантаження відомостей про прошивку…",
+        metaVersion: "Прошивка {version}",
+        metaBuilt: "зібрано {when}",
+        metaCommit: "коміт",
+        metaFail: "Не вдалося завантажити відомості про прошивку",
+        installTitle: "Записати прошивку",
+        installSteps: [
+          "Підключіть плату до комп’ютера кабелем USB, який {b}передає дані{/b}.",
+          "Натисніть кнопку нижче і виберіть послідовний порт плати зі списку.",
+          "Сторінка визначить чип і підбере прошивку. Дотримуйтесь підказок; запис триває одну-дві хвилини.",
+        ],
+        btnInstall: "Підключити і записати",
+        unsupported:
+          "Цей браузер не підтримує Web Serial. Відкрийте сторінку на комп’ютері в свіжій версії Chrome або Edge або завантажте прошивку нижче і запишіть її через esptool.",
+        notAllowed: "Web Serial працює лише на сторінках HTTPS і на localhost.",
+        notes: [
+          "Вікно запису англійською. {i}Erase device{/i} стирає всю Flash: позначте його на новій платі або якщо потрібно видалити збережені Wi-Fi і налаштування шлюзу. Не позначайте, якщо хочете оновитися і зберегти налаштування.",
+          "Якщо порту немає в списку, установіть драйвер USB-UART чипа плати (CP210x або CH34x).",
+          "Якщо з’єднання не встановлюється, утримуйте {k}BOOT{/k} і натисніть {k}RESET{/k} (або перепідключіть кабель), щоб чип увійшов у режим завантаження, і спробуйте знову. Після запису натисніть {k}RESET{/k}.",
+        ],
+        chipsTitle: "Підтримувані чипи і завантаження",
+        colChip: "Чип",
+        colApp: "Пакет оновлення (веб-OTA)",
+        colFactory: "Повний образ (esptool)",
+        chipsLoading: "Завантаження…",
+        chipsNote:
+          "Прошивку зібрано під Flash на 4 МБ. Збірки ESP32-S3, C3, C6 і C5 містять налаштування через Bluetooth, збірка початкового ESP32 — ні.",
+        setupTitle: "Після запису: підключення до Wi-Fi",
+        setupSteps: [
+          "Під час запуску плата відкриває точку доступу {c}OIH-Gateway-XXXX{/c}. Підключіться до неї з телефона — сторінка налаштування має відкритися сама. Якщо ні, відкрийте {c}http://192.168.4.1/{/c}.",
+          "Виберіть мережу Wi-Fi і введіть пароль. Можна також скористатися налаштуванням пристрою в застосунку 云亿连 / OpenIoTHub (AirKiss або Bluetooth).",
+          "Коли плата підключиться до маршрутизатора, сторінка керування буде за адресою {c}http://<device IP>:34323/{/c}. Відскануйте QR-код на ній застосунком, щоб додати цей шлюз.",
+        ],
+        setupHint: "Утримуйте {k}BOOT{/k} 2 секунди і відпустіть, щоб знову увійти в налаштування. Утримуйте 5 секунд для скидання до заводських налаштувань.",
+        otaTitle: "Пристрій уже працює: оновити через веб",
+        otaBody:
+          "Якщо пристрій уже в мережі, кабель USB не потрібен. Завантажте в таблиці вище {b}пакет оновлення{/b} для його чипа, відкрийте на пристрої {c}http://<device IP>:34323/ota{/c} і вивантажте файл. Wi-Fi і налаштування шлюзу збережуться. Якщо нова прошивка не запуститься, пристрій повернеться до попередньої версії.",
+        esptoolTitle: "Запис через esptool",
+        esptoolBody:
+          "Завантажте {b}повний образ{/b} для чипа і запишіть його з адреси 0. Він охоплює ділянку від завантажувача до розділу застосунку і затирає налаштування між ними, тож збережені Wi-Fi і налаштування шлюзу буде видалено.",
+        footerSource: "Вихідний код:",
+        footerTool: "Компонент запису:",
+        loadError: "Не вдалося прочитати список прошивок ({reason}). Оновіть сторінку і спробуйте знову.",
+        langLabel: "Мова",
+        langAuto: "Мова системи",
+      },
+    },
   };
 
-  const order = ["en", "zh", "zh-Hant", "ja", "ko", "es", "pt", "fr", "de", "ru", "ar", "hi", "id", "vi", "tr"];
+  const order = ["en", "zh", "zh-Hant", "ja", "ko", "es", "pt", "fr", "it", "de", "nl", "pl", "ru", "uk", "ar", "hi", "id", "vi", "th", "tr"];
 
   // 语言标签里取我们支持的那一种。中文先看文字和地区：繁体（Hant、TW、HK、MO）与简体分开，
   // 只有「zh」或简体标记时用简体。其余语言只看主标签，所以 pt-BR 与 pt-PT 都是葡萄牙语。

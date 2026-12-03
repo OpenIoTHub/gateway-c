@@ -33,7 +33,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 16px/1.65 system-ui, -apple-system, "PingFang SC", "PingFang TC", "Hiragino Sans", "Apple SD Gothic Neo", "Yu Gothic", "Malgun Gothic", "Geeza Pro", "Noto Naskh Arabic", "Nirmala UI", "Devanagari Sangam MN", "Microsoft YaHei", sans-serif;
+  font: 16px/1.65 system-ui, -apple-system, "PingFang SC", "PingFang TC", "Hiragino Sans", "Apple SD Gothic Neo", "Yu Gothic", "Malgun Gothic", "Geeza Pro", "Noto Naskh Arabic", "Nirmala UI", "Devanagari Sangam MN", "Thonburi", "Leelawadee UI", "Microsoft YaHei", sans-serif;
 }
 
 .top { display: flex; justify-content: flex-end; margin-bottom: 8px; }
