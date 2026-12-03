@@ -1,0 +1,10 @@
+# 同步到公开仓库后这里是仓库根；在 OIH 里与根目录的 .gitignore 叠加生效。
+/build*/
+/dist/
+/esp-idf/build*/
+/esp-idf/sdkconfig
+/esp-idf/sdkconfig.old
+/esp-idf/managed_components/
+/esp-idf/dependencies.lock
+__pycache__/
+.DS_Store

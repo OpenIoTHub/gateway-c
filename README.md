@@ -41,6 +41,32 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 `luci-app-gateway-c`（后台「服务 → OpenIoTHub」页面：运行状态、添加网关的二维码、访问日志、设置）。
 构建方法、配置项和提交到官方源之前要补的东西见 [openwrt/README.md](openwrt/README.md)。
 
+## ESP32 固件与网页刷机
+
+`esp-idf/` 是 ESP32 系列的固件工程（说明见 [esp-idf/README.md](esp-idf/README.md)），`web-flasher/` 是一个纯前端的刷机页面：
+用户用 Chrome / Edge 打开，USB 线接上开发板，页面经网页串口（[ESP Web Tools](https://esphome.github.io/esp-web-tools/)）
+识别芯片并刷入对应的固件；已联网的设备可以在页面上下载升级包，到管理页的 `/ota` 上传。
+
+```bash
+esp-idf/tools/build-firmware.sh esp32c3 dist/firmware        # 一个芯片的固件 → dist/firmware/esp32c3/
+python3 web-flasher/build_site.py --firmware dist/firmware --out dist/site
+python3 -m http.server -d dist/site 8000                     # http://localhost:8000/ （localhost 可以用网页串口）
+```
+
+本目录单向同步到公开仓库 [OpenIoTHub/gateway-c](https://github.com/OpenIoTHub/gateway-c)，在那边位于仓库根。
+`.github/workflows/firmware.yml` 只在公开仓库里运行：每次推送为 esp32、esp32s3、esp32c3、esp32c6、esp32c5 各编一份固件，
+拼成站点；推送到 `main` 时再部署到 Cloudflare Pages。部署要在公开仓库的 Settings → Secrets and variables → Actions 里填：
+
+| 名称 | 类型 | 说明 |
+| --- | --- | --- |
+| `CLOUDFLARE_API_TOKEN` | Secret | Cloudflare API 令牌，权限 Account → Cloudflare Pages → Edit |
+| `CLOUDFLARE_ACCOUNT_ID` | Secret | Cloudflare 账号 ID |
+| `CLOUDFLARE_PAGES_PROJECT` | Variable（可选） | Pages 项目名，缺省 `openiothub-gateway-firmware`；站点是 `https://<项目名>.pages.dev`。项目不存在时自动创建 |
+
+两个 Secret 没填齐时跳过部署，固件和站点仍会作为 workflow 的 artifact 留存。
+改动请提交到 OIH 仓库的 `gateway/gateway-c`：`scripts/sync-gateway-c.sh` 把这个目录的历史拆出来快进推送到公开仓库，
+OIH 的 `sync-gateway-c` workflow 在 `main` 有相关改动时自动执行。直接提交到公开仓库的改动会让同步失败，需要先搬回 OIH。
+
 ## 编译选项
 
 | 选项 | 默认 | 说明 |

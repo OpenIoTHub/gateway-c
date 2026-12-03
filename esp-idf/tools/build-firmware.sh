@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# 构建一个芯片的发布固件，并整理成网页刷机（web-flasher）要的目录。
+#
+#   esp-idf/tools/build-firmware.sh <芯片> [输出目录]
+#   esp-idf/tools/build-firmware.sh esp32c3 dist/firmware
+#
+# 芯片是 IDF_TARGET（esp32、esp32s3、esp32c3、esp32c6、esp32c5 …）。输出目录缺省 dist/firmware，
+# 相对路径按调用时的当前目录算。需要 ESP-IDF v5.5.x：已有 idf.py 就直接用，否则按 IDF_PATH 加载。
+#
+# 环境变量：
+#   OIH_FW_BUILD_DIR   构建目录，缺省 esp-idf/build-<芯片>
+#   OIH_FW_COMMIT      写进 info.json 的提交号，缺省取 git rev-parse HEAD
+#
+# 产物在 <输出目录>/<芯片>/：
+#   bootloader.bin  partition-table.bin  ota_data_initial.bin   按 info.json 里的地址烧录
+#   gateway-c-<芯片>-app.bin        应用镜像：烧录用，也是管理页 /ota 升级时上传的文件
+#   gateway-c-<芯片>-factory.bin    从 0 地址起的整片镜像（esptool write_flash 0x0）。会覆盖 NVS
+#   info.json                       芯片、版本、各文件的烧录地址与 Flash 参数
+set -euo pipefail
+
+usage() {
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  exit "${1:-0}"
+}
+
+case "${1:-}" in
+  "" ) usage 2 ;;
+  -h | --help) usage 0 ;;
+esac
+chip="$1"
+out_root="${2:-dist/firmware}"
+case "$out_root" in
+  /*) ;;
+  *) out_root="$PWD/$out_root" ;;
+esac
+
+proj="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "$proj/.." && pwd)"
+build="${OIH_FW_BUILD_DIR:-$proj/build-$chip}"
+case "$build" in
+  /*) ;;
+  *) build="$PWD/$build" ;;
+esac
+out="$out_root/$chip"
+
+# shellcheck source=esp-idf/tools/idf-env.sh
+. "$proj/tools/idf-env.sh"
+
+# 与 README「构建」一节相同的叠加规则
+defaults="sdkconfig.defaults"
+if [[ -f "$proj/sdkconfig.defaults.$chip" ]]; then
+  defaults="$defaults;sdkconfig.defaults.$chip"
+fi
+# 初代 esp32 的 DRAM 紧，不默认打开蓝牙。其余芯片在配网阶段用 NimBLE。
+case "$chip" in
+  esp32s3 | esp32c3 | esp32c6 | esp32c5) defaults="$defaults;sdkconfig.defaults.ble" ;;
+esac
+# 有外置 PSRAM 控制器的芯片才附上；C3 / C6 的 IDF 没有这块驱动。
+case "$chip" in
+  esp32 | esp32s2 | esp32s3 | esp32c5 | esp32c61 | esp32p4) defaults="$defaults;sdkconfig.defaults.psram" ;;
+esac
+
+echo "==> gateway-c-esp ${chip}（${defaults}）"
+mkdir -p "$build"
+(
+  cd "$proj"
+  idf.py -B "$build" \
+    -D "IDF_TARGET=${chip}" \
+    -D "SDKCONFIG=${build}/sdkconfig" \
+    -D "SDKCONFIG_DEFAULTS=${defaults}" \
+    build
+)
+
+for f in gateway-c-esp.bin bootloader/bootloader.bin partition_table/partition-table.bin \
+  ota_data_initial.bin flasher_args.json flash_args; do
+  [[ -f "$build/$f" ]] || {
+    echo "$chip: 构建目录缺少 $f" >&2
+    exit 1
+  }
+done
+
+rm -rf "$out"
+mkdir -p "$out"
+cp "$build/bootloader/bootloader.bin" "$out/bootloader.bin"
+cp "$build/partition_table/partition-table.bin" "$out/partition-table.bin"
+cp "$build/ota_data_initial.bin" "$out/ota_data_initial.bin"
+cp "$build/gateway-c-esp.bin" "$out/gateway-c-$chip-app.bin"
+
+# 整片镜像：flash_args 里是 Flash 参数和「地址 文件」列表，相对构建目录
+(
+  cd "$build"
+  python3 -m esptool --chip "$chip" merge_bin -o "$out/gateway-c-$chip-factory.bin" @flash_args
+)
+
+version="$(sed -n 's/^#define OIH_GATEWAY_VERSION "\(.*\)"$/\1/p' "$root/include/oih/oih_config.h" | head -n 1)"
+commit="${OIH_FW_COMMIT:-$(git -C "$root" rev-parse HEAD 2>/dev/null || true)}"
+idf_version="$(idf.py --version 2>/dev/null | sed -n 's/^ESP-IDF //p' | head -n 1)"
+
+python3 - "$build/flasher_args.json" "$out" "$chip" "$version" "$commit" "$idf_version" <<'PY'
+import json
+import os
+import sys
+import time
+
+args_path, out, chip, version, commit, idf_env = sys.argv[1:7]
+with open(args_path, encoding="utf-8") as f:
+    args = json.load(f)
+
+names = {
+    "bootloader": "bootloader.bin",
+    "partition-table": "partition-table.bin",
+    "otadata": "ota_data_initial.bin",
+    "app": f"gateway-c-{chip}-app.bin",
+}
+parts = []
+for key, name in names.items():
+    if key not in args:
+        sys.exit(f"{chip}: flasher_args.json 里没有 {key}")
+    parts.append({"name": key, "path": name, "offset": int(args[key]["offset"], 16),
+                  "size": os.path.getsize(os.path.join(out, name))})
+# 工程以后若多出要烧录的文件，这里不认识就停下，免得网页漏烧
+known = {args[k]["file"] for k in names}
+extra = sorted(set(args["flash_files"].values()) - known)
+if extra:
+    sys.exit(f"{chip}: flasher_args.json 里有本脚本没处理的文件：{extra}")
+parts.sort(key=lambda p: p["offset"])
+
+factory = f"gateway-c-{chip}-factory.bin"
+# esp-web-tools 的 chipFamily：ESP32、ESP32-S3、ESP32-C3 …
+family = "ESP32" if chip == "esp32" else "ESP32-" + chip[len("esp32"):].upper()
+info = {
+    "chip": chip,
+    "chipFamily": family,
+    "version": version,
+    "commit": commit,
+    "idf": idf_env,
+    "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "flash": args["flash_settings"],
+    "parts": parts,
+    "app": {"path": names["app"], "size": os.path.getsize(os.path.join(out, names["app"]))},
+    "factory": {"path": factory, "size": os.path.getsize(os.path.join(out, factory))},
+}
+with open(os.path.join(out, "info.json"), "w", encoding="utf-8") as f:
+    json.dump(info, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+
+echo "==> $chip → $out"
+ls -l "$out"

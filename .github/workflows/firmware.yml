@@ -1,0 +1,109 @@
+# ESP32 固件与网页刷机站点。
+#
+# 每次推送：按芯片构建固件 → 拼出静态站点（web-flasher 页面 + 固件）→ 作为 artifact 留存。
+# 推送到 main（或手动触发）时，再把站点部署到 Cloudflare Pages。
+#
+# 部署要在仓库的 Settings → Secrets and variables → Actions 里填：
+#   Secrets    CLOUDFLARE_API_TOKEN      Cloudflare API 令牌，权限 Account → Cloudflare Pages → Edit
+#              CLOUDFLARE_ACCOUNT_ID     Cloudflare 账号 ID
+#   Variables  CLOUDFLARE_PAGES_PROJECT  Pages 项目名（可选，缺省 openiothub-gateway-firmware）；
+#                                        站点地址是 https://<项目名>.pages.dev
+# 两个 Secret 没填齐时跳过部署，其余步骤照常跑。
+#
+# 这个文件在 OIH 仓库里位于 gateway/gateway-c/.github/，不会在那边运行；
+# 同步到 OpenIoTHub/gateway-c 之后位于仓库根，在公开仓库里生效。
+name: ESP32 固件
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: 固件 ${{ matrix.chip }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # 镜像里的 ESP-IDF 在 /opt/esp/idf（IDF_PATH 已设好），版本与 esp-idf/README.md 一致
+    container: espressif/idf:v5.5.3
+    strategy:
+      fail-fast: false
+      matrix:
+        chip: [esp32, esp32s3, esp32c3, esp32c6, esp32c5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建
+        env:
+          OIH_FW_COMMIT: ${{ github.sha }}
+        run: esp-idf/tools/build-firmware.sh "${{ matrix.chip }}" dist/firmware
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.chip }}
+          path: dist/firmware/
+          if-no-files-found: error
+          retention-days: 30
+
+  site:
+    name: 刷机站点
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'openiothub-gateway-firmware' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: firmware-*
+          path: dist/firmware
+          merge-multiple: true
+      - name: 拼站点
+        run: |
+          python3 web-flasher/build_site.py --firmware dist/firmware --out dist/site \
+            --repo "${{ github.server_url }}/${{ github.repository }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: dist/site/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 是否部署
+        id: deploy
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" || "${{ github.ref }}" != "refs/heads/main" ]]; then
+            echo "不是 main 上的推送，不部署"
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          elif [[ -z "$CLOUDFLARE_API_TOKEN" || -z "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+            echo "::warning::没有配置 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID，跳过 Cloudflare Pages 部署"
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.deploy.outputs.run == 'true'
+        with:
+          node-version: "22"
+      - name: 部署到 Cloudflare Pages
+        if: steps.deploy.outputs.run == 'true'
+        run: |
+          # 项目不存在时先建；已存在会报错，忽略即可，真正的问题会在下一步的部署里暴露
+          npx --yes wrangler@4 pages project create "$CLOUDFLARE_PAGES_PROJECT" --production-branch main || true
+          npx --yes wrangler@4 pages deploy dist/site \
+            --project-name "$CLOUDFLARE_PAGES_PROJECT" --branch main \
+            --commit-hash "${{ github.sha }}" --commit-dirty=true

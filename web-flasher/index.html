@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenIoTHub 网关固件 · ESP32 网页刷机</title>
+<meta name="description" content="在浏览器里给 ESP32 系列开发板刷入 OpenIoTHub 网关固件（gateway-c），不需要安装任何工具。">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>OpenIoTHub 网关固件</h1>
+    <p class="lead">把 ESP32 开发板变成 OpenIoTHub（云亿连）内网穿透网关。用 USB 线接上电脑，在这个页面里直接刷入，不需要安装工具。</p>
+    <p class="meta" id="meta">正在读取固件信息…</p>
+  </header>
+
+  <section class="card" id="install">
+    <h2>刷入固件</h2>
+    <ol>
+      <li>用<strong>能传数据</strong>的 USB 线把开发板接到电脑。</li>
+      <li>点下面的按钮，在弹出的列表里选中开发板的串口。</li>
+      <li>页面会识别芯片型号并选用对应的固件，按提示操作，大约一两分钟写完。</li>
+    </ol>
+    <div class="action" id="action">
+      <esp-web-install-button id="install-button" hidden>
+        <button slot="activate" class="primary">连接开发板并刷入</button>
+        <p slot="unsupported" class="warn">这个浏览器不支持网页串口。请在电脑上用新版 Chrome 或 Edge 打开本页，或者下载下面的固件文件用 esptool 烧录。</p>
+        <p slot="not-allowed" class="warn">网页串口只能在 HTTPS 页面或 localhost 上使用。</p>
+      </esp-web-install-button>
+      <p class="warn" id="load-error" hidden></p>
+    </div>
+    <ul class="notes">
+      <li>刷机对话框是英文的。<em>Erase device</em> 表示先擦除整片 Flash：新板子或想清掉已保存的 Wi-Fi 和网关配置时勾选；只想升级并保留配置就不要勾。</li>
+      <li>列表里看不到串口时，先装好板上 USB 转串口芯片（CP210x、CH34x）的驱动。</li>
+      <li>连接不上时，按住板上的 <kbd>BOOT</kbd> 键再点一下 <kbd>RESET</kbd>（或重新插线），让芯片进入下载模式后重试。写完之后按一下 <kbd>RESET</kbd>。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>支持的芯片与固件下载</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>芯片</th><th>升级包（网页 OTA 用）</th><th>整片镜像（esptool 用）</th></tr>
+        </thead>
+        <tbody id="chips">
+          <tr><td colspan="3" class="muted">正在读取…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted">固件按 4 MB Flash 编译。ESP32-S3 / C3 / C6 / C5 的固件带蓝牙配网，初代 ESP32 没有。</p>
+  </section>
+
+  <section class="card">
+    <h2>刷完之后：配网</h2>
+    <ol>
+      <li>开发板启动后会开一个名为 <code>OIH-Gateway-XXXX</code> 的热点。手机连上它，配网页面会自动弹出；没弹出就打开 <code>http://192.168.4.1/</code>。</li>
+      <li>选择要接入的 Wi-Fi 并填写密码。也可以用云亿连 / OpenIoTHub 应用里的「设备配网」（AirKiss、蓝牙）。</li>
+      <li>连上路由器之后，管理页在 <code>http://&lt;设备 IP&gt;:34323/</code>，页面上的二维码用应用扫一下就能添加这个网关。</li>
+    </ol>
+    <p class="muted">按住 <kbd>BOOT</kbd> 键 2 秒松开重新进入配网，按住 5 秒恢复出厂。</p>
+  </section>
+
+  <section class="card">
+    <h2>已经在运行的设备：网页 OTA 升级</h2>
+    <p>设备已经联网时不用接 USB 线：在上表下载对应芯片的<strong>升级包</strong>，打开设备管理页的 <code>http://&lt;设备 IP&gt;:34323/ota</code>，选中这个文件上传即可。Wi-Fi 和网关配置都会保留；新固件启动失败会自动回到升级前的版本。</p>
+  </section>
+
+  <section class="card">
+    <h2>用 esptool 烧录</h2>
+    <p>下载对应芯片的<strong>整片镜像</strong>，从 0 地址写入。它从引导程序一直写到应用分区，中间的配置区也会被覆盖：已保存的 Wi-Fi 和网关配置会被清掉。</p>
+    <pre><code id="esptool-cmd">esptool.py --chip esp32c3 write_flash 0x0 gateway-c-esp32c3-factory.bin</code></pre>
+  </section>
+
+  <footer>
+    <p><a id="repo-link" href="https://github.com/OpenIoTHub/gateway-c" rel="noopener">源码：OpenIoTHub/gateway-c</a> · 刷机组件：<a href="https://esphome.github.io/esp-web-tools/" rel="noopener">ESP Web Tools</a></p>
+  </footer>
+</main>
+<script type="module" src="vendor/esp-web-tools/install-button.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
