@@ -3,6 +3,7 @@
  *   GET /                        扫码说明页，下方是最近的访问日志（脚本定时读取下面的接口）
  *   GET /DisplayQrHandler        添加网关用的二维码（SVG）
  *   GET /api/access-log[?limit=N] 访问日志（PROTOCOL §12.1），JSON，从新到旧
+ *   GET /api/status[?qr=1]       运行状态（是否登录 / 在线、RunId、二维码链接、能力；qr=1 时带二维码 SVG），JSON；gateway-c 特有
  */
 #ifndef OIH_APP_HTTP_SERVER_H
 #define OIH_APP_HTTP_SERVER_H

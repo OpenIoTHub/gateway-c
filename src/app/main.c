@@ -48,6 +48,10 @@
 
 static const char *TAG = "main";
 
+/* 首次运行没申请到凭据时的重试间隔：从 10 秒起逐次加倍，最长约 5 分钟 */
+#define AUTOSETUP_RETRY_MIN_MS 10000u
+#define AUTOSETUP_RETRY_MAX_MS 320000u
+
 /* 可选能力的编译开关（由 CMake 按选项定义，见 oih_config.h） */
 #if defined(OIH_ENABLE_GRPC) && OIH_ENABLE_GRPC
 #define FEATURE_GRPC "yes"
@@ -81,6 +85,10 @@ typedef struct {
     bool use_config_file; /* -t 模式不落盘 */
     bool ipv6_listen;     /* --ipv6-listen / GatewayEnableIPv6Listen：开启无认证的 IPv6 直连监听 */
     int grpc_port;        /* --grpc-port / GatewayGrpcPort：本地 gRPC 端口 */
+    int http_port;        /* --http-port：内置 HTTP 页面的端口，覆盖配置文件的 http_service_port；0 表示没有给出 */
+    const char *http_addr;     /* --http-addr：HTTP 页面只监听这个地址（IP 字面量）；NULL 为全部地址 */
+    const char *disabled_caps; /* --disable：在配置文件的 capabilities.disabled 之外再关掉的能力 */
+    bool quiet;                /* --quiet：不向终端画 logo 与二维码（输出进系统日志的场合，如 OpenWrt 的 procd） */
     bool login_changed;   /* 经本地 gRPC 新登录了服务器：主循环据此更新 mDNS 通告（受 mx 保护） */
     bool need_autosetup;  /* 配置里没有任何 token：启动后向管理后端自动申请 */
     oih_gateway_t *gw;
@@ -180,6 +188,10 @@ static void print_usage(void)
            "   --ipv6-listen             accept direct IPv6 connections (unauthenticated, off by default)\n"
            "                             [$GatewayEnableIPv6Listen=1]\n"
            "   --grpc-port value         local gRPC (GatewayLoginManager) port (default: %d) [$GatewayGrpcPort]\n"
+           "   --http-port value         built-in web page port, overrides http_service_port of the config file\n"
+           "   --http-addr value         only listen for the web page on this IP address (default: all addresses)\n"
+           "   --disable value           comma separated capabilities to turn off, in addition to the config file\n"
+           "   --quiet                   do not draw the logo and the QR code on the terminal\n"
            "   --help, -h                show help\n"
            "   --version, -v             print the version\n",
            OIH_GATEWAY_VERSION, GWC_DEFAULT_FILE_NAME, GWC_DEFAULT_GRPC_PORT);
@@ -286,6 +298,18 @@ static void on_grpc_login(const char *run_id, const char *token, void *user)
 
 /* ---------------- 启动流程 ---------------- */
 
+/* 终端二维码；--quiet 时只在日志里留一行链接（二维码改由管理界面或内置页面展示） */
+static void show_qr(const char *run_id, const char *host)
+{
+    if (g_app.quiet) {
+        char url[512];
+        qr_gateway_url(run_id, host, url, sizeof(url));
+        OIH_LOGI(TAG, "添加本网关的二维码内容: %s", url);
+        return;
+    }
+    qr_display_by_id(run_id, host);
+}
+
 static void add_server_and_show_qr(const char *token)
 {
     char run_id[64];
@@ -305,7 +329,7 @@ static void add_server_and_show_qr(const char *token)
         return;
     }
     if (oih_jwt_parse(token, &claims) == OIH_OK) {
-        qr_display_by_id(claims.run_id, claims.host);
+        show_qr(claims.run_id, claims.host);
     }
 }
 
@@ -370,8 +394,9 @@ static void start_with_config_file(void)
 }
 
 /* 首次运行：向管理后端申请凭据并登录，把 token 写入配置，打印二维码
- * （对应 services/autosetup.go 的 AutoLoginAndDisplayQRCode） */
-static void first_run_setup(void)
+ * （对应 services/autosetup.go 的 AutoLoginAndDisplayQRCode）。
+ * 返回 true 表示这次没成功、以后值得再试（网络还没通等）；false 表示已完成或不必再试。 */
+static bool first_run_setup(void)
 {
     autosetup_result_t *res = (autosetup_result_t *)calloc(1, sizeof(*res));
     char err[256], run_id[64];
@@ -379,10 +404,15 @@ static void first_run_setup(void)
     int rc;
 
     if (!res) {
-        return;
+        return true;
+    }
+    if (oih_gateway_logged(g_app.gw)) {
+        free(res); /* 已经有人经本地 gRPC 注入了 token */
+        return false;
     }
     rc = autosetup_request(res, err, sizeof(err));
     if (rc != AUTOSETUP_OK) {
+        bool retry = rc != AUTOSETUP_DISABLED;
         if (rc == AUTOSETUP_DISABLED) {
             OIH_LOGW(TAG, "配置文件中没有登录 token（loginwithtokenmap 为空），且%s。",
                      autosetup_available() ? "已通过 OIH_IOT_MANAGER_ADDR=off 关闭自动申请"
@@ -393,19 +423,19 @@ static void first_run_setup(void)
         OIH_LOGW(TAG, "网关暂未连接任何服务器。可用 `-t <token>` 传入网关 token、把 token 写入配置文件的 "
                       "loginwithtokenmap，或在 App 中通过局域网添加本网关。");
         free(res);
-        return;
+        return retry;
     }
     if (oih_gateway_logged(g_app.gw)) {
         /* 申请期间已经有人经本地 gRPC 注入了 token：不再添加第二个服务器 */
         free(res);
-        return;
+        return false;
     }
     run_id[0] = '\0';
     rc = oih_gateway_add_server(g_app.gw, res->token, run_id);
     if (rc != OIH_OK) {
         OIH_LOGW(TAG, "自动登录失败: 管理后端返回的 token 无法使用");
         free(res);
-        return;
+        return true;
     }
     id = res->run_id[0] ? res->run_id : run_id; /* 与 Go 版一致：以二维码 URL 里的 id 作为配置的键 */
     oih_mutex_lock(g_app.mx);
@@ -415,8 +445,9 @@ static void first_run_setup(void)
     g_app.login_changed = true;
     oih_mutex_unlock(g_app.mx);
     OIH_LOGI(TAG, "已自动申请凭据并登录: %s", id);
-    qr_display_by_id(id, res->host);
+    show_qr(id, res->host);
     free(res);
+    return false;
 }
 
 /* 注册本机的 HTTP 服务，供 mDNSFind 返回（对应 client/http.go 的 RegisterService） */
@@ -471,9 +502,13 @@ static int run_gateway(const char *token)
     login_service_t *grpc;
     advertise_t *mdns;
     bool config_ok = false;
-    int left;
+    char *disabled = NULL;
+    int left, http_port;
+    uint64_t retry_at, retry_ms;
 
-    print_logo();
+    if (!g_app.quiet) {
+        print_logo();
+    }
     g_app.mx = oih_mutex_new();
     g_log.mx = oih_mutex_new();
     if (!g_app.mx || !g_log.mx) {
@@ -507,8 +542,22 @@ static int run_gateway(const char *token)
     oih_gateway_config_init(&cfg);
     cfg.version = OIH_GATEWAY_VERSION;
     cfg.on_delete_token = on_delete_token;
-    cfg.disabled_caps = g_app.config.disabled_caps; /* -t 模式没有配置文件：不裁剪 */
+    cfg.disabled_caps = g_app.config.disabled_caps; /* -t 模式没有配置文件：只有 --disable 起作用 */
+    if (g_app.disabled_caps && g_app.disabled_caps[0]) {
+        /* 命令行与配置文件的并集（核心按逗号或空白切分，重复的 id 无妨） */
+        const char *from_file = g_app.config.disabled_caps ? g_app.config.disabled_caps : "";
+        size_t cap = strlen(from_file) + strlen(g_app.disabled_caps) + 2;
+        disabled = (char *)malloc(cap);
+        if (!disabled) {
+            fprintf(stderr, "out of memory\n");
+            return 1;
+        }
+        snprintf(disabled, cap, "%s,%s", from_file, g_app.disabled_caps);
+        cfg.disabled_caps = disabled;
+        OIH_LOGI(TAG, "命令行关闭的能力: %s", g_app.disabled_caps);
+    }
     g_app.gw = oih_gateway_new(&cfg);
+    free(disabled); /* 核心不保留这个指针 */
     if (!g_app.gw) {
         fprintf(stderr, "out of memory\n");
         return 1;
@@ -533,10 +582,12 @@ static int run_gateway(const char *token)
         oih_gateway_start_ipv6_listener(g_app.gw); /* 成功与否核心都会打印日志 */
     }
 
-    register_http_service(g_app.config.http_port);
-    http = http_server_start(g_app.gw, g_app.config.http_port);
+    http_port = g_app.http_port > 0 ? g_app.http_port : g_app.config.http_port;
+    register_http_service(http_port);
+    http = http_port > 0 ? http_server_start_at(g_app.gw, g_app.http_addr, http_port) : NULL;
     if (!http) {
-        OIH_LOGW(TAG, "HTTP 服务启动失败: 无法监听端口 %d（可能已被占用），继续运行", g_app.config.http_port);
+        OIH_LOGW(TAG, "HTTP 服务启动失败: 无法监听 %s 的端口 %d（可能已被占用），继续运行",
+                 g_app.http_addr ? g_app.http_addr : "*", http_port);
     }
 
     /* 本地 gRPC（GatewayLoginManager）与 mDNS 通告：与 Go 版一致，gRPC 监听成功才通告 */
@@ -545,12 +596,22 @@ static int run_gateway(const char *token)
 
     /* 本地服务已就绪（App 此时已能经局域网注入 token），再去访问管理后端 */
     if (g_app.need_autosetup && !g_stop) {
-        first_run_setup();
+        g_app.need_autosetup = first_run_setup();
     }
+    retry_ms = AUTOSETUP_RETRY_MIN_MS;
+    retry_at = oih_pal_now_ms() + retry_ms;
 
     while (!g_stop) {
         bool changed;
         oih_pal_sleep_ms(100);
+        /* 开机时外网往往还没通（路由器上尤其如此）：没申请到凭据就隔一阵再试，间隔逐次加倍 */
+        if (g_app.need_autosetup && oih_pal_now_ms() >= retry_at) {
+            g_app.need_autosetup = first_run_setup();
+            if (retry_ms < AUTOSETUP_RETRY_MAX_MS) {
+                retry_ms *= 2;
+            }
+            retry_at = oih_pal_now_ms() + retry_ms;
+        }
         oih_mutex_lock(g_app.mx);
         changed = g_app.login_changed;
         g_app.login_changed = false;
@@ -683,6 +744,46 @@ int main(int argc, char **argv)
                 fprintf(stderr, "invalid value for --grpc-port: %s\n", v);
                 return 2;
             }
+        } else if (strcmp(a, "--quiet") == 0) {
+            g_app.quiet = true;
+        } else if (strcmp(a, "--http-port") == 0 || strncmp(a, "--http-port=", 12) == 0) {
+            const char *v = a[11] == '=' ? a + 12 : NULL;
+            if (!v) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "flag needs an argument: %s\n", a);
+                    return 2;
+                }
+                v = argv[++i];
+            }
+            if (parse_port(v, &g_app.http_port) != 0) {
+                fprintf(stderr, "invalid value for --http-port: %s\n", v);
+                return 2;
+            }
+        } else if (strcmp(a, "--http-addr") == 0 || strncmp(a, "--http-addr=", 12) == 0) {
+            oih_addr_t probe;
+            const char *v = a[11] == '=' ? a + 12 : NULL;
+            if (!v) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "flag needs an argument: %s\n", a);
+                    return 2;
+                }
+                v = argv[++i];
+            }
+            if (oih_addr_parse(v, 0, &probe) != OIH_OK) {
+                fprintf(stderr, "invalid value for --http-addr: %s (an IP address is expected)\n", v);
+                return 2;
+            }
+            g_app.http_addr = v;
+        } else if (strcmp(a, "--disable") == 0 || strncmp(a, "--disable=", 10) == 0) {
+            const char *v = a[9] == '=' ? a + 10 : NULL;
+            if (!v) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "flag needs an argument: %s\n", a);
+                    return 2;
+                }
+                v = argv[++i];
+            }
+            g_app.disabled_caps = v;
         } else if (strcmp(a, "-v") == 0 || strcmp(a, "--version") == 0) {
             print_version();
             return 0;

@@ -21,6 +21,10 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 | `-c, --config <path>` | `GatewayConfigFilePath` | 配置文件，默认 `./gateway-go.yaml`（snap 环境为 `$SNAP_USER_DATA/gateway-go.yaml`） |
 | `-t, --token <token>` | `GatewayLoginToken` | 网关 token |
 | `--grpc-port <port>` | `GatewayGrpcPort` | 本地 gRPC（`GatewayLoginManager`）端口，默认 55443 |
+| `--http-port <port>` | — | 内置 HTTP 页面的端口，优先于配置文件的 `http_service_port` |
+| `--http-addr <ip>` | — | 内置 HTTP 页面只监听这个地址（如 `127.0.0.1`）；不给则监听全部地址 |
+| `--disable <a,b>` | — | 再关掉几项能力，与配置文件的 `capabilities.disabled` 取并集；`-t` 模式下也生效 |
+| `--quiet` | — | 不向终端画 logo 和二维码，只在日志里留一行二维码内容（输出进系统日志的场合用） |
 | `--ipv6-listen` | `GatewayEnableIPv6Listen=1` | 开启 IPv6 直连监听（默认关闭，见「与 gateway-go 的差异」） |
 | — | `OIH_PUBLIC_IPV6` | `GetIPv6Addr` 对外报告的 IPv6。给定合法地址后直接使用该地址，不再做路由探测，也不访问公网 |
 | — | `OIH_IOT_MANAGER_ADDR` | 首次运行申请凭据的管理后端，默认 `api.iot-manager.iothub.cloud:50051`；`off` 表示不访问 |
@@ -30,6 +34,12 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 
 `GatewayEnableIPv6Listen` 非空且不是 `0` / `false` 即开启。`OIH_PUBLIC_IPV6` 只在监听开启时生效；
 不是合法 IPv6 地址时忽略并打一条警告。
+
+## OpenWrt
+
+`openwrt/` 下是两个 OpenWrt 包：`gateway-c`（程序、procd 启动脚本、UCI 配置 `/etc/config/gateway-c`）和
+`luci-app-gateway-c`（后台「服务 → OpenIoTHub」页面：运行状态、添加网关的二维码、访问日志、设置）。
+构建方法、配置项和提交到官方源之前要补的东西见 [openwrt/README.md](openwrt/README.md)。
 
 ## 编译选项
 
@@ -115,6 +125,21 @@ ESP-IDF 固件由 Kconfig 给出，缺省 32 条、128 / 64 字节（约 7 KiB�
 `oih_gateway_access_log_json()`（§12.1 的应答体）、`oih_gateway_access_log_capacity()` 和 `oih_gateway_access_record()`；
 环形缓冲本身与整理 target 的小工具在 `include/oih/oih_access_log.h`。
 
+## 运行状态接口
+
+`GET /api/status` 返回网关当前的状态，给管理界面用（其他实现没有这个接口）：
+
+```json
+{"name":"gateway-c","version":"0.1.0","os":"linux","arch":"arm64","uptime":123,
+ "logged":true,"online":true,"runId":"<RunId>","serverHost":"<服务器>",
+ "qrUrl":"https://iothub.cloud/a/g?id=<RunId>","capabilities":["stcp","udp"]}
+```
+
+- `logged`：是否已有登录凭据（添加过服务器会话）；`online`：与服务器的主连接此刻是否在线。
+  没有凭据时 `runId` / `serverHost` / `qrUrl` 为空串。`uptime` 从内置 HTTP 服务启动起算，单位秒。
+- 带 `?qr=1` 且已有凭据时多一个 `qrSvg` 字段，是二维码的 SVG 文本（与 `/DisplayQrHandler` 相同）。
+- 内容不超出 `/DisplayQrHandler` 和启动日志已经给出的范围，不含 token。
+
 ## 功能对照（相对 gateway-go）
 
 | 功能 | 状态 | 备注 |
@@ -140,10 +165,11 @@ ESP-IDF 固件由 Kconfig 给出，缺省 32 条、128 / 64 字节（约 7 KiB�
 | 扩展能力 `files` | ❌ | 有意不实现 |
 | `DeleteGatewayJwt` | ✅ | 删除本地凭据、应答 `OK`、断开该服务器（Go 版为空实现） |
 | 终端二维码、内置 HTTP 页面（默认 34323） | ✅ | `/` 为页面，`/DisplayQrHandler` 返回 SVG |
+| 运行状态 `/api/status[?qr=1]` | ✅ | gateway-c 特有，供管理界面（LuCI）用，见「运行状态接口」 |
 | 访问日志（`/api/access-log` 与页面上的表格） | ✅ | 内存里的定长环形缓冲，见「访问日志」 |
 | 本地 gRPC `GatewayLoginManager`（55443） | ✅ | h2c、一元调用；不提供 gRPC reflection。端口见 `--grpc-port` |
 | mDNS 通告 `_openiothub-gateway._tcp` | ✅ | 实例名 `OpenIoTHubGateway-<uuid>`，端口是本地 gRPC 端口；gRPC 没监听成功则不通告。退出时发 goodbye |
-| 首次运行自动向云端申请凭据 | ✅ | 配置里没有 token 时，经 TLS 上的 gRPC 调用 `GenerateJwtQRCodePair`。需要 TLS 与 gRPC；`OIH_IOT_MANAGER_ADDR=off` 关闭 |
+| 首次运行自动向云端申请凭据 | ✅ | 配置里没有 token 时，经 TLS 上的 gRPC 调用 `GenerateJwtQRCodePair`。需要 TLS 与 gRPC；`OIH_IOT_MANAGER_ADDR=off` 关闭。没申请到（开机时外网还没通等）会重试，间隔从 10 秒起逐次加倍，最长约 5 分钟 |
 
 ## 与 gateway-go 的差异
 
@@ -256,3 +282,10 @@ tests/interop/run.sh -server rs -gateway c     # 与 Rust 服务器
 - 互操作（对 server-go，缺省用例集）：**39 通过、0 失败、8 跳过**，新增的 `gateway.access_log` 通过；
   跳过的是 `stcp.public`、server-go 的两项 TLS 限制和 5 个 `files.*`。对 server-rs 没有跑。
 - 没有用 MinGW 重新编译，也没有在 Windows 上运行。
+
+2026-12-03，加入 OpenWrt 打包（`openwrt/`）、`/api/status`、`--http-port` / `--http-addr` / `--disable` / `--quiet`
+与申请凭据的重试之后，本机（darwin arm64）：
+
+- `ctest` 15 项里 14 项通过、0 失败（`go_interop` 仍被跳过）。对 server-rs 的互操作 **41 通过、0 失败、6 跳过**。
+- musl（aarch64、x86_64，静态链接，不含 TLS / SSH）交叉编译通过，警告为 0。
+- OpenWrt 的两个包没有在 SDK 里构建，也没有在设备上运行；LuCI 页面的验证方式见 [openwrt/README.md](openwrt/README.md)。

@@ -664,6 +664,32 @@ static void test_http(void)
     CHECK(strncmp(resp, "HTTP/1.1 200 ", 13) == 0);
     CHECK(strcmp(http_body(resp), "no gateway login") == 0); /* 没有登录过服务器 */
     free(resp);
+    /* /api/status：没有登录过服务器时也能取到，字段齐全 */
+    resp = http_fetch(port, "GET", "/api/status");
+    CHECK(strncmp(resp, "HTTP/1.1 200 ", 13) == 0);
+    CHECK(strstr(resp, "Content-Type: application/json\r\n") != NULL);
+    root = cJSON_Parse(http_body(resp));
+    REQUIRE(root != NULL);
+    CHECK(strcmp(oih_json_str(root, "name", "?"), "gateway-c") == 0);
+    CHECK(strcmp(oih_json_str(root, "version", "?"), OIH_GATEWAY_VERSION) == 0);
+    CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "logged")));
+    CHECK(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "online")));
+    CHECK(strcmp(oih_json_str(root, "runId", "?"), "") == 0);
+    CHECK(strcmp(oih_json_str(root, "qrUrl", "?"), "") == 0);
+    CHECK(oih_json_int(root, "uptime", -1) >= 0);
+    arr = cJSON_GetObjectItemCaseSensitive(root, "capabilities");
+    CHECK(cJSON_IsArray(arr) && cJSON_GetArraySize(arr) > 0);
+    cJSON_ArrayForEach(it, arr) {
+        CHECK(cJSON_IsString(it));
+    }
+    cJSON_Delete(root);
+    free(resp);
+    /* 没登录时 qr=1 也不给二维码 */
+    resp = http_fetch(port, "GET", "/api/status?qr=1");
+    CHECK(strncmp(resp, "HTTP/1.1 200 ", 13) == 0);
+    CHECK(strstr(http_body(resp), "\"logged\":false") != NULL);
+    CHECK(strstr(http_body(resp), "qrSvg") == NULL);
+    free(resp);
     resp = http_fetch(port, "GET", "/api/access-logs");
     CHECK(strncmp(resp, "HTTP/1.1 404 ", 13) == 0);
     free(resp);

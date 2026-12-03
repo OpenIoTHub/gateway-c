@@ -7,6 +7,7 @@
 #include "oih/oih_log.h"
 #include "oih/oih_pal.h"
 #include "oih/oih_util.h"
+#include "cJSON.h"
 #include "qr.h"
 
 static const char *TAG = "http";
@@ -18,7 +19,8 @@ struct http_server {
     oih_gateway_t *gw;
     oih_sock_t *listener;
     oih_thread_t *thread;
-    int port; /* 实际监听的端口 */
+    int port;          /* 实际监听的端口 */
+    uint64_t start_ms; /* 启动时刻（单调时钟），/api/status 的 uptime 由此起算 */
 };
 
 /* 与 gateway-go 的 IndexHandler 同样用途的说明页 */
@@ -192,6 +194,80 @@ static void handle_qr(http_server_t *srv, oih_sock_t *c, bool head_only)
     free(svg);
 }
 
+/* 查询串里是否有 key=1（或单独的 key） */
+static bool query_flag(const char *query, const char *key)
+{
+    size_t klen = strlen(key);
+    const char *p = query;
+
+    while (p && *p) {
+        const char *next = strchr(p, '&');
+        size_t len = next ? (size_t)(next - p) : strlen(p);
+
+        if (len >= klen && strncmp(p, key, klen) == 0 &&
+            (len == klen || (len == klen + 2 && p[klen] == '=' && p[klen + 1] == '1'))) {
+            return true;
+        }
+        p = next ? next + 1 : NULL;
+    }
+    return false;
+}
+
+/* GET /api/status[?qr=1]：网关的运行状态，供管理界面（OpenWrt 的 LuCI 页面等）展示。
+ * 只含 /DisplayQrHandler 与启动日志里本来就有的内容（RunId、服务器地址、二维码链接），不含 token。
+ * 带 qr=1 时另给出二维码的 SVG 文本（qrSvg），管理界面不必再发一次请求。 */
+static void handle_status(http_server_t *srv, oih_sock_t *c, const char *query, bool head_only)
+{
+    char run_id[64] = "", host[256] = "", url[512] = "";
+    cJSON *root = cJSON_CreateObject();
+    cJSON *caps;
+    uint32_t mask = oih_gateway_capabilities(srv->gw);
+    bool logged;
+    char *text;
+    int i;
+
+    if (!root) {
+        send_text(c, 500, "Internal Server Error", "out of memory", head_only);
+        return;
+    }
+    logged = oih_gateway_logged(srv->gw) &&
+             oih_gateway_login_info(srv->gw, run_id, sizeof(run_id), host, sizeof(host)) == 0;
+    if (logged) {
+        qr_gateway_url(run_id, host, url, sizeof(url));
+    }
+    cJSON_AddStringToObject(root, "name", "gateway-c");
+    cJSON_AddStringToObject(root, "version", OIH_GATEWAY_VERSION);
+    cJSON_AddStringToObject(root, "os", oih_pal_os());
+    cJSON_AddStringToObject(root, "arch", oih_pal_arch());
+    cJSON_AddNumberToObject(root, "uptime", (double)((oih_pal_now_ms() - srv->start_ms) / 1000u));
+    cJSON_AddBoolToObject(root, "logged", logged);
+    cJSON_AddBoolToObject(root, "online", logged && oih_gateway_is_online(srv->gw, run_id));
+    cJSON_AddStringToObject(root, "runId", run_id);
+    cJSON_AddStringToObject(root, "serverHost", host);
+    cJSON_AddStringToObject(root, "qrUrl", url);
+    if (logged && query_flag(query, "qr")) {
+        char *svg = qr_render_svg(url, 300);
+        if (svg) {
+            cJSON_AddStringToObject(root, "qrSvg", svg);
+            free(svg);
+        }
+    }
+    caps = cJSON_AddArrayToObject(root, "capabilities");
+    for (i = 0; caps && i < OIH_CAP_COUNT; i++) {
+        if (mask & (1u << i)) {
+            cJSON_AddItemToArray(caps, cJSON_CreateString(oih_gateway_capability_id(i)));
+        }
+    }
+    text = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!text) {
+        send_text(c, 500, "Internal Server Error", "out of memory", head_only);
+        return;
+    }
+    send_response(c, 200, "OK", "application/json", text, strlen(text), head_only);
+    free(text);
+}
+
 /* 查询串里的 limit：缺省或不合法（不是十进制数字、为 0）时返回 0，表示全部（PROTOCOL §12.1） */
 static int query_limit(const char *query)
 {
@@ -281,6 +357,8 @@ static void handle_conn(http_server_t *srv, oih_sock_t *c)
         handle_qr(srv, c, head_only);
     } else if (strcmp(path, "/api/access-log") == 0) {
         handle_access_log(srv, c, q, head_only);
+    } else if (strcmp(path, "/api/status") == 0) {
+        handle_status(srv, c, q, head_only);
     } else {
         send_text(c, 404, "Not Found", "404 page not found", head_only);
     }
@@ -317,6 +395,7 @@ http_server_t *http_server_start_at(oih_gateway_t *gw, const char *bind_ip, int 
         return NULL;
     }
     srv->gw = gw;
+    srv->start_ms = oih_pal_now_ms();
     srv->listener = oih_sock_tcp_listen(bind_ip ? &bind_addr : NULL, (uint16_t)port, 16);
     if (!srv->listener) {
         free(srv);
