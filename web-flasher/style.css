@@ -33,7 +33,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 16px/1.65 system-ui, -apple-system, "PingFang SC", "PingFang TC", "Hiragino Sans", "Apple SD Gothic Neo", "Yu Gothic", "Malgun Gothic", "Microsoft YaHei", sans-serif;
+  font: 16px/1.65 system-ui, -apple-system, "PingFang SC", "PingFang TC", "Hiragino Sans", "Apple SD Gothic Neo", "Yu Gothic", "Malgun Gothic", "Geeza Pro", "Noto Naskh Arabic", "Nirmala UI", "Devanagari Sangam MN", "Microsoft YaHei", sans-serif;
 }
 
 .top { display: flex; justify-content: flex-end; margin-bottom: 8px; }
@@ -109,7 +109,7 @@ button.primary:hover { filter: brightness(1.08); }
 .table-wrap { overflow-x: auto; margin-bottom: 12px; }
 table { width: 100%; border-collapse: collapse; }
 th, td {
-  text-align: left;
+  text-align: start;
   padding: 8px 10px;
   border-bottom: 1px solid var(--line);
   white-space: nowrap;
@@ -123,6 +123,7 @@ code, kbd {
   background: var(--code-bg);
   border-radius: 4px;
   padding: 1px 5px;
+  unicode-bidi: isolate;
 }
 kbd { border: 1px solid var(--line); }
 pre {
@@ -131,6 +132,8 @@ pre {
   background: var(--code-bg);
   border-radius: 8px;
   overflow-x: auto;
+  direction: ltr;
+  text-align: left;
 }
 pre code { background: none; padding: 0; }
 
