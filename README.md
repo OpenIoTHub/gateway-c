@@ -46,7 +46,7 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 `esp-idf/` 是 ESP32 系列的固件工程（说明见 [esp-idf/README.md](esp-idf/README.md)），`web-flasher/` 是一个纯前端的刷机页面：
 用户用 Chrome / Edge 打开，USB 线接上开发板，页面经网页串口（[ESP Web Tools](https://esphome.github.io/esp-web-tools/)）
 识别芯片并刷入对应的固件；已联网的设备可以在页面上下载升级包，到管理页的 `/ota` 上传。
-页面有简体中文、英语、日语、西班牙语、德语五种，默认跟随浏览器语言，对不上时用英语；右上角可以改，选择记在本机。
+页面有十种语言：简体中文、繁体中文、英语、日语、韩语、西班牙语、葡萄牙语、法语、德语、俄语。默认跟随浏览器语言（繁体的 zh-TW、zh-HK 用繁体，简体的 zh-CN 用简体），对不上时用英语；右上角可以改，选择记在本机。
 
 ```bash
 esp-idf/tools/build-firmware.sh esp32c3 dist/firmware        # 一个芯片的固件 → dist/firmware/esp32c3/
