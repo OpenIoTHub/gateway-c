@@ -24,6 +24,7 @@
 #include "qrcodegen.h"
 
 #include "app_config.h"
+#include "web_i18n.h"
 #include "app_gateway.h"
 #if CONFIG_OIH_APP_CLOUD_LOGIN
 #include "autosetup.h"
@@ -110,110 +111,9 @@ static char *trim(char *s)
 
 /* ---------------- 状态页 ---------------- */
 
-static const char k_index_html[] =
-    "<!DOCTYPE html><html lang=\"zh\"><head><meta charset=\"UTF-8\">"
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-    "<title>OpenIoTHub gateway-c (ESP32) - NAT tool for remote control</title><style>"
-    "body{font-family:sans-serif;max-width:480px;margin:16px auto;padding:0 14px;color:#222}"
-    "h2{text-align:center;margin:8px 0}"
-    ".card{border:1px solid #ddd;border-radius:10px;padding:12px;margin:12px 0;overflow-wrap:anywhere}"
-    "img{display:block;width:min(70vw,300px);height:auto;margin:8px auto}"
-    ".ok{color:#07c160}.bad{color:#d33}.tip{color:green;text-align:center;margin:6px 0}"
-    "select,textarea,input,button{width:100%;box-sizing:border-box;font-size:1em;padding:8px;margin:4px 0;"
-    "border-radius:8px;border:1px solid #bbb}"
-    "button{background:#07c160;color:#fff;border:0}button.d{background:#d33;width:auto;padding:4px 10px}"
-    "button.alt{background:#444}#wbox{display:none}"
-    "small{color:#888}</style></head><body><h2>OpenIoTHub 网关</h2>"
-    "<div id=\"servers\"></div>"
-    "<div class=\"card\"><b>配置</b><p>从服务器领取一份新配置并登录。换用其他配置时，原来的退出登录但仍留在列表里。</p>"
-    "<div id=\"cfgs\">加载中…</div>"
-    "<button onclick=\"cloud()\">从服务器获取配置并登录</button><div id=\"cmsg\"></div></div>"
-    "<div class=\"card\"><b>添加网关 token</b>"
-    "<textarea id=\"tk\" rows=\"3\" placeholder=\"粘贴服务器签发的网关 token（JWT）\"></textarea>"
-    "<button onclick=\"addTk()\">保存并登录</button><div id=\"msg\"></div></div>"
-    "<div class=\"card\"><b>网络</b><div id=\"net\">加载中…</div>"
-    "<div id=\"wbox\"><select id=\"ssid\"></select>"
-    "<input id=\"manual\" placeholder=\"或手动输入 Wi-Fi 名称\">"
-    "<input id=\"pass\" type=\"password\" placeholder=\"新的 Wi-Fi 密码（开放网络留空）\">"
-    "<button class=\"alt\" onclick=\"scanWifi()\">扫描附近的 Wi-Fi</button>"
-    "<button onclick=\"saveWifi()\">保存 Wi-Fi 并重启</button>"
-    "<button class=\"alt\" onclick=\"forget()\">重新配网</button>"
-    "<div id=\"nmsg\"></div></div></div>"
-    "<div class=\"card\" id=\"info\">加载中…</div>"
-    "<p style=\"text-align:center\"><a href=\"/ota\">固件升级 / 恢复出厂</a> "
-    "<button class=\"d\" onclick=\"reboot()\">重启</button></p>"
-    "<script>"
-    "var sig=null;"
-    "function esc(s){return String(s).replace(/[&<>\"']/g,function(c){return '&#'+c.charCodeAt(0)+';'})}"
-    "function load(){fetch('/status').then(function(r){return r.json()}).then(function(s){"
-    "var g=JSON.stringify(s.servers.map(function(v){return v.run_id}));"
-    "if(g!==sig){sig=g;var h='';s.servers.forEach(function(v,i){"
-    "h+='<div class=\"card\"><img src=\"/DisplayQrHandler?id='+encodeURIComponent(v.run_id)+'\" alt=\"扫码添加二维码\">'"
-    "+'<div class=\"tip\">使用<a href=\"https://m.malink.cn/s/RNzqia\">云亿连</a>"
-    "（应用市场搜索下载，或在手机上打开此链接）扫描上面的二维码添加本网关，"
-    "然后添加主机，在主机下面添加端口，就可以访问目标端口了。</div>'"
-    "+'<div class=\"tip\">Use <a href=\"https://github.com/OpenIoTHub/OpenIoTHub\">OpenIoTHub</a> "
-    "to scan the QR code and add this gateway.</div>'"
-    "+'<div>服务器 '+esc(v.host)+':'+v.tcp_port+' <b id=\"on'+i+'\"></b></div>'"
-    "+'<small>'+esc(v.run_id)+'</small> <button class=\"d\" data-id=\"'+esc(v.run_id)+'\" "
-    "onclick=\"delTk(this.dataset.id)\">解绑</button></div>'});"
-    "if(!s.servers.length)h='<div class=\"card\">当前没有登录。用上面的配置列表选择一份，或从服务器获取。</div>';"
-    "document.getElementById('servers').innerHTML=h}"
-    "var cf='';(s.configs||[]).forEach(function(c){"
-    "cf+='<div style=\"margin:8px 0\">'+esc(c.host)+':'+c.tcp_port"
-    "+(c.active?' <b class=\"ok\">当前</b>':'')"
-    "+(c.online?' <b class=\"ok\">在线</b>':' <span class=\"bad\">未登录</span>')"
-    "+'<br><small>'+esc(c.run_id)+'</small> ';"
-    "if(!c.active)cf+='<button class=\"d\" data-id=\"'+esc(c.run_id)+'\" onclick=\"useCfg(this.dataset.id)\">使用</button> ';"
-    "cf+='<button class=\"d\" data-id=\"'+esc(c.run_id)+'\" onclick=\"delTk(this.dataset.id)\">删除</button></div>'});"
-    "var cel=document.getElementById('cfgs');if(cel)cel.innerHTML=cf||'还没有保存的配置';"
-    "s.servers.forEach(function(v,i){var e=document.getElementById('on'+i);"
-    "if(e){e.className=v.online?'ok':'bad';e.textContent=v.online?'在线':'离线'}});"
-    "document.getElementById('info').innerHTML='gateway-c '+esc(s.version)+' · '+esc(s.target)+' · ESP-IDF '+esc(s.idf)"
-    "+'<br>网关 ID '+esc(s.uuid)+'<br>已运行 '+s.uptime+' 秒'"
-    "+'<br>空闲内存 '+s.heap_free+' 字节（最低 '+s.heap_min+'）'"
-    "+(s.psram?'<br>外置 PSRAM '+s.psram+' 字节（空闲 '+s.psram_free+'）':'');"
-    "var box=document.getElementById('wbox');"
-    "var band=s.channel>=36?'5GHz':(s.channel>0?'2.4GHz':'');"
-    "if(s.link==='wifi'){box.style.display='block';"
-    "document.getElementById('net').innerHTML=(s.ssid?esc(s.ssid)+' · '+s.rssi+' dBm · 信道 '+s.channel+' '+band:'未连接')"
-    "+'<br>'+esc(s.ip||'')+' · '+esc(s.mac)+(s.radio?'<br><small>射频 '+esc(s.radio)+' GHz</small>':'')"
-    "+((s.methods&&s.methods.length)?'<br><small>配网 '+esc(s.methods.join('、'))+'</small>':'')}"
-    "else{box.style.display='none';document.getElementById('net').innerHTML="
-    "(s.link==='eth'?'以太网':'无链路')+' · '+esc(s.ip||'')+' · '+esc(s.mac)}}).catch(function(){})}"
-    "function post(u,b){return fetch(u,{method:'POST',body:b}).then(function(r){"
-    "return r.text().then(function(t){return {ok:r.ok,t:t}})})}"
-    "function addTk(){var t=document.getElementById('tk').value.trim();if(!t)return;"
-    "post('/token',t).then(function(x){document.getElementById('msg').textContent=x.t;"
-    "if(x.ok){document.getElementById('tk').value='';load()}})}"
-    "function delTk(id){if(!confirm('删除后这份配置无法再选，确定删除？'))return;"
-    "post('/token_delete',id).then(function(x){alert(x.t);load()})}"
-    "function useCfg(id){if(!confirm('改用这份配置登录？当前登录的配置会退出，但仍保留在列表里。'))return;"
-    "post('/config_use',id).then(function(x){document.getElementById('cmsg').textContent=x.t;if(x.ok)load()})}"
-    "function cloud(){var m=document.getElementById('cmsg');m.textContent='正在向服务器申请配置…';"
-    "post('/cloud_login','1').then(function(x){m.textContent=x.t;if(x.ok)load()})}"
-    "function scanWifi(){var n=document.getElementById('nmsg');n.textContent='扫描中，连接可能短暂中断…';"
-    "fetch('/scan').then(function(r){return r.json()}).then(function(l){"
-    "var s=document.getElementById('ssid');s.innerHTML='';"
-    "l.forEach(function(a){var o=document.createElement('option');o.value=a.ssid;"
-    "o.textContent=a.ssid+' · '+a.rssi+'dBm · '+(a.band||'')+(a.auth?'':' · 开放');s.appendChild(o)});"
-    "n.textContent=l.length?('扫到 '+l.length+' 个'):'没有扫到 Wi-Fi'}).catch(function(){n.textContent='扫描失败'})}"
-    "function saveWifi(){var ssid=document.getElementById('manual').value||document.getElementById('ssid').value;"
-    "if(!ssid){alert('请选择或输入 Wi-Fi 名称');return}"
-    "post('/wifi',JSON.stringify({ssid:ssid,pass:document.getElementById('pass').value}))"
-    ".then(function(x){document.getElementById('nmsg').textContent=x.ok?'已保存，设备正在重启…':x.t})}"
-    "function forget(){if(!confirm('进入配网热点？已保存的 Wi-Fi 还在，断电再开机会继续连接它。'))return;"
-    "post('/reprovision','1').then(function(x){document.getElementById('nmsg').textContent=x.t})}"
-    "function reboot(){if(!confirm('重启设备？'))return;"
-    "post('/reboot','1').then(function(x){document.getElementById('nmsg').textContent=x.t})}"
-    "load();setInterval(load,5000);"
-    "</script></body></html>";
-
 static esp_err_t index_get(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, k_index_html, sizeof(k_index_html) - 1);
+    return oih_web_send_html(req, oih_page_index_html_start, NULL);
 }
 
 /* ---------------- 二维码 ---------------- */
@@ -461,46 +361,29 @@ static esp_err_t token_delete_post(httpd_req_t *req)
 
 #if CONFIG_OIH_APP_OTA
 
-static const char k_ota_html[] =
-    "<!DOCTYPE html><html lang=\"zh\"><head><meta charset=\"UTF-8\">"
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-    "<title>固件升级 - OpenIoTHub 网关</title><style>"
-    "body{font-family:sans-serif;max-width:480px;margin:16px auto;padding:0 14px}"
-    "input,button{width:100%%;box-sizing:border-box;font-size:1em;padding:10px;margin:6px 0;border-radius:8px;"
-    "border:1px solid #bbb}button{background:#07c160;color:#fff;border:0}button.d{background:#d33}"
-    "</style></head><body><h2>固件升级</h2>"
-    "<p>当前版本 %s（%s，分区 %s，编译于 %s %s）</p>"
-    "<input type=\"file\" id=\"f\" accept=\".bin\">"
-    "<button onclick=\"up()\">上传并升级</button><div id=\"st\"></div>"
-    "<h2>恢复出厂</h2><p>清除 Wi-Fi、token 与网关 ID，重启后重新配网。</p>"
-    "<button class=\"d\" onclick=\"rst()\">恢复出厂</button>"
-    "<p><a href=\"/\">返回</a></p><script>"
-    "var S=document.getElementById('st');"
-    "function up(){var f=document.getElementById('f').files[0];if(!f){alert('请选择固件文件（.bin）');return}"
-    "S.textContent='上传中，请勿断电…';"
-    "fetch('/ota',{method:'POST',body:f}).then(function(r){return r.text()})"
-    ".then(function(t){S.textContent=t}).catch(function(){S.textContent='连接中断（如果设备已重启，升级通常已完成）'})}"
-    "function rst(){if(!confirm('确定清除全部配置？'))return;"
-    "fetch('/factory_reset',{method:'POST',body:'yes'}).then(function(r){return r.text()})"
-    ".then(function(t){document.body.innerHTML='<h2>'+t+'</h2>'})}"
-    "</script></body></html>";
-
 static esp_err_t ota_page_get(httpd_req_t *req)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
     const esp_partition_t *running = esp_ota_get_running_partition();
-    size_t cap = sizeof(k_ota_html) + 160;
-    char *page = (char *)malloc(cap);
+    cJSON *o = cJSON_CreateObject();
+    char *json;
     esp_err_t rc;
 
-    if (!page) {
+    if (!o) {
         return httpd_resp_send_500(req);
     }
-    snprintf(page, cap, k_ota_html, desc->version, CONFIG_IDF_TARGET, running ? running->label : "?", desc->date,
-             desc->time);
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    rc = httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
-    free(page);
+    cJSON_AddStringToObject(o, "version", desc->version);
+    cJSON_AddStringToObject(o, "target", CONFIG_IDF_TARGET);
+    cJSON_AddStringToObject(o, "part", running ? running->label : "?");
+    cJSON_AddStringToObject(o, "date", desc->date);
+    cJSON_AddStringToObject(o, "time", desc->time);
+    json = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (!json) {
+        return httpd_resp_send_500(req);
+    }
+    rc = oih_web_send_html(req, oih_page_ota_html_start, json);
+    free(json);
     return rc;
 }
 

@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Firmware update · OpenIoTHub gateway</title>
+<style>
+body{font-family:sans-serif;max-width:480px;margin:16px auto;padding:0 14px}
+.bar{text-align:right;font-size:.9em}
+.bar label{margin-right:6px}
+.bar select{width:auto}
+input,button{width:100%;box-sizing:border-box;font-size:1em;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #bbb}
+button{background:#07c160;color:#fff;border:0}button.d{background:#d33}
+</style>
+</head>
+<body>
+<div class="bar"><label id="lang-label" for="lang">Language</label><select id="lang"></select></div>
+<h2 id="ota-title">Firmware update</h2>
+<p id="cur"></p>
+<input type="file" id="f" accept=".bin">
+<button id="btn-up" onclick="up()">Upload and update</button><div id="st"></div>
+<h2 id="rst-title">Factory reset</h2>
+<p id="rst-help">Clears Wi-Fi, tokens and the gateway ID. After restart, set up the device again.</p>
+<button id="btn-rst" class="d" onclick="rst()">Factory reset</button>
+<p><a id="back" href="/">Back</a></p>
+<script>
+var BOOT = __BOOT_JSON__;
+/*__I18N__*/
+function L(key) { return OIH_WEB.text(key); }
+function apply() {
+  document.documentElement.lang = OIH_WEB.htmlLang();
+  document.title = L("docTitleOta");
+  document.getElementById("lang-label").textContent = L("langLabel");
+  document.getElementById("ota-title").textContent = L("otaTitle");
+  document.getElementById("cur").textContent = OIH_WEB.fmt("otaCurrent", BOOT);
+  document.getElementById("btn-up").textContent = L("otaUpload");
+  document.getElementById("rst-title").textContent = L("rstTitle");
+  document.getElementById("rst-help").textContent = L("rstHelp");
+  document.getElementById("btn-rst").textContent = L("rstBtn");
+  document.getElementById("back").textContent = L("back");
+}
+function up() {
+  var f = document.getElementById("f").files[0];
+  var S = document.getElementById("st");
+  if (!f) { alert(L("otaPick")); return; }
+  S.textContent = L("otaUploading");
+  fetch("/ota", { method: "POST", body: f }).then(function (r) { return r.text(); })
+    .then(function (t) { S.textContent = OIH_WEB.tr(t); })
+    .catch(function () { S.textContent = L("otaDropped"); });
+}
+function rst() {
+  if (!confirm(L("rstConfirm"))) return;
+  fetch("/factory_reset", { method: "POST", body: "yes" }).then(function (r) { return r.text(); })
+    .then(function (t) {
+      var h = document.createElement("h2");
+      h.textContent = OIH_WEB.tr(t);
+      document.body.textContent = "";
+      document.body.appendChild(h);
+    });
+}
+OIH_WEB.bind(document.getElementById("lang"), apply);
+apply();
+</script>
+</body>
+</html>

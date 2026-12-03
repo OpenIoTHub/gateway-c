@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenIoTHub gateway</title>
+<style>
+body{font-family:sans-serif;max-width:480px;margin:16px auto;padding:0 14px;color:#222}
+h2{text-align:center;margin:8px 0}
+.bar{text-align:right;font-size:.9em}
+.bar label{margin-right:6px}
+.card{border:1px solid #ddd;border-radius:10px;padding:12px;margin:12px 0;overflow-wrap:anywhere}
+img{display:block;width:min(70vw,300px);height:auto;margin:8px auto}
+.ok{color:#07c160}.bad{color:#d33}.tip{color:green;text-align:center;margin:6px 0}
+select,textarea,input,button{width:100%;box-sizing:border-box;font-size:1em;padding:8px;margin:4px 0;border-radius:8px;border:1px solid #bbb}
+button{background:#07c160;color:#fff;border:0}button.d{background:#d33;width:auto;padding:4px 10px}
+button.alt{background:#444}#wbox{display:none}
+.bar select{width:auto}
+small{color:#888}
+</style>
+</head>
+<body>
+<div class="bar"><label id="lang-label" for="lang">Language</label><select id="lang"></select></div>
+<h2 id="title">OpenIoTHub gateway</h2>
+<div id="servers"></div>
+<div class="card"><b id="cfg-title">Configuration</b>
+<p id="cfg-help">Get a new configuration from the server and log in. Switching to another saved configuration logs out of the current one but keeps it in the list.</p>
+<div id="cfgs">Loading…</div>
+<button id="btn-cloud" onclick="cloud()">Get a configuration from the server and log in</button>
+<div id="cmsg"></div></div>
+<div class="card"><b id="tok-title">Add a gateway token</b>
+<textarea id="tk" rows="3" placeholder="Paste the gateway token (JWT) issued by the server"></textarea>
+<button id="btn-token" onclick="addTk()">Save and log in</button><div id="msg"></div></div>
+<div class="card"><b id="net-title">Network</b><div id="net">Loading…</div>
+<div id="wbox"><select id="ssid"></select>
+<input id="manual" placeholder="Or type the Wi-Fi name">
+<input id="pass" type="password" placeholder="New Wi-Fi password (leave empty for an open network)">
+<button id="btn-scan" class="alt" onclick="scanWifi()">Scan nearby Wi-Fi</button>
+<button id="btn-wifi" onclick="saveWifi()">Save Wi-Fi and restart</button>
+<button id="btn-forget" class="alt" onclick="forget()">Set up Wi-Fi again</button>
+<div id="nmsg"></div></div></div>
+<div class="card" id="info">Loading…</div>
+<p style="text-align:center"><a id="ota-link" href="/ota">Firmware update / factory reset</a>
+<button id="btn-reboot" class="d" onclick="reboot()">Restart</button></p>
+<script>
+/*__I18N__*/
+var sig = null;
+function L(key) { return OIH_WEB.text(key); }
+function F(key, vars) { return OIH_WEB.fmt(key, vars); }
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, function (c) { return "&#" + c.charCodeAt(0) + ";"; });
+}
+function setText(id, key) {
+  var el = document.getElementById(id);
+  if (el) el.textContent = L(key);
+}
+function show(id, raw) {
+  var el = document.getElementById(id);
+  if (el) el.textContent = OIH_WEB.tr(raw);
+}
+function apply() {
+  var tk = document.getElementById("tk");
+  var manual = document.getElementById("manual");
+  var pass = document.getElementById("pass");
+  document.documentElement.lang = OIH_WEB.htmlLang();
+  document.title = L("docTitle");
+  setText("lang-label", "langLabel");
+  setText("title", "title");
+  setText("cfg-title", "cfgTitle");
+  setText("cfg-help", "cfgHelp");
+  setText("btn-cloud", "cfgCloud");
+  setText("tok-title", "tokTitle");
+  setText("btn-token", "tokSave");
+  setText("net-title", "netTitle");
+  setText("btn-scan", "wifiScan");
+  setText("btn-wifi", "wifiSave");
+  setText("btn-forget", "wifiForget");
+  setText("ota-link", "otaLink");
+  setText("btn-reboot", "reboot");
+  if (tk) tk.placeholder = L("tokPh");
+  if (manual) manual.placeholder = L("wifiManual");
+  if (pass) pass.placeholder = L("wifiPass");
+}
+function tipHtml() {
+  return esc(L("tipLead")) + '<a href="https://m.malink.cn/s/RNzqia">' + esc(L("appName")) + "</a>" + esc(L("tipMid"));
+}
+function load() {
+  fetch("/status").then(function (r) { return r.json(); }).then(function (s) {
+    var g = JSON.stringify(s.servers.map(function (v) { return v.run_id; }));
+    var h, cf, cel, box, band;
+    if (g !== sig) {
+      sig = g;
+      h = "";
+      s.servers.forEach(function (v, i) {
+        h += '<div class="card"><img src="/DisplayQrHandler?id=' + encodeURIComponent(v.run_id) + '" alt="' + esc(L("qrAlt")) + '">'
+          + '<div class="tip">' + tipHtml() + "</div>"
+          + "<div>" + esc(L("serverLabel")) + " " + esc(v.host) + ":" + v.tcp_port + ' <b id="on' + i + '"></b></div>'
+          + "<small>" + esc(v.run_id) + '</small> <button class="d" data-id="' + esc(v.run_id) + '" onclick="delTk(this.dataset.id)">' + esc(L("del")) + "</button></div>";
+      });
+      if (!s.servers.length) h = '<div class="card">' + esc(L("noLogin")) + "</div>";
+      document.getElementById("servers").innerHTML = h;
+    }
+    cf = "";
+    (s.configs || []).forEach(function (c) {
+      cf += '<div style="margin:8px 0">' + esc(c.host) + ":" + c.tcp_port
+        + (c.active ? ' <b class="ok">' + esc(L("badgeCurrent")) + "</b>" : "")
+        + (c.online ? ' <b class="ok">' + esc(L("badgeOnline")) + "</b>" : ' <span class="bad">' + esc(L("badgeNotLogged")) + "</span>")
+        + "<br><small>" + esc(c.run_id) + "</small> ";
+      if (!c.active) cf += '<button class="d" data-id="' + esc(c.run_id) + '" onclick="useCfg(this.dataset.id)">' + esc(L("use")) + "</button> ";
+      cf += '<button class="d" data-id="' + esc(c.run_id) + '" onclick="delTk(this.dataset.id)">' + esc(L("del")) + "</button></div>";
+    });
+    cel = document.getElementById("cfgs");
+    if (cel) cel.innerHTML = cf || esc(L("cfgEmpty"));
+    s.servers.forEach(function (v, i) {
+      var e = document.getElementById("on" + i);
+      if (e) {
+        e.className = v.online ? "ok" : "bad";
+        e.textContent = v.online ? L("badgeOnline") : L("badgeOffline");
+      }
+    });
+    document.getElementById("info").innerHTML = esc(F("infoLine", { version: s.version, target: s.target, idf: s.idf }))
+      + "<br>" + esc(F("infoId", { id: s.uuid }))
+      + "<br>" + esc(F("infoUp", { n: s.uptime }))
+      + "<br>" + esc(F("infoHeap", { free: s.heap_free, min: s.heap_min }))
+      + (s.psram ? "<br>" + esc(F("infoPsram", { size: s.psram, free: s.psram_free })) : "");
+    box = document.getElementById("wbox");
+    band = s.channel >= 36 ? "5GHz" : (s.channel > 0 ? "2.4GHz" : "");
+    if (s.link === "wifi") {
+      box.style.display = "block";
+      document.getElementById("net").innerHTML = (s.ssid ? esc(s.ssid) + " · " + s.rssi + " dBm · " + esc(F("chan", { n: s.channel, band: band })) : esc(L("wifiDown")))
+        + "<br>" + esc(s.ip || "") + " · " + esc(s.mac)
+        + (s.radio ? "<br><small>" + esc(F("radio", { ghz: s.radio })) + "</small>" : "")
+        + ((s.methods && s.methods.length) ? "<br><small>" + esc(F("provMethods", { list: s.methods.join(L("sep")) })) + "</small>" : "");
+    } else {
+      box.style.display = "none";
+      document.getElementById("net").innerHTML = esc(s.link === "eth" ? L("eth") : L("nolink")) + " · " + esc(s.ip || "") + " · " + esc(s.mac);
+    }
+  }).catch(function () {});
+}
+function post(u, b) {
+  return fetch(u, { method: "POST", body: b }).then(function (r) {
+    return r.text().then(function (t) { return { ok: r.ok, t: t }; });
+  });
+}
+function addTk() {
+  var t = document.getElementById("tk").value.trim();
+  if (!t) return;
+  post("/token", t).then(function (x) {
+    show("msg", x.t);
+    if (x.ok) { document.getElementById("tk").value = ""; load(); }
+  });
+}
+function delTk(id) {
+  if (!confirm(L("confirmDel"))) return;
+  post("/token_delete", id).then(function (x) { alert(OIH_WEB.tr(x.t)); load(); });
+}
+function useCfg(id) {
+  if (!confirm(L("confirmUse"))) return;
+  post("/config_use", id).then(function (x) { show("cmsg", x.t); if (x.ok) load(); });
+}
+function cloud() {
+  var m = document.getElementById("cmsg");
+  m.textContent = L("cfgClouding");
+  post("/cloud_login", "1").then(function (x) { show("cmsg", x.t); if (x.ok) load(); });
+}
+function scanWifi() {
+  var n = document.getElementById("nmsg");
+  n.textContent = L("scanning");
+  fetch("/scan").then(function (r) { return r.json(); }).then(function (list) {
+    var s = document.getElementById("ssid");
+    s.innerHTML = "";
+    list.forEach(function (a) {
+      var o = document.createElement("option");
+      o.value = a.ssid;
+      o.textContent = a.ssid + " · " + a.rssi + "dBm · " + (a.band || "") + (a.auth ? "" : " · " + L("openNet"));
+      s.appendChild(o);
+    });
+    n.textContent = list.length ? F("scanCount", { n: list.length }) : L("scanNone");
+  }).catch(function () { n.textContent = L("scanFail"); });
+}
+function saveWifi() {
+  var ssid = document.getElementById("manual").value || document.getElementById("ssid").value;
+  if (!ssid) { alert(L("needSsid")); return; }
+  post("/wifi", JSON.stringify({ ssid: ssid, pass: document.getElementById("pass").value }))
+    .then(function (x) { show("nmsg", x.t); });
+}
+function forget() {
+  if (!confirm(L("confirmForget"))) return;
+  post("/reprovision", "1").then(function (x) { show("nmsg", x.t); });
+}
+function reboot() {
+  if (!confirm(L("confirmReboot"))) return;
+  post("/reboot", "1").then(function (x) { show("nmsg", x.t); });
+}
+OIH_WEB.bind(document.getElementById("lang"), function () { sig = null; apply(); load(); });
+apply();
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>

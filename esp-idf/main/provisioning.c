@@ -36,6 +36,7 @@
 #endif
 
 #include "app_config.h"
+#include "web_i18n.h"
 #include "net.h"
 #include "prov_ble.h"
 #include "prov_env.h"
@@ -257,59 +258,6 @@ static void dns_task(void *arg)
 
 /* ---------------- 配网页面 ---------------- */
 
-static const char k_portal_html[] =
-    "<!DOCTYPE html><html lang=\"zh\"><head><meta charset=\"UTF-8\">"
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-    "<title>OpenIoTHub 网关配网</title><style>"
-    "body{font-family:sans-serif;max-width:420px;margin:24px auto;padding:0 16px}"
-    "h2{text-align:center}select,input,textarea,button{width:100%%;box-sizing:border-box;"
-    "font-size:1.05em;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #bbb}"
-    "button{background:#07c160;color:#fff;border:0}#wps{display:none;background:#1677ff}"
-    "#st,#how{color:#444;line-height:1.45}small{color:#888}</style></head><body>"
-    "<h2>OpenIoTHub 网关配网</h2><div id=\"how\">正在确认这颗芯片支持哪些配网方式…</div>"
-    "<div id=\"st\">正在扫描 2.4GHz Wi-Fi…</div>"
-    "<select id=\"ssid\"></select>"
-    "<input id=\"manual\" placeholder=\"或手动输入 Wi-Fi 名称\">"
-    "<input id=\"pass\" type=\"password\" placeholder=\"Wi-Fi 密码（开放网络留空）\">"
-    "<textarea id=\"token\" rows=\"3\" placeholder=\"网关 token（可选，也可以联网后在管理页填写）\"></textarea>"
-    "<button onclick=\"save()\">保存并连接</button>"
-    "<button id=\"wps\" onclick=\"wps()\">用路由器 WPS 配网</button>"
-    "<small>网关 ID：%s</small><div id=\"band\"></div>"
-    "<script>"
-    "var S=document.getElementById('st');"
-    "fetch('/info').then(function(r){return r.json()}).then(function(i){"
-    "var m=i.methods||[],h=[],k;"
-    "function has(x){for(k=0;k<m.length;k++)if(m[k]===x)return 1;return 0}"
-    "if(has('softap'))h.push('1. 手机连上热点「'+i.ap+'」，在本页选择 Wi-Fi。列表只含 2.4GHz，5GHz 请手动输入名称。');"
-    "if(has('airkiss'))h.push('2. 手机先连目标 2.4GHz Wi-Fi，用云亿连或 OpenIoTHub 的「设备配网」（AirKiss），或用 ESP-Touch。5GHz 请用本页。');"
-    "if(has('wps')){h.push('3. 点下方按钮，再按路由器的 WPS 键。');document.getElementById('wps').style.display='block'}"
-    "if(has('ble'))h.push('4. 在云亿连或 OpenIoTHub 里选「蓝牙配网」，找到「'+i.ap+'」。');"
-    "document.getElementById('how').innerHTML=h.join('<br>');"
-    "document.getElementById('band').textContent=i.band?('本机射频 '+i.band+' GHz'):''"
-    "}).catch(function(){});"
-    "fetch('/scan').then(function(r){return r.json()}).then(function(l){"
-    "var s=document.getElementById('ssid');"
-    "l.forEach(function(a){var o=document.createElement('option');"
-    "o.value=a.ssid;o.textContent=a.ssid+' · '+a.rssi+'dBm · '+(a.band||'')+(a.auth?'':' · 开放');s.appendChild(o)});"
-    "S.textContent=l.length?'选择 Wi-Fi 并输入密码':'没有扫描到 Wi-Fi，请手动输入'"
-    "}).catch(function(){S.textContent='扫描失败，请手动输入'});"
-    "function wps(){S.textContent='请在两分钟内按下路由器的 WPS 按钮…';"
-    "fetch('/wps',{method:'POST',body:'1'}).then(function(r){return r.text().then(function(t){return {ok:r.ok,t:t}})})"
-    ".then(function(x){if(!x.ok)S.textContent=x.t}).catch(function(){S.textContent='WPS 请求失败'})}"
-    "function save(){"
-    "var ssid=document.getElementById('manual').value||document.getElementById('ssid').value;"
-    "if(!ssid){alert('请选择或输入 Wi-Fi 名称');return}"
-    "S.textContent='保存中…';"
-    "fetch('/save',{method:'POST',headers:{'Content-Type':'application/json'},"
-    "body:JSON.stringify({ssid:ssid,pass:document.getElementById('pass').value,"
-    "token:document.getElementById('token').value.trim()})})"
-    ".then(function(r){return r.text().then(function(t){return {ok:r.ok,t:t}})})"
-    ".then(function(x){if(!x.ok){S.textContent='保存失败：'+x.t;return}"
-    "document.body.innerHTML='<h2>已保存，设备正在重启并连接 \"'+ssid+'\"</h2>"
-    "<p>请把手机连回原来的 Wi-Fi，然后访问 <b>http://%s.local:%d</b>"
-    "（或在路由器里查到本设备的 IP，访问它的 %d 端口）打开管理页。</p>'"
-    "}).catch(function(){S.textContent='保存失败，请重试'})}"
-    "</script></body></html>";
 
 static esp_err_t send_status(httpd_req_t *req, const char *status, const char *text)
 {
@@ -321,20 +269,24 @@ static esp_err_t send_status(httpd_req_t *req, const char *status, const char *t
 static esp_err_t portal_get(httpd_req_t *req)
 {
     char hostname[32];
-    int port = app_config_http_port();
-    size_t cap = sizeof(k_portal_html) + 128;
-    char *page = (char *)malloc(cap);
+    cJSON *o = cJSON_CreateObject();
+    char *json;
     esp_err_t rc;
 
-    if (!page) {
+    if (!o) {
         return httpd_resp_send_500(req);
     }
     snprintf(hostname, sizeof(hostname), "oih-gateway-%.8s", app_config_uuid());
-    snprintf(page, cap, k_portal_html, app_config_uuid(), hostname, port, port);
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    rc = httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
-    free(page);
+    cJSON_AddStringToObject(o, "uuid", app_config_uuid());
+    cJSON_AddStringToObject(o, "host", hostname);
+    cJSON_AddNumberToObject(o, "port", app_config_http_port());
+    json = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (!json) {
+        return httpd_resp_send_500(req);
+    }
+    rc = oih_web_send_html(req, oih_page_portal_html_start, json);
+    free(json);
     return rc;
 }
 

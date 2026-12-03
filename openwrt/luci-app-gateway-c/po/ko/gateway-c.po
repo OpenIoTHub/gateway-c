@@ -1,0 +1,308 @@
+msgid ""
+msgstr ""
+"Language: ko\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:305
+msgid "Accept direct IPv6 connections"
+msgstr "IPv6 직접 연결 허용"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:263
+msgid "Access log"
+msgstr "접근 로그"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:313
+msgid "Built-in page port"
+msgstr "내장 페이지 포트"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:199
+msgid "Cancel"
+msgstr "취소"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:238
+msgid "Collecting data…"
+msgstr "데이터를 모으는 중…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:123
+msgid "Connected"
+msgstr "연결됨"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:123
+msgid "Connecting…"
+msgstr "연결 중…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:273
+msgid "Count"
+msgstr "횟수"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:324
+msgid "Debug"
+msgstr "디버그"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:298
+msgid "Disabled features"
+msgstr "끈 기능"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:294
+msgid "Enable"
+msgstr "사용"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:327
+msgid "Error"
+msgstr "오류"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:178
+msgid "Failed"
+msgstr "실패"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:248
+msgid "Features"
+msgstr "기능"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:299
+msgid ""
+"Features the gateway refuses to provide. Leave empty to provide everything."
+msgstr "게이트웨이가 제공하지 않는 기능입니다. 비우면 모두 제공합니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:245
+msgid "Gateway ID"
+msgstr "게이트웨이 ID"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:147
+msgid "Get the app"
+msgstr "앱 받기"
+
+#: root/usr/share/rpcd/acl.d/luci-app-gateway-c.json:3
+msgid "Grant access to the OpenIoTHub gateway"
+msgstr "OpenIoTHub 게이트웨이 접근 허용"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:45
+msgid "IPv6 address report"
+msgstr "IPv6 주소 보고"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:325
+msgid "Info"
+msgstr "정보"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:306
+msgid ""
+"Lets the app connect straight to this gateway over IPv6. This entry has no "
+"authentication: anyone who can reach the port can use the gateway. The "
+"firewall must allow the port as well."
+msgstr "앱이 IPv6로 이 게이트웨이에 바로 연결하게 합니다. 이 입구에는 인증이 없습니다. 포트에 도달할 수 있는 사람은 누구나 게이트웨이를 쓸 수 있습니다. 방화벽에서도 그 포트를 허용해야 합니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:317
+msgid "Local discovery port"
+msgstr "로컬 검색 포트"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:322
+msgid "Log level"
+msgstr "로그 수준"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:43
+msgid "Multicast UDP"
+msgstr "멀티캐스트 UDP"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:276
+msgid "No access yet."
+msgstr "아직 접근 기록이 없습니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:122
+msgid "Not registered yet"
+msgstr "아직 등록되지 않음"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:120
+msgid "Not running"
+msgstr "실행 중이 아님"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:178
+msgid "OK"
+msgstr "성공"
+
+#: root/usr/share/luci/menu.d/luci-app-gateway-c.json:3
+msgid "OpenIoTHub"
+msgstr "OpenIoTHub"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:283
+msgid "OpenIoTHub Gateway"
+msgstr "OpenIoTHub 게이트웨이"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:44
+msgid "Peer-to-peer connections"
+msgstr "P2P 연결"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:41
+msgid "Port scan"
+msgstr "포트 스캔"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:233
+msgid "QR code to add this gateway"
+msgstr "이 게이트웨이를 추가하는 QR 코드"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:48
+msgid "Remote desktop detection"
+msgstr "원격 데스크톱 감지"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:214
+msgid "Reset"
+msgstr "초기화"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:211
+msgid "Reset failed: %s"
+msgstr "초기화 실패: %s"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:196
+#: htdocs/luci-static/resources/view/gateway-c.js:254
+msgid "Reset gateway identity"
+msgstr "게이트웨이 신원 초기화"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:272
+msgid "Result"
+msgstr "결과"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:120
+msgid "Running"
+msgstr "실행 중"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:35
+msgid "SSH terminal"
+msgstr "SSH 터미널"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:144
+msgid ""
+"Scan this QR code with the OpenIoTHub app to add this gateway to your "
+"account."
+msgstr "OpenIoTHub 앱으로 이 QR 코드를 스캔해 이 게이트웨이를 계정에 추가하세요."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:36
+msgid "Serial ports"
+msgstr "시리얼 포트"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:309
+msgid "Serve the built-in page to the network"
+msgstr "내장 페이지를 네트워크에 열기"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:246
+msgid "Server"
+msgstr "서버"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:243
+msgid "Server connection"
+msgstr "서버 연결"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:242
+msgid "Service"
+msgstr "서비스"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:291
+msgid "Settings"
+msgstr "설정"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:228
+msgid "Status"
+msgstr "상태"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:42
+msgid "System status"
+msgstr "시스템 상태"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:38
+msgid "TLS forwarding"
+msgstr "TLS 전달"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:271
+msgid "Target"
+msgstr "대상"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:318
+msgid ""
+"The app uses this port to find and add this gateway inside the local network."
+msgstr "앱은 이 포트로 로컬 네트워크 안에서 이 게이트웨이를 찾아 추가합니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:310
+msgid ""
+"The gateway has its own page with the QR code and the access log. It has no "
+"login. When off, it only listens on this device and is shown here."
+msgstr "게이트웨이에는 QR 코드와 접근 로그가 있는 페이지가 있습니다. 로그인이 없습니다. 끄면 이 기기에서만 기다리고, 내용은 여기에 표시됩니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:155
+msgid ""
+"The gateway is asking the server for an identity. This needs Internet "
+"access; the QR code appears here as soon as it succeeds."
+msgstr "게이트웨이가 서버에 신원을 요청하고 있습니다. 인터넷이 필요합니다. 성공하면 QR 코드가 여기에 나타납니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:153
+msgid ""
+"The gateway is not running. Enable it below, then press \"Save & Apply\"."
+msgstr "게이트웨이가 실행 중이 아닙니다. 아래에서 사용으로 켠 다음 \"저장 및 적용\"을 누르세요."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:284
+msgid ""
+"The gateway lets the OpenIoTHub app reach devices and services in this "
+"network from anywhere. Scan the QR code with the app to add this gateway, "
+"then add hosts and ports in the app."
+msgstr "게이트웨이가 있으면 OpenIoTHub 앱이 어디서나 이 네트워크의 장치와 서비스에 도달할 수 있습니다. 앱으로 QR 코드를 스캔해 이 게이트웨이를 추가한 다음, 앱에서 호스트와 포트를 추가하세요."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:323
+msgid "The log is written to the system log."
+msgstr "로그는 시스템 로그에 기록됩니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:197
+msgid ""
+"This deletes the identity and login of this gateway and requests a new one. "
+"The gateway disappears from the account it was added to and must be added "
+"again with the new QR code."
+msgstr "이 게이트웨이의 신원과 로그인을 지우고 새로 요청합니다. 추가되어 있던 계정에서는 사라지고, 새 QR 코드로 다시 추가해야 합니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:269
+msgid "Time"
+msgstr "시간"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:270
+msgid "Type"
+msgstr "유형"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:37
+msgid "UDP forwarding"
+msgstr "UDP 전달"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:247
+msgid "Uptime"
+msgstr "가동 시간"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:244
+msgid "Version"
+msgstr "버전"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:46
+msgid "Virtual network (tap)"
+msgstr "가상 네트워크(tap)"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:47
+msgid "Virtual network (tun)"
+msgstr "가상 네트워크(tun)"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:154
+msgid "Waiting for the gateway to start…"
+msgstr "게이트웨이가 시작되기를 기다리는 중…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:326
+msgid "Warning"
+msgstr "경고"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:39
+msgid "WebSocket forwarding"
+msgstr "WebSocket 전달"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:265
+msgid ""
+"What the app recently asked this gateway to reach. Kept in memory only, "
+"cleared when the gateway restarts."
+msgstr "앱이 최근에 이 게이트웨이에 도달하라고 요청한 내용입니다. 메모리에만 두며, 게이트웨이를 다시 시작하면 지워집니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:40
+msgid "mDNS device discovery"
+msgstr "mDNS 장치 검색"
+

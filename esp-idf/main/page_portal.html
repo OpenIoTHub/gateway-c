@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Set up the OpenIoTHub gateway</title>
+<style>
+body{font-family:sans-serif;max-width:420px;margin:24px auto;padding:0 16px}
+h2{text-align:center}
+.bar{text-align:right;font-size:.9em}
+.bar label{margin-right:6px}
+.bar select{width:auto}
+select,input,textarea,button{width:100%;box-sizing:border-box;font-size:1.05em;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #bbb}
+button{background:#07c160;color:#fff;border:0}
+#wps{display:none;background:#1677ff}
+#st,#how{color:#444;line-height:1.45}
+small{color:#888}
+</style>
+</head>
+<body>
+<div class="bar"><label id="lang-label" for="lang">Language</label><select id="lang"></select></div>
+<h2 id="title">Set up the OpenIoTHub gateway</h2>
+<div id="how">Checking which setup methods this chip supports…</div>
+<div id="st">Scanning 2.4 GHz Wi-Fi…</div>
+<select id="ssid"></select>
+<input id="manual" placeholder="Or type the Wi-Fi name">
+<input id="pass" type="password" placeholder="Wi-Fi password (leave empty for an open network)">
+<textarea id="token" rows="3" placeholder="Gateway token (optional; you can also enter it on the admin page after the device is online)"></textarea>
+<button id="btn-save" onclick="save()">Save and connect</button>
+<button id="wps" onclick="wps()">Use the router's WPS</button>
+<small id="gid"></small>
+<div id="band"></div>
+<script>
+var BOOT = __BOOT_JSON__;
+/*__I18N__*/
+var methods = [];
+var apName = "";
+var scanDone = false;
+function L(key) { return OIH_WEB.text(key); }
+function F(key, vars) { return OIH_WEB.fmt(key, vars); }
+function apply() {
+  document.documentElement.lang = OIH_WEB.htmlLang();
+  document.title = L("docTitlePortal");
+  document.getElementById("lang-label").textContent = L("langLabel");
+  document.getElementById("title").textContent = L("portalTitle");
+  document.getElementById("manual").placeholder = L("portalManual");
+  document.getElementById("pass").placeholder = L("portalPass");
+  document.getElementById("token").placeholder = L("portalToken");
+  document.getElementById("btn-save").textContent = L("portalSave");
+  document.getElementById("wps").textContent = L("portalWps");
+  document.getElementById("gid").textContent = F("portalId", { id: BOOT.uuid });
+  if (methods.length || apName) renderHow();
+  else document.getElementById("how").textContent = L("portalHow");
+  if (!scanDone) document.getElementById("st").textContent = L("portalScan");
+}
+function renderHow() {
+  var how = document.getElementById("how");
+  var lines = [];
+  function has(name) {
+    var i;
+    for (i = 0; i < methods.length; i++) if (methods[i] === name) return true;
+    return false;
+  }
+  while (how.firstChild) how.removeChild(how.firstChild);
+  if (has("softap")) lines.push(F("stepAp", { ap: apName }));
+  if (has("airkiss")) lines.push(L("stepAirkiss"));
+  if (has("wps")) {
+    lines.push(L("stepWps"));
+    document.getElementById("wps").style.display = "block";
+  }
+  if (has("ble")) lines.push(F("stepBle", { ap: apName }));
+  lines.forEach(function (line, i) {
+    if (i) how.appendChild(document.createElement("br"));
+    how.appendChild(document.createTextNode(line));
+  });
+}
+function wps() {
+  var S = document.getElementById("st");
+  S.textContent = L("wpsWait");
+  fetch("/wps", { method: "POST", body: "1" }).then(function (r) {
+    return r.text().then(function (t) { return { ok: r.ok, t: t }; });
+  }).then(function (x) {
+    if (!x.ok) S.textContent = OIH_WEB.tr(x.t);
+  }).catch(function () { S.textContent = L("wpsReqFail"); });
+}
+function save() {
+  var S = document.getElementById("st");
+  var ssid = document.getElementById("manual").value || document.getElementById("ssid").value;
+  if (!ssid) { alert(L("needSsid")); return; }
+  S.textContent = L("saving");
+  fetch("/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ssid: ssid,
+      pass: document.getElementById("pass").value,
+      token: document.getElementById("token").value.trim()
+    })
+  }).then(function (r) {
+    return r.text().then(function (t) { return { ok: r.ok, t: t }; });
+  }).then(function (x) {
+    var h, p;
+    if (!x.ok) { S.textContent = F("saveFail", { err: OIH_WEB.tr(x.t) }); return; }
+    h = document.createElement("h2");
+    h.textContent = F("savedTitle", { ssid: ssid });
+    p = document.createElement("p");
+    p.textContent = F("savedBody", { host: BOOT.host, port: String(BOOT.port) });
+    document.body.textContent = "";
+    document.body.appendChild(h);
+    document.body.appendChild(p);
+  }).catch(function () { S.textContent = F("saveFail", { err: "" }); });
+}
+OIH_WEB.bind(document.getElementById("lang"), apply);
+apply();
+fetch("/info").then(function (r) { return r.json(); }).then(function (info) {
+  methods = info.methods || [];
+  apName = info.ap || "";
+  renderHow();
+  document.getElementById("band").textContent = info.band ? F("portalRadio", { band: info.band }) : "";
+}).catch(function () {});
+fetch("/scan").then(function (r) { return r.json(); }).then(function (list) {
+  var s = document.getElementById("ssid");
+  var S = document.getElementById("st");
+  scanDone = true;
+  list.forEach(function (a) {
+    var o = document.createElement("option");
+    o.value = a.ssid;
+    o.textContent = a.ssid + " · " + a.rssi + "dBm · " + (a.band || "") + (a.auth ? "" : " · " + L("openNet"));
+    s.appendChild(o);
+  });
+  S.textContent = list.length ? L("scanChoose") : L("portalScanNone");
+}).catch(function () { scanDone = true; document.getElementById("st").textContent = L("portalScanFail"); });
+</script>
+</body>
+</html>

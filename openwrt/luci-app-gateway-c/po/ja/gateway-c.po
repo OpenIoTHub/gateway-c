@@ -1,0 +1,308 @@
+msgid ""
+msgstr ""
+"Language: ja\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:305
+msgid "Accept direct IPv6 connections"
+msgstr "IPv6 直接接続を受け入れる"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:263
+msgid "Access log"
+msgstr "アクセスログ"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:313
+msgid "Built-in page port"
+msgstr "内蔵ページのポート"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:199
+msgid "Cancel"
+msgstr "キャンセル"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:238
+msgid "Collecting data…"
+msgstr "データを集めています…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:123
+msgid "Connected"
+msgstr "接続済み"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:123
+msgid "Connecting…"
+msgstr "接続しています…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:273
+msgid "Count"
+msgstr "回数"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:324
+msgid "Debug"
+msgstr "デバッグ"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:298
+msgid "Disabled features"
+msgstr "無効にする機能"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:294
+msgid "Enable"
+msgstr "有効"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:327
+msgid "Error"
+msgstr "エラー"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:178
+msgid "Failed"
+msgstr "失敗"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:248
+msgid "Features"
+msgstr "機能"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:299
+msgid ""
+"Features the gateway refuses to provide. Leave empty to provide everything."
+msgstr "ゲートウェイが提供しない機能。空ならすべて提供します。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:245
+msgid "Gateway ID"
+msgstr "ゲートウェイ ID"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:147
+msgid "Get the app"
+msgstr "アプリを入手"
+
+#: root/usr/share/rpcd/acl.d/luci-app-gateway-c.json:3
+msgid "Grant access to the OpenIoTHub gateway"
+msgstr "OpenIoTHub ゲートウェイへのアクセスを許可"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:45
+msgid "IPv6 address report"
+msgstr "IPv6 アドレスの報告"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:325
+msgid "Info"
+msgstr "情報"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:306
+msgid ""
+"Lets the app connect straight to this gateway over IPv6. This entry has no "
+"authentication: anyone who can reach the port can use the gateway. The "
+"firewall must allow the port as well."
+msgstr "アプリが IPv6 でこのゲートウェイに直接接続できるようにします。この入口に認証はありません。ポートに到達できる人は誰でもゲートウェイを使えます。ファイアウォールでもそのポートを許可してください。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:317
+msgid "Local discovery port"
+msgstr "ローカル検出ポート"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:322
+msgid "Log level"
+msgstr "ログレベル"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:43
+msgid "Multicast UDP"
+msgstr "マルチキャスト UDP"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:276
+msgid "No access yet."
+msgstr "アクセスはまだありません。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:122
+msgid "Not registered yet"
+msgstr "まだ登録されていません"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:120
+msgid "Not running"
+msgstr "停止中"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:178
+msgid "OK"
+msgstr "成功"
+
+#: root/usr/share/luci/menu.d/luci-app-gateway-c.json:3
+msgid "OpenIoTHub"
+msgstr "OpenIoTHub"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:283
+msgid "OpenIoTHub Gateway"
+msgstr "OpenIoTHub ゲートウェイ"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:44
+msgid "Peer-to-peer connections"
+msgstr "P2P 接続"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:41
+msgid "Port scan"
+msgstr "ポートスキャン"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:233
+msgid "QR code to add this gateway"
+msgstr "このゲートウェイを追加する QR コード"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:48
+msgid "Remote desktop detection"
+msgstr "リモートデスクトップの検出"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:214
+msgid "Reset"
+msgstr "リセット"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:211
+msgid "Reset failed: %s"
+msgstr "リセットに失敗しました: %s"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:196
+#: htdocs/luci-static/resources/view/gateway-c.js:254
+msgid "Reset gateway identity"
+msgstr "ゲートウェイの識別情報をリセット"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:272
+msgid "Result"
+msgstr "結果"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:120
+msgid "Running"
+msgstr "稼働中"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:35
+msgid "SSH terminal"
+msgstr "SSH ターミナル"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:144
+msgid ""
+"Scan this QR code with the OpenIoTHub app to add this gateway to your "
+"account."
+msgstr "OpenIoTHub アプリでこの QR コードを読み取り、このゲートウェイをアカウントに追加します。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:36
+msgid "Serial ports"
+msgstr "シリアルポート"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:309
+msgid "Serve the built-in page to the network"
+msgstr "内蔵ページをネットワークに公開する"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:246
+msgid "Server"
+msgstr "サーバー"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:243
+msgid "Server connection"
+msgstr "サーバー接続"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:242
+msgid "Service"
+msgstr "サービス"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:291
+msgid "Settings"
+msgstr "設定"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:228
+msgid "Status"
+msgstr "状態"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:42
+msgid "System status"
+msgstr "システム状態"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:38
+msgid "TLS forwarding"
+msgstr "TLS 転送"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:271
+msgid "Target"
+msgstr "対象"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:318
+msgid ""
+"The app uses this port to find and add this gateway inside the local network."
+msgstr "アプリはこのポートで、ローカルネットワーク内のこのゲートウェイを見つけて追加します。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:310
+msgid ""
+"The gateway has its own page with the QR code and the access log. It has no "
+"login. When off, it only listens on this device and is shown here."
+msgstr "ゲートウェイには QR コードとアクセスログのページがあります。ログインはありません。オフのときはこの機器だけで待ち受け、内容はここに表示されます。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:155
+msgid ""
+"The gateway is asking the server for an identity. This needs Internet "
+"access; the QR code appears here as soon as it succeeds."
+msgstr "ゲートウェイはサーバーに識別情報を要求しています。インターネットが必要です。成功すると QR コードがここに出ます。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:153
+msgid ""
+"The gateway is not running. Enable it below, then press \"Save & Apply\"."
+msgstr "ゲートウェイは停止しています。下で有効にしてから「保存して適用」を押してください。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:284
+msgid ""
+"The gateway lets the OpenIoTHub app reach devices and services in this "
+"network from anywhere. Scan the QR code with the app to add this gateway, "
+"then add hosts and ports in the app."
+msgstr "ゲートウェイがあると、OpenIoTHub アプリはどこからでもこのネットワークの機器とサービスに到達できます。アプリで QR コードを読み取ってこのゲートウェイを追加し、アプリでホストとポートを追加します。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:323
+msgid "The log is written to the system log."
+msgstr "ログはシステムログに書かれます。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:197
+msgid ""
+"This deletes the identity and login of this gateway and requests a new one. "
+"The gateway disappears from the account it was added to and must be added "
+"again with the new QR code."
+msgstr "このゲートウェイの識別情報とログインを削除し、新しく要求します。追加されていたアカウントからは消え、新しい QR コードで追加し直す必要があります。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:269
+msgid "Time"
+msgstr "時刻"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:270
+msgid "Type"
+msgstr "種類"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:37
+msgid "UDP forwarding"
+msgstr "UDP 転送"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:247
+msgid "Uptime"
+msgstr "稼働時間"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:244
+msgid "Version"
+msgstr "バージョン"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:46
+msgid "Virtual network (tap)"
+msgstr "仮想ネットワーク（tap）"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:47
+msgid "Virtual network (tun)"
+msgstr "仮想ネットワーク（tun）"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:154
+msgid "Waiting for the gateway to start…"
+msgstr "ゲートウェイの起動を待っています…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:326
+msgid "Warning"
+msgstr "警告"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:39
+msgid "WebSocket forwarding"
+msgstr "WebSocket 転送"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:265
+msgid ""
+"What the app recently asked this gateway to reach. Kept in memory only, "
+"cleared when the gateway restarts."
+msgstr "アプリが最近このゲートウェイに到達するよう頼んだ内容です。メモリだけに保持し、ゲートウェイを再起動すると消えます。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:40
+msgid "mDNS device discovery"
+msgstr "mDNS デバイス検出"
+

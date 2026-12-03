@@ -15,10 +15,12 @@ idf_component_register(
         "prov_ble.c"
         "prov_ble_proto.c"
         "web_ui.c"
+        "web_i18n.c"
         "mdns_svc.c"
         "factory_reset.c"
         "qemu_diag.c"
     INCLUDE_DIRS "."
+    EMBED_TXTFILES "web_i18n.js" "page_index.html" "page_ota.html" "page_portal.html"
     PRIV_REQUIRES
         oih_gateway
         nvs_flash esp_netif esp_event esp_wifi esp_eth esp_timer esp_system

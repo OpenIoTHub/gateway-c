@@ -74,7 +74,7 @@ make package/luci-app-gateway-c/compile V=s
 - **`PKG_MIRROR_HASH`** 现在是 `skip`，自己的 feed 可以用，官方不接受。定下提交后在 OpenWrt 树里运行
   `make package/gateway-c/check FIXUP=1` 生成。
 - 每次发版更新 `PKG_VERSION` / `PKG_SOURCE_VERSION`（与 `include/oih/oih_config.h` 的 `OIH_GATEWAY_VERSION` 一致）。
-- 翻译：`po/templates/gateway-c.pot` 由 luci 仓库的 `build/i18n-scan.pl` 生成，附带一份 `zh_Hans`。
+- 翻译：`po/templates/gateway-c.pot` 由 luci 仓库的 `build/i18n-scan.pl` 生成。英语是原文，另外附带简体中文、繁体中文、日语、韩语；LuCI 跟随系统语言，没有对应翻译时显示英语。
 
 ## 验证情况（2026-12-03）
 

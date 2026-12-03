@@ -191,7 +191,7 @@ ESP-IDF 固件由 Kconfig 给出，缺省 32 条、128 / 64 字节（约 7 KiB�
 | 扩展能力 `desktop` | ✅ | 只报告本机已在监听的 RDP / VNC 端口，数据仍走 `ConnectTCP`。ESP-IDF 固件不提供 |
 | 扩展能力 `files` | ❌ | 有意不实现 |
 | `DeleteGatewayJwt` | ✅ | 删除本地凭据、应答 `OK`、断开该服务器（Go 版为空实现） |
-| 终端二维码、内置 HTTP 页面（默认 34323） | ✅ | `/` 为页面，`/DisplayQrHandler` 返回 SVG |
+| 终端二维码、内置 HTTP 页面（默认 34323） | ✅ | `/` 为页面，`/DisplayQrHandler` 返回 SVG。页面跟随浏览器语言（英、简体中文、繁体中文、日、韩），对不上显示英文 |
 | 运行状态 `/api/status[?qr=1]` | ✅ | gateway-c 特有，供管理界面（LuCI）用，见「运行状态接口」 |
 | 访问日志（`/api/access-log` 与页面上的表格） | ✅ | 内存里的定长环形缓冲，见「访问日志」 |
 | 本地 gRPC `GatewayLoginManager`（55443） | ✅ | h2c、一元调用；不提供 gRPC reflection。端口见 `--grpc-port` |
