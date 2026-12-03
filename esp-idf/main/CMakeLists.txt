@@ -13,6 +13,7 @@ idf_component_register(
         "prov_boot.c"
         "prov_env.c"
         "prov_ble.c"
+        "prov_ble_proto.c"
         "web_ui.c"
         "mdns_svc.c"
         "factory_reset.c"

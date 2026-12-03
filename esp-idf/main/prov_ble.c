@@ -53,9 +53,12 @@ void prov_ble_release_unused(void)
 #include "services/gatt/ble_svc_gatt.h"
 
 #include "app_config.h"
+#include "oih/oih_config.h"
+#include "oih/oih_util.h"
+#include "prov_ble_proto.h"
 #include "prov_env.h"
 
-/* UUID 文本见 prov_env.h。NimBLE 按小端存放 128 位 UUID。 */
+/* UUID 文本见 prov_env.h，各特征的内容见 prov_ble_proto.h。NimBLE 按小端存放 128 位 UUID。 */
 static const ble_uuid128_t s_svc_uuid = BLE_UUID128_INIT(
     0x01, 0x0c, 0xd1, 0x89, 0x83, 0x8e, 0x59, 0xa2, 0x91, 0x4f, 0xa3, 0xb5, 0x01, 0x48, 0x49, 0x4f);
 static const ble_uuid128_t s_cred_uuid = BLE_UUID128_INIT(
@@ -63,7 +66,20 @@ static const ble_uuid128_t s_cred_uuid = BLE_UUID128_INIT(
 static const ble_uuid128_t s_stat_uuid = BLE_UUID128_INIT(
     0x01, 0x0c, 0xd1, 0x89, 0x83, 0x8e, 0x59, 0xa2, 0x91, 0x4f, 0xa3, 0xb5, 0x03, 0x48, 0x49, 0x4f);
 
+static const ble_uuid128_t s_info_uuid = BLE_UUID128_INIT(
+    0x01, 0x0c, 0xd1, 0x89, 0x83, 0x8e, 0x59, 0xa2, 0x91, 0x4f, 0xa3, 0xb5, 0x04, 0x48, 0x49, 0x4f);
+static const ble_uuid128_t s_scan_uuid = BLE_UUID128_INIT(
+    0x01, 0x0c, 0xd1, 0x89, 0x83, 0x8e, 0x59, 0xa2, 0x91, 0x4f, 0xa3, 0xb5, 0x05, 0x48, 0x49, 0x4f);
+
+/* 分片重组的缓冲：一条 JSON 最长是 token 加上名称、密码和键名 */
+#define FRAME_BUF_CAP (OIH_STORE_TOKEN_CAP + 256)
+
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static prov_frames_t s_frames; /* 只在 NimBLE 主机任务里读写 */
+static char s_info[PROV_BLE_VALUE_MAX + 1];
+static char s_scan[PROV_BLE_VALUE_MAX + 1];
+static volatile int s_scan_req;
+static int s_scanning;
 static char s_name[32];
 static char s_ssid[33];
 static char s_pass[65];
@@ -110,71 +126,120 @@ int prov_ble_take(char ssid[33], char pass[65], char *token, size_t token_cap)
 
 static int on_cred_write(struct os_mbuf *om)
 {
-    char *json;
-    cJSON *o;
-    const cJSON *ssid, *pass, *token;
+    char ssid[33], pass[65];
+    uint8_t *data;
+    const char *err = NULL;
     uint16_t len = 0;
     uint16_t om_len = OS_MBUF_PKTLEN(om);
-    const char *err = NULL;
+    int rc;
 
     if (om_len == 0 || om_len > 1000) {
-        prov_ble_set_status("JSON 需在 1~1000 字节");
+        prov_ble_set_status("每次写入需在 1~1000 字节");
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
-    json = (char *)malloc((size_t)om_len + 1);
-    if (!json || ble_hs_mbuf_to_flat(om, json, om_len, &len) != 0) {
-        free(json);
+    data = (uint8_t *)malloc(om_len);
+    if (!data || ble_hs_mbuf_to_flat(om, data, om_len, &len) != 0) {
+        free(data);
         prov_ble_set_status("读取失败");
         return BLE_ATT_ERR_INSUFFICIENT_RES;
     }
-    json[len] = '\0';
-    o = cJSON_Parse(json);
-    free(json);
-    ssid = o ? cJSON_GetObjectItemCaseSensitive(o, "ssid") : NULL;
-    pass = o ? cJSON_GetObjectItemCaseSensitive(o, "pass") : NULL;
-    if (!cJSON_IsString(pass)) {
-        pass = o ? cJSON_GetObjectItemCaseSensitive(o, "password") : NULL;
+    rc = prov_frames_feed(&s_frames, data, len, &err);
+    free(data);
+    if (rc == 0) {
+        prov_ble_set_status("receiving");
+        return 0; /* 等后面的分片 */
     }
-    token = o ? cJSON_GetObjectItemCaseSensitive(o, "token") : NULL;
-    if (!cJSON_IsString(ssid) || ssid->valuestring[0] == '\0' || strlen(ssid->valuestring) > 32) {
-        err = "缺少 Wi-Fi 名称";
-    } else if (cJSON_IsString(pass) && pass->valuestring[0] != '\0' &&
-               (strlen(pass->valuestring) < 8 || strlen(pass->valuestring) > 64)) {
-        err = "密码需为 8~64 个字符";
-    } else if (cJSON_IsString(token) && strlen(token->valuestring) >= OIH_STORE_TOKEN_CAP) {
-        err = "token 过长";
-    }
-    if (err) {
-        cJSON_Delete(o);
-        prov_ble_set_status(err);
-        ESP_LOGW(TAG, "蓝牙配网拒绝：%s", err);
+    if (rc < 0) {
+        prov_ble_set_status(err ? err : "写入有误");
+        ESP_LOGW(TAG, "蓝牙配网拒绝：%s", err ? err : "");
         return BLE_ATT_ERR_UNLIKELY;
     }
+    /* 收齐了一条 JSON。上一条还没被配网任务取走时，不能动 s_token。 */
     taskENTER_CRITICAL(&s_mux);
     if (s_ready) {
         taskEXIT_CRITICAL(&s_mux);
-        cJSON_Delete(o);
+        prov_frames_reset(&s_frames);
         prov_ble_set_status("上一条还没处理完");
         return BLE_ATT_ERR_UNLIKELY;
     }
-    memset(s_ssid, 0, sizeof(s_ssid));
-    memset(s_pass, 0, sizeof(s_pass));
-    memcpy(s_ssid, ssid->valuestring, strlen(ssid->valuestring));
-    if (cJSON_IsString(pass)) {
-        memcpy(s_pass, pass->valuestring, strlen(pass->valuestring));
+    taskEXIT_CRITICAL(&s_mux);
+    rc = prov_cred_parse(s_frames.buf, ssid, pass, s_token, OIH_STORE_TOKEN_CAP, &err);
+    prov_frames_reset(&s_frames);
+    if (rc != 0) {
+        prov_ble_set_status(err ? err : "写入有误");
+        ESP_LOGW(TAG, "蓝牙配网拒绝：%s", err ? err : "");
+        return BLE_ATT_ERR_UNLIKELY;
     }
-    if (s_token) {
-        s_token[0] = '\0';
-        if (cJSON_IsString(token)) {
-            memcpy(s_token, token->valuestring, strlen(token->valuestring) + 1);
-        }
-    }
+    taskENTER_CRITICAL(&s_mux);
+    memcpy(s_ssid, ssid, sizeof(s_ssid));
+    memcpy(s_pass, pass, sizeof(s_pass));
     s_ready = 1;
     set_status_locked("ok");
     taskEXIT_CRITICAL(&s_mux);
-    ESP_LOGI(TAG, "蓝牙收到 Wi-Fi \"%s\"", s_ssid);
-    cJSON_Delete(o);
+    ESP_LOGI(TAG, "蓝牙收到 Wi-Fi \"%s\"%s", ssid, s_token[0] ? "（带 token）" : "");
     return 0;
+}
+
+int prov_ble_scan_take(void)
+{
+    int req;
+
+    taskENTER_CRITICAL(&s_mux);
+    req = s_scan_req;
+    s_scan_req = 0;
+    taskEXIT_CRITICAL(&s_mux);
+    return req;
+}
+
+void prov_ble_scan_set(const char *scan_array_json)
+{
+    char *tmp = (char *)malloc(sizeof(s_scan));
+
+    if (!tmp) {
+        return;
+    }
+    if (prov_scan_json(tmp, sizeof(s_scan), scan_array_json) == 0) {
+        prov_scan_state_json(tmp, sizeof(s_scan), "done");
+    }
+    taskENTER_CRITICAL(&s_mux);
+    memcpy(s_scan, tmp, sizeof(s_scan));
+    s_scanning = 0;
+    taskEXIT_CRITICAL(&s_mux);
+    free(tmp);
+}
+
+/* 手机要求扫描：交给配网任务去做（扫描要几秒，不能堵在蓝牙主机任务里） */
+static int on_scan_write(void)
+{
+    char tmp[48];
+
+    prov_scan_state_json(tmp, sizeof(tmp), "scanning");
+    taskENTER_CRITICAL(&s_mux);
+    if (!s_scanning) {
+        s_scanning = 1;
+        s_scan_req = 1;
+        strlcpy(s_scan, tmp, sizeof(s_scan));
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    return 0;
+}
+
+/* 把一段受 s_mux 保护的文本作为特征值返回 */
+static int read_text(struct os_mbuf *om, const char *src, size_t cap)
+{
+    char *tmp = (char *)malloc(cap);
+    int rc;
+
+    if (!tmp) {
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    taskENTER_CRITICAL(&s_mux);
+    memcpy(tmp, src, cap);
+    taskEXIT_CRITICAL(&s_mux);
+    tmp[cap - 1] = '\0';
+    rc = os_mbuf_append(om, tmp, strlen(tmp)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    free(tmp);
+    return rc;
 }
 
 static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
@@ -186,15 +251,18 @@ static int gatt_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
         return on_cred_write(ctxt->om);
     }
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR && ble_uuid_cmp(ctxt->chr->uuid, &s_stat_uuid.u) == 0) {
-        char tmp[sizeof(s_status)];
-
-        taskENTER_CRITICAL(&s_mux);
-        memcpy(tmp, s_status, sizeof(tmp));
-        taskEXIT_CRITICAL(&s_mux);
-        if (os_mbuf_append(ctxt->om, tmp, strlen(tmp)) != 0) {
-            return BLE_ATT_ERR_INSUFFICIENT_RES;
+        return read_text(ctxt->om, s_status, sizeof(s_status));
+    }
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR && ble_uuid_cmp(ctxt->chr->uuid, &s_info_uuid.u) == 0) {
+        return read_text(ctxt->om, s_info, sizeof(s_info));
+    }
+    if (ble_uuid_cmp(ctxt->chr->uuid, &s_scan_uuid.u) == 0) {
+        if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+            return read_text(ctxt->om, s_scan, sizeof(s_scan));
         }
-        return 0;
+        if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+            return on_scan_write();
+        }
     }
     return BLE_ATT_ERR_UNLIKELY;
 }
@@ -214,6 +282,16 @@ static const struct ble_gatt_svc_def s_svcs[] = {
                     .uuid = &s_stat_uuid.u,
                     .access_cb = gatt_access,
                     .flags = BLE_GATT_CHR_F_READ,
+                },
+                {
+                    .uuid = &s_info_uuid.u,
+                    .access_cb = gatt_access,
+                    .flags = BLE_GATT_CHR_F_READ,
+                },
+                {
+                    .uuid = &s_scan_uuid.u,
+                    .access_cb = gatt_access,
+                    .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
                 },
                 { 0 },
             },
@@ -236,6 +314,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "蓝牙已断开，继续广播");
+        prov_frames_reset(&s_frames); /* 没发完的分片作废 */
         advertise();
         break;
     case BLE_GAP_EVENT_ADV_COMPLETE:
@@ -302,7 +381,8 @@ static void on_sync(void)
         return;
     }
     advertise();
-    ESP_LOGI(TAG, "蓝牙配网已广播 \"%s\"，写 %s ，JSON {\"ssid\",\"pass\",\"token\"}", s_name, PROV_BLE_CHR_UUID_STR);
+    ESP_LOGI(TAG, "蓝牙配网已广播 \"%s\"，写 %s ，JSON {\"ssid\",\"pass\",\"token\"}（可分片）", s_name,
+             PROV_BLE_CHR_UUID_STR);
 }
 
 static void host_task(void *arg)
@@ -314,17 +394,61 @@ static void host_task(void *arg)
 
 void ble_store_config_init(void);
 
+/* 信息特征：设备是谁、重启后会不会登录服务器（登录哪一份配置与 app_gateway 开机时的选择一致） */
+static void build_info(void)
+{
+    char run_id[OIH_STORE_RUNID_CAP] = "";
+    char active[OIH_STORE_RUNID_CAP] = "";
+    char *token = (char *)malloc(OIH_STORE_TOKEN_CAP);
+    oih_token_t *claims = (oih_token_t *)calloc(1, sizeof(*claims));
+    const char *server = "";
+    int have_active = app_config_active_get(active) == 1 && active[0] != '\0';
+    int n = app_config_token_count();
+    int i, found = 0;
+
+    for (i = 0; token && claims && i < n && !found; i++) {
+        if (app_config_token_get(i, token, OIH_STORE_TOKEN_CAP, run_id) == OIH_STORE_OK &&
+            (!have_active || strcmp(run_id, active) == 0) && oih_jwt_parse(token, claims) == OIH_OK) {
+            found = 1;
+        }
+    }
+    if (!found && token && claims && have_active && n > 0 &&
+        app_config_token_get(0, token, OIH_STORE_TOKEN_CAP, run_id) == OIH_STORE_OK &&
+        oih_jwt_parse(token, claims) == OIH_OK) {
+        found = 1; /* 选中的那份不在了：开机时会改用第一份 */
+    }
+    if (found) {
+        server = claims->host;
+    } else {
+        run_id[0] = '\0';
+    }
+    if (prov_info_json(s_info, sizeof(s_info), s_name, app_config_uuid(), OIH_GATEWAY_VERSION, CONFIG_IDF_TARGET,
+                       prov_env_band(), run_id, server) == 0) {
+        strlcpy(s_info, "{\"v\":2}", sizeof(s_info));
+    }
+    free(token);
+    free(claims);
+}
+
 int prov_ble_start(const char *name)
 {
+    char *frame_buf;
     int rc;
 
     strlcpy(s_name, (name && name[0]) ? name : "OIH-Gateway", sizeof(s_name));
     if (!s_token) {
         s_token = (char *)calloc(1, OIH_STORE_TOKEN_CAP);
-        if (!s_token) {
+        frame_buf = (char *)calloc(1, FRAME_BUF_CAP);
+        if (!s_token || !frame_buf) {
+            free(s_token);
+            free(frame_buf);
+            s_token = NULL;
             return -1;
         }
+        prov_frames_init(&s_frames, frame_buf, FRAME_BUF_CAP);
     }
+    build_info();
+    prov_scan_state_json(s_scan, sizeof(s_scan), "idle");
     rc = nimble_port_init();
     if (rc != ESP_OK) {
         ESP_LOGE(TAG, "NimBLE 初始化失败：%d", rc);
@@ -381,6 +505,16 @@ int prov_ble_take(char ssid[33], char pass[65], char *token, size_t token_cap)
 void prov_ble_set_status(const char *text)
 {
     (void)text;
+}
+
+int prov_ble_scan_take(void)
+{
+    return 0;
+}
+
+void prov_ble_scan_set(const char *scan_array_json)
+{
+    (void)scan_array_json;
 }
 
 #endif /* CONFIG_OIH_APP_PROV_BLE */

@@ -13,6 +13,10 @@ int prov_ble_start(const char *name);
 int prov_ble_pending(void);
 int prov_ble_take(char ssid[33], char pass[65], char *token, size_t token_cap);
 void prov_ble_set_status(const char *text);
+/* 手机要求扫描 Wi-Fi 时返回 1（只返回一次）。调用者扫完后用 prov_ble_scan_set 交回结果。 */
+int prov_ble_scan_take(void);
+/* scan_array_json 是 net_wifi_scan_json() 的输出。 */
+void prov_ble_scan_set(const char *scan_array_json);
 /* 本次开机不用蓝牙时释放控制器内存。配网路径不要调用。 */
 void prov_ble_release_unused(void);
 

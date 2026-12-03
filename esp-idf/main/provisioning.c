@@ -104,11 +104,17 @@ static int finish(const char *ssid, const char *pass, const char *token, const c
         return -1;
     }
     if (token && token[0] != '\0') {
-        rc = app_config_token_put(token, NULL, NULL);
+        char run_id[OIH_STORE_RUNID_CAP] = "";
+
+        rc = app_config_token_put(token, run_id, NULL);
         if (rc != OIH_STORE_OK) {
             xSemaphoreGive(s_commit);
             *err = rc == OIH_STORE_ERR_INVALID ? "网关 token 无法解析" : "保存 token 失败";
             return -1;
+        }
+        /* 配网时给的 token 就是要用的那一份：设备里原来选中了别的配置也改登这一份 */
+        if (run_id[0] != '\0' && app_config_active_set(run_id) != OIH_STORE_OK) {
+            ESP_LOGW(TAG, "没能把 %s 设为当前配置", run_id);
         }
     }
     rc = app_config_set_wifi(ssid, pass ? pass : "");
@@ -277,7 +283,7 @@ static const char k_portal_html[] =
     "if(has('softap'))h.push('1. 手机连上热点「'+i.ap+'」，在本页选择 Wi-Fi。列表只含 2.4GHz，5GHz 请手动输入名称。');"
     "if(has('airkiss'))h.push('2. 手机先连目标 2.4GHz Wi-Fi，用云亿连或 OpenIoTHub 的「设备配网」（AirKiss），或用 ESP-Touch。5GHz 请用本页。');"
     "if(has('wps')){h.push('3. 点下方按钮，再按路由器的 WPS 键。');document.getElementById('wps').style.display='block'}"
-    "if(has('ble'))h.push('4. 蓝牙连接「'+i.ap+'」，向特征 '+i.ble_chr+' 写入 JSON：{\"ssid\":\"名称\",\"pass\":\"密码\"}，token 可选。');"
+    "if(has('ble'))h.push('4. 在云亿连或 OpenIoTHub 里选「蓝牙配网」，找到「'+i.ap+'」。');"
     "document.getElementById('how').innerHTML=h.join('<br>');"
     "document.getElementById('band').textContent=i.band?('本机射频 '+i.band+' GHz'):''"
     "}).catch(function(){});"
@@ -685,6 +691,26 @@ static void drive(void)
         return;
     }
 #if CONFIG_OIH_APP_PROV_BLE
+    if (prov_ble_scan_take()) {
+        char *json;
+
+        /* 与配网页的 /scan 相同：扫描期间停掉 SmartConfig，不离开热点信道太久 */
+        radio_lock();
+#if CONFIG_OIH_APP_PROV_SMARTCONFIG
+        s_hold_sc = 1;
+#endif
+        sc_stop_locked();
+        radio_unlock();
+        json = net_wifi_scan_json(20, 1);
+        radio_lock();
+#if CONFIG_OIH_APP_PROV_SMARTCONFIG
+        s_hold_sc = 0;
+#endif
+        sc_start_locked();
+        radio_unlock();
+        prov_ble_scan_set(json ? json : "[]");
+        free(json);
+    }
     if (prov_ble_pending()) {
         char ssid[33], pass[65];
         char *token = (char *)malloc(OIH_STORE_TOKEN_CAP);

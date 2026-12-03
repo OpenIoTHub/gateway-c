@@ -28,7 +28,7 @@ QEMU 测试用 `tools/qemu-e2e.sh`。它在芯片 defaults 之后叠上 `sdkconf
 | AirKiss | `OIH_APP_PROV_SMARTCONFIG`（缺省开） | 手机先连目标 **2.4 GHz** Wi-Fi，用云亿连或 OpenIoTHub 的「设备配网」 |
 | ESP-Touch | 同上，和 AirKiss 一起听 | 乐鑫 ESP-Touch |
 | WPS | `OIH_APP_PROV_WPS`（缺省开） | 先点配网页上的按钮，再按路由器的 WPS 键 |
-| 蓝牙 | NimBLE，见 `sdkconfig.defaults.ble` | 连接与热点同名的设备，向特征 `4f494802-b5a3-4f91-a259-8e8389d10c01` 写入 `{"ssid","pass","token"}`。服务 UUID 是 `4f494801-b5a3-4f91-a259-8e8389d10c01` |
+| 蓝牙 | NimBLE，见 `sdkconfig.defaults.ble` | 云亿连应用的「添加网关 → 蓝牙配网」；约定见下文 |
 
 ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，连上路由器后的管理页扫描能看到 5 GHz。配网热点上有手机时只扫 2.4 GHz，并在每个信道之间回到热点信道，否则全频段扫描会让热点从手机上消失；5 GHz 的名称在配网页里手动输入。有手机连着热点时会暂停 AirKiss / ESP-Touch，手机离开后再听。这两种一键配网仍然只能收 2.4 GHz 上的广播。
 
@@ -36,7 +36,20 @@ ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，连上路由器后
 
 按键缺省是开发板的 BOOT。按住 2 秒松开进入配网，已保存的 Wi-Fi 和 token 都还在，断电再开机会继续连原来的网络。按住 5 秒恢复出厂。连不上已保存的 Wi-Fi 时会自己进入配网，缺省 300 秒内没人提交就重启再试。
 
-蓝牙只在配网阶段初始化。进入正常联网之前调用 `esp_bt_mem_release()`，把控制器占用的内存还给网关。配网用的静态缓冲仍然留在固件里，大约两三千字节。
+蓝牙只在配网阶段初始化。进入正常联网之前调用 `esp_bt_mem_release()`，把控制器占用的内存还给网关。配网用的静态缓冲仍然留在固件里，大约三四千字节；分片重组和 token 的缓冲在堆上。
+
+### 蓝牙配网的约定
+
+设备名与配网热点同名（`OIH-Gateway-XXXX`），广播里带服务 UUID `4f494801-b5a3-4f91-a259-8e8389d10c01`。服务下四个特征，UUID 只有第四个字节不同（报文逻辑在 `main/prov_ble_proto.c`，主机上由 `tests/test_prov_ble.c` 测）：
+
+| 特征 | 读写 | 内容 |
+| --- | --- | --- |
+| `…4802…` 凭据 | 写 | JSON `{"ssid","pass","token"}`，`pass`、`token` 可省略。带 token 时超过 ATT 属性的 512 字节上限，要分片：每次写入的第一个字节是标志（bit0 第一片，bit1 最后一片），后面是 JSON 的一段。第一个字节大于 3 的写入按整条 JSON 处理（旧约定） |
+| `…4803…` 状态 | 读 | `idle`、`receiving`（分片没收完）、`ok`（已收下，约 1.5 秒后重启），或一句失败原因 |
+| `…4804…` 信息 | 读 | `{"v":2,"name","uuid","fw","target","band","run_id","server","frames":true,"scan":true}`。`run_id` / `server` 是已保存、联网后会登录的那份配置，没有则为空串：应用据此决定是新建连接还是按 RunId 添加 |
+| `…4805…` Wi-Fi 列表 | 读写 | 写任意内容开始扫描；读得到 `{"state":"idle|scanning|done","aps":[{"s":名称,"r":信号,"o":是否开放}]}`，按信号从强到弱，放不下 500 字节的从末尾丢掉 |
+
+网关收下凭据后不验证 Wi-Fi 密码就重启。密码不对时连不上，`OIH_APP_WIFI_FALLBACK_SEC`（缺省 120 秒）后回到配网模式。随凭据写入的 token 会成为当前使用的配置。旧固件只有前两个特征，也不认分片：应用对它只写 Wi-Fi，联网后再经局域网添加。
 
 ESP32、S2、S3、C5、C61、P4 的构建会打开外置 PSRAM（`sdkconfig.defaults.psram`）。板上有颗粒时，大于 4 KB 的分配优先放进 PSRAM：每条流转发缓冲提到 64 KB（4 MB 及以上提到 128 KB），数据泵提到 16 KB 或 32 KB，单流吞吐不再被 4 KB 窗口卡住。没有颗粒时照常启动，缓冲保持原来的省内存配置。S3 默认按四线初始化，八线颗粒会初始化失败并退回片内内存。C3 和 C6 的 ESP-IDF 没有外置 PSRAM 驱动。
 
