@@ -209,6 +209,9 @@ int app_gateway_start(void)
 #else
     cfg.enable_p2p = false;
 #endif
+#ifdef CONFIG_OIH_DISABLED_CAPABILITIES
+    cfg.disabled_caps = CONFIG_OIH_DISABLED_CAPABILITIES; /* 固件没有 yaml 配置：编译期裁剪能力清单 */
+#endif
     cfg.on_delete_token = on_delete_token;
     s_gw = oih_gateway_new(&cfg);
     if (!s_gw) {

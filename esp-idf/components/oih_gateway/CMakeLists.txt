@@ -131,3 +131,18 @@ endif()
 if(CONFIG_OIH_MDNS_RESPONDER)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_ENABLE_MDNS_RESPONDER=1)
 endif()
+# 被 Kconfig 裁掉、由替身顶替的能力：告诉核心不要把它们列进 GetGatewayInfo 的能力清单（PROTOCOL §6.1），
+# 对应的请求按"不认识"处理。固件不定义 OIH_ENABLE_SSH / OIH_ENABLE_TUNTAP / OIH_ENABLE_DESKTOP，
+# 所以 ssh、tap、tun、desktop 始终不提供；files 核心没有实现。
+if(NOT CONFIG_OIH_WS)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_DISABLE_WS=1)
+endif()
+if(NOT CONFIG_OIH_P2P)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_DISABLE_P2P=1)
+endif()
+if(NOT CONFIG_OIH_MDNS_FIND AND NOT CONFIG_OIH_MDNS_RESPONDER)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_DISABLE_MDNS=1)
+endif()
+if(NOT CONFIG_OIH_SERIAL)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_DISABLE_SERIAL=1)
+endif()

@@ -120,7 +120,7 @@ void oih_sock_shutdown(oih_sock_t *s);
 /* 释放套接字（调用前须保证没有其他线程仍在使用）。 */
 void oih_sock_close(oih_sock_t *s);
 
-/* ---------------- 系统信息（GetSystemStatus 子服务） ---------------- */
+/* ---------------- 系统信息（GetSystemStatus / GetGatewayInfo 子服务） ---------------- */
 
 #define OIH_SYS_MAX_CPUS  64
 #define OIH_SYS_MAX_IOS   4
@@ -131,6 +131,7 @@ typedef struct {
     uint64_t uptime;    /* 秒 */
     uint64_t boot_time; /* unix 秒 */
     uint64_t procs;
+    char hostname[64];         /* 主机名（GetGatewayInfo 用，GetSystemStatus 不输出） */
     char os[32];               /* linux / darwin / windows … */
     char platform[64];         /* 发行版或平台名 */
     char platform_version[64];
@@ -211,7 +212,7 @@ int oih_sock_udp_join_group_on(oih_sock_t *s, const oih_addr_t *group, const oih
 int oih_sock_udp_set_multicast_if(oih_sock_t *s, const oih_addr_t *ifaddr);
 
 /* ---------------- 虚拟网卡（可选：tap / tun 子服务） ---------------- */
-/* 只有构建时定义了 OIH_ENABLE_TUNTAP=1 核心才会调用本节的函数（否则 tap / tun 请求直接关流）。 */
+/* 只有构建时定义了 OIH_ENABLE_TUNTAP=1 核心才会调用本节的函数（否则 tap / tun 请求回 Unknown service type）。 */
 
 typedef struct oih_tuntap oih_tuntap_t;
 

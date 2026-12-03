@@ -314,16 +314,15 @@ static void start_with_token(const char *token)
     add_server_and_show_qr(token);
 }
 
-static void start_with_config_file(void)
+/* 读取配置文件。在创建网关之前进行：能力的裁剪（capabilities.disabled）创建时就要定下来 */
+static bool load_config_file(void)
 {
     char err[160];
-    int i, n;
-    char **tokens;
 
     OIH_LOGI(TAG, "使用的配置文件位置： %s", g_app.config_path);
     if (gwc_load(&g_app.config, g_app.config_path, err, sizeof(err)) != 0) {
         OIH_LOGE(TAG, "解析配置文件失败: %s", err);
-        return;
+        return false;
     }
     if (strlen(g_app.config.uuid) < 35) {
         char uuid[37];
@@ -332,6 +331,16 @@ static void start_with_config_file(void)
         save_config_locked();
     }
     setup_logging(&g_app.config);
+    if (g_app.config.disabled_caps) {
+        OIH_LOGI(TAG, "配置关闭的能力: %s", g_app.config.disabled_caps);
+    }
+    return true;
+}
+
+static void start_with_config_file(void)
+{
+    int i, n;
+    char **tokens;
 
     if (g_app.config.n_tokens == 0) {
         /* 与 gateway-go 一致：没有任何凭据时向管理后端自动申请（本地服务启动之后进行，
@@ -437,12 +446,31 @@ static void register_http_service(int port)
     oih_gateway_register_service(g_app.gw, &e);
 }
 
+/* 打印本网关提供的可增减能力（即 GetGatewayInfo 能力清单里的 id，PROTOCOL §6.1） */
+static void log_capabilities(void)
+{
+    uint32_t caps = oih_gateway_capabilities(g_app.gw);
+    char line[160];
+    size_t len = 0;
+    int i;
+
+    line[0] = '\0';
+    for (i = 0; i < OIH_CAP_COUNT; i++) {
+        if ((caps & (1u << i)) && len + 16 < sizeof(line)) {
+            len += (size_t)snprintf(line + len, sizeof(line) - len, "%s%s", len ? " " : "",
+                                    oih_gateway_capability_id(i));
+        }
+    }
+    OIH_LOGI(TAG, "提供的能力: %s", line[0] ? line : "(无)");
+}
+
 static int run_gateway(const char *token)
 {
     oih_gateway_config_t cfg;
     http_server_t *http;
     login_service_t *grpc;
     advertise_t *mdns;
+    bool config_ok = false;
     int left;
 
     print_logo();
@@ -468,26 +496,31 @@ static int run_gateway(const char *token)
     }
     gwc_init_default(&g_app.config);
 
+    g_app.use_config_file = !(token && token[0]);
+    if (g_app.use_config_file) {
+        if (!file_exists(g_app.config_path)) {
+            init_config_file(g_app.config_path);
+        }
+        config_ok = load_config_file();
+    }
+
     oih_gateway_config_init(&cfg);
     cfg.version = OIH_GATEWAY_VERSION;
     cfg.on_delete_token = on_delete_token;
+    cfg.disabled_caps = g_app.config.disabled_caps; /* -t 模式没有配置文件：不裁剪 */
     g_app.gw = oih_gateway_new(&cfg);
     if (!g_app.gw) {
         fprintf(stderr, "out of memory\n");
         return 1;
     }
+    log_capabilities();
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    if (token && token[0]) {
-        g_app.use_config_file = false;
+    if (!g_app.use_config_file) {
         start_with_token(token);
-    } else {
-        g_app.use_config_file = true;
-        if (!file_exists(g_app.config_path)) {
-            init_config_file(g_app.config_path);
-        }
+    } else if (config_ok) {
         start_with_config_file();
     }
 

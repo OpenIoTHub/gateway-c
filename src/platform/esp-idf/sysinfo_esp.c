@@ -79,6 +79,9 @@ int oih_pal_sysinfo(oih_sysinfo_t *out)
     out->uptime = uptime_s;
     out->boot_time = now > 0 && (uint64_t)now > uptime_s ? (uint64_t)now - uptime_s : 0; /* 未校时为 0 */
     out->procs = (uint64_t)uxTaskGetNumberOfTasks();
+#ifdef CONFIG_LWIP_LOCAL_HOSTNAME
+    snprintf(out->hostname, sizeof(out->hostname), "%s", CONFIG_LWIP_LOCAL_HOSTNAME); /* lwIP 的缺省主机名 */
+#endif
     snprintf(out->os, sizeof(out->os), "%s", oih_pal_os());
     snprintf(out->platform, sizeof(out->platform), "%s", CONFIG_IDF_TARGET);
     snprintf(out->platform_version, sizeof(out->platform_version), "rev v%u.%u", (unsigned)(chip.revision / 100),

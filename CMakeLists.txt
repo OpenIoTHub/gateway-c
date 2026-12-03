@@ -17,6 +17,7 @@ set(OIH_WITH_SSH "AUTO" CACHE STRING "SSH 支持（ConnectSSH，libssh2 后端�
 set_property(CACHE OIH_WITH_SSH PROPERTY STRINGS AUTO ON OFF)
 option(OIH_WITH_MDNS_RESPONDER "mDNS 通告（_openiothub-gateway._tcp 响应器）" ON)
 option(OIH_WITH_GRPC "HTTP/2 + 一元 gRPC：本地 GatewayLoginManager、首次运行自动申请凭据（后者还需要 TLS）" ON)
+option(OIH_WITH_DESKTOP "扩展能力 desktop：GetGatewayInfo 里报告本机正在监听的远程桌面端口（3389 / 5900）" ON)
 option(OIH_BUILD_TESTS "构建单元测试" ON)
 option(OIH_STATIC "静态链接可执行文件（musl 等）" OFF)
 set(OIH_BUILD_COMMIT "" CACHE STRING "写入 --version 输出的提交号")
@@ -63,6 +64,10 @@ set(OIH_CORE_SOURCES
 list(APPEND OIH_CORE_SOURCES src/core/oih_ipv6.c)
 # 特性宏（OIH_ENABLE_*）：未定义时对应的源文件编译为空，核心不引用相关的平台接口
 set(OIH_FEATURE_DEFINITIONS "")
+# 远程桌面端口探测只用到 PAL 的 TCP 连接，没有单独的源文件
+if(OIH_WITH_DESKTOP)
+    list(APPEND OIH_FEATURE_DEFINITIONS OIH_ENABLE_DESKTOP=1)
+endif()
 # mDNS 响应器：需要平台实现 oih_pal.h"网络接口"一节（netif_*.c）
 if(OIH_WITH_MDNS_RESPONDER)
     list(APPEND OIH_CORE_SOURCES src/core/oih_mdns_responder.c)
@@ -105,7 +110,7 @@ if(OIH_WITH_MDNS_RESPONDER)
         list(APPEND OIH_PLATFORM_SOURCES src/platform/posix/netif_posix.c)
     endif()
 endif()
-# tap / tun 子服务：目前只有 Linux / Android（/dev/net/tun）的实现；其他平台收到请求直接关流
+# tap / tun 子服务：目前只有 Linux / Android（/dev/net/tun）的实现；其他平台不提供这两项能力
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
     list(APPEND OIH_PLATFORM_SOURCES src/platform/posix/tuntap_posix.c)
     list(APPEND OIH_FEATURE_DEFINITIONS OIH_ENABLE_TUNTAP=1)

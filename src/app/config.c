@@ -53,6 +53,43 @@ static bool ieq(const char *a, const char *b)
     return *a == *b;
 }
 
+/* 可增长的字符串缓冲；内存不足时置 failed，之后的写入都被忽略 */
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+    bool failed;
+} strbuf_t;
+
+static void sb_put(strbuf_t *b, const char *s, size_t n)
+{
+    if (b->failed) {
+        return;
+    }
+    if (b->len + n + 1 > b->cap) {
+        size_t ncap = b->cap ? b->cap * 2 : 256;
+        char *nb;
+        while (ncap < b->len + n + 1) {
+            ncap *= 2;
+        }
+        nb = (char *)realloc(b->buf, ncap);
+        if (!nb) {
+            b->failed = true;
+            return;
+        }
+        b->buf = nb;
+        b->cap = ncap;
+    }
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
+}
+
+static void sb_puts(strbuf_t *b, const char *s)
+{
+    sb_put(b, s, strlen(s));
+}
+
 /* ---------------- 配置对象 ---------------- */
 
 void gwc_init_default(gwc_config_t *c)
@@ -75,9 +112,13 @@ void gwc_free(gwc_config_t *c)
     }
     free(c->tokens);
     free(c->log_file);
+    free(c->capabilities_raw);
+    free(c->disabled_caps);
     c->tokens = NULL;
     c->n_tokens = 0;
     c->log_file = NULL;
+    c->capabilities_raw = NULL;
+    c->disabled_caps = NULL;
 }
 
 int gwc_set_token(gwc_config_t *c, const char *run_id, const char *token)
@@ -473,6 +514,288 @@ static int parse_flow_map(gwc_config_t *c, const char *section, const char *p)
     return (*p == '\0' || *p == '#') ? 0 : -1;
 }
 
+/* ---------------- capabilities 小节（PROTOCOL §13） ----------------
+ *
+ * 这一节的原文整段保留、回写时原样输出（files 等本实现不用的子键可能属于共用这份文件的其他网关实现）；
+ * 这里只从中取出 disabled 列表。认得的写法：
+ *
+ *   capabilities:                    capabilities:              capabilities: {disabled: [ssh, tap]}
+ *       disabled: [ssh, tap, tun]        disabled:
+ *       files:                           - ssh       （条目与键同缩进或更深都可以）
+ *           root: /srv/share             - tap
+ */
+
+/* 向逗号分隔的列表追加一项 */
+static void list_add(strbuf_t *b, const char *item)
+{
+    if (item[0] == '\0') {
+        return;
+    }
+    if (b->len > 0) {
+        sb_puts(b, ",");
+    }
+    sb_puts(b, item);
+}
+
+/* 跳过一个行内的序列或映射（含嵌套）；*pp 指向开头的括号，成功后指向配对的括号之后。0 成功 */
+static int skip_flow(const char **pp)
+{
+    const char *p = *pp;
+    int depth = 0;
+    bool token_start = true; /* 引号只在一个值的开头才表示带引号的标量 */
+
+    do {
+        if (*p == '\0') {
+            return -1;
+        }
+        if (token_start && (*p == '"' || *p == '\'')) {
+            char *s = *p == '"' ? parse_double_quoted(&p) : parse_single_quoted(&p);
+            if (!s) {
+                return -1;
+            }
+            free(s);
+            token_start = false;
+            continue;
+        }
+        if (*p == '[' || *p == '{') {
+            depth++;
+            token_start = true;
+        } else if (*p == ']' || *p == '}') {
+            depth--;
+            token_start = false;
+        } else if (*p == ',' || (*p == ':' && (p[1] == ' ' || p[1] == '\t'))) {
+            token_start = true;
+        } else if (*p != ' ' && *p != '\t') {
+            token_start = false;
+        }
+        p++;
+    } while (depth > 0);
+    *pp = p;
+    return 0;
+}
+
+/* 解析行内序列 `[a, "b"]`；*pp 指向 '['，成功后指向 ']' 之后。各项追加到 out（NULL 则只跳过）。0 成功 */
+static int parse_flow_seq(const char **pp, strbuf_t *out)
+{
+    const char *p = *pp + 1;
+
+    for (;;) {
+        char *item = NULL;
+        skip_spaces(&p);
+        if (*p == ']') {
+            break;
+        }
+        if (*p == '"' || *p == '\'') {
+            item = *p == '"' ? parse_double_quoted(&p) : parse_single_quoted(&p);
+            if (!item) {
+                return -1;
+            }
+        } else if (*p == '[' || *p == '{') {
+            if (skip_flow(&p) != 0) {
+                return -1;
+            }
+        } else {
+            const char *start = p, *end;
+            while (*p && *p != ',' && *p != ']') {
+                p++;
+            }
+            end = p;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
+                end--;
+            }
+            item = dup_n(start, (size_t)(end - start));
+            if (!item) {
+                return -1;
+            }
+        }
+        if (item) {
+            if (out) {
+                list_add(out, item);
+            }
+            free(item);
+        }
+        skip_spaces(&p);
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p != ']') {
+            return -1; /* 含跨行的序列：本子集不支持 */
+        }
+    }
+    *pp = p + 1;
+    return 0;
+}
+
+/* disabled 的值不是序列时：只接受 null（等同没有） */
+static int expect_null_scalar(const char **pp, bool flow)
+{
+    scalar_t v;
+    if (parse_scalar(pp, flow, &v) != 0) {
+        return -1;
+    }
+    if (v.text) {
+        free(v.text);
+        return -1;
+    }
+    return 0;
+}
+
+/* 行内写法 `{disabled: [..], files: {..}}`；p 指向 '{' */
+static int parse_caps_flow(const char *p, strbuf_t *out)
+{
+    p++;
+    for (;;) {
+        char *key = NULL;
+        bool is_disabled;
+        int rc;
+
+        skip_spaces(&p);
+        if (*p == '}') {
+            break;
+        }
+        if (parse_key(&p, true, &key) != 0) {
+            return -1;
+        }
+        is_disabled = strcmp(key, "disabled") == 0;
+        free(key);
+        skip_spaces(&p);
+        if (*p == '[') {
+            if (is_disabled) {
+                out->len = 0; /* 重复的键：以后者为准 */
+            }
+            rc = parse_flow_seq(&p, is_disabled ? out : NULL);
+        } else if (*p == '{') {
+            rc = is_disabled ? -1 : skip_flow(&p);
+        } else if (is_disabled) {
+            rc = expect_null_scalar(&p, true);
+        } else {
+            scalar_t v;
+            rc = parse_scalar(&p, true, &v);
+            if (rc == 0) {
+                free(v.text);
+            }
+        }
+        if (rc != 0) {
+            return -1;
+        }
+        skip_spaces(&p);
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p != '}') {
+            return -1;
+        }
+    }
+    p++;
+    skip_spaces(&p);
+    return (*p == '\0' || *p == '#') ? 0 : -1;
+}
+
+/* 从 capabilities 小节的原文里取出 disabled 列表（逗号分隔；没有则 *disabled_out 为 NULL）。
+ * 0 成功；-1 写法不支持或内存不足，*bad_line 为出错的行相对小节首行的偏移。 */
+static int parse_capabilities(const char *raw, char **disabled_out, int *bad_line)
+{
+    char *copy = dup_s(raw);
+    char *line, *next;
+    strbuf_t out;
+    int lineno = -1, rc = 0;
+    int child_indent = 0;  /* 小节直接子项的缩进（0 表示尚未见到） */
+    bool inline_value = false; /* 值写在键的同一行（行内映射或 null） */
+    bool in_seq = false;       /* 正在读 disabled 的块序列 */
+
+    memset(&out, 0, sizeof(out));
+    *disabled_out = NULL;
+    *bad_line = 0;
+    if (!copy) {
+        return -1;
+    }
+    for (line = copy; line && rc == 0; line = next) {
+        const char *p = line;
+        char *key = NULL;
+        int indent = 0;
+
+        next = strchr(line, '\n');
+        if (next) {
+            *next++ = '\0';
+        }
+        lineno++;
+        *bad_line = lineno;
+        while (*p == ' ') {
+            p++;
+            indent++;
+        }
+        if (lineno == 0) {
+            /* 键所在的行 */
+            if (parse_key(&p, false, &key) != 0) {
+                rc = -1;
+                break;
+            }
+            free(key);
+            skip_spaces(&p);
+            if (*p == '\0' || *p == '#') {
+                continue; /* 块映射，子项在后面的行 */
+            }
+            inline_value = true;
+            rc = *p == '{' ? parse_caps_flow(p, &out) : expect_null_scalar(&p, false);
+            continue;
+        }
+        if (*p == '\0' || *p == '#') {
+            continue;
+        }
+        if (inline_value) {
+            rc = -1; /* 行内的值之后不应再有缩进的内容（跨行的行内映射不支持） */
+            break;
+        }
+        if (in_seq) {
+            if (indent >= child_indent && *p == '-' && (p[1] == ' ' || p[1] == '\0')) {
+                scalar_t v;
+                p++;
+                if (parse_scalar(&p, false, &v) != 0) {
+                    rc = -1;
+                    break;
+                }
+                list_add(&out, v.text ? v.text : "");
+                free(v.text);
+                continue;
+            }
+            in_seq = false;
+        }
+        if (child_indent == 0) {
+            child_indent = indent;
+        }
+        if (indent != child_indent || parse_key(&p, false, &key) != 0) {
+            continue; /* 更深的层级（files 的子项等）与不认识的内容：不关心 */
+        }
+        if (strcmp(key, "disabled") != 0) {
+            free(key);
+            continue;
+        }
+        free(key);
+        out.len = 0; /* 重复的键：以后者为准 */
+        skip_spaces(&p);
+        if (*p == '\0' || *p == '#') {
+            in_seq = true;
+        } else if (*p == '[') {
+            rc = parse_flow_seq(&p, &out);
+            skip_spaces(&p);
+            if (rc == 0 && *p != '\0' && *p != '#') {
+                rc = -1;
+            }
+        } else {
+            rc = expect_null_scalar(&p, false);
+        }
+    }
+    free(copy);
+    if (rc != 0 || out.failed || out.len == 0) {
+        free(out.buf);
+        return (rc != 0 || out.failed) ? -1 : 0;
+    }
+    *disabled_out = out.buf;
+    return 0;
+}
+
 int gwc_parse(gwc_config_t *c, const char *text, char *err, size_t errcap)
 {
     char *copy = dup_s(text);
@@ -480,7 +803,12 @@ int gwc_parse(gwc_config_t *c, const char *text, char *err, size_t errcap)
     char *section = NULL;   /* 当前块映射的名字 */
     int section_indent = 0; /* 该块子项的缩进（0 表示尚未见到子项） */
     int lineno = 0, rc = 0;
+    strbuf_t caps, caps_pending; /* capabilities 小节的原文；尚未确定是否属于它的空行与顶格注释 */
+    bool in_caps = false, have_caps = false;
+    int caps_line = 0;
 
+    memset(&caps, 0, sizeof(caps));
+    memset(&caps_pending, 0, sizeof(caps_pending));
     if (!copy) {
         set_err(err, errcap, 0, "out of memory");
         return -1;
@@ -510,6 +838,22 @@ int gwc_parse(gwc_config_t *c, const char *text, char *err, size_t errcap)
         while (*p == ' ') {
             p++;
             indent++;
+        }
+        if (in_caps) {
+            /* capabilities 小节：缩进的行整行收下（连同夹在中间的空行与顶格注释），不在这里解析 */
+            if (*p == '\0' || (*p == '#' && indent == 0)) {
+                sb_puts(&caps_pending, "\n");
+                sb_puts(&caps_pending, line);
+                continue;
+            }
+            if (indent > 0) {
+                sb_put(&caps, caps_pending.buf ? caps_pending.buf : "", caps_pending.len);
+                caps_pending.len = 0;
+                sb_puts(&caps, "\n");
+                sb_puts(&caps, line);
+                continue;
+            }
+            in_caps = false; /* 下一个顶层键 */
         }
         if (*p == '\0' || *p == '#') {
             continue; /* 空行或注释 */
@@ -578,6 +922,17 @@ int gwc_parse(gwc_config_t *c, const char *text, char *err, size_t errcap)
             rc = -1;
             break;
         }
+        if (strcmp(key, "capabilities") == 0) {
+            /* 可选的 capabilities 小节：先收下原文，全部读完后再取 disabled（重复出现以后者为准） */
+            free(key);
+            caps.len = 0;
+            caps_pending.len = 0;
+            sb_puts(&caps, line);
+            in_caps = true;
+            have_caps = true;
+            caps_line = lineno;
+            continue;
+        }
         skip_spaces(&p);
         if (*p == '\0' || *p == '#') {
             /* 没有值：要么是 null 标量（例如模板里的 `gatewayuuid:`），要么是块映射的开头
@@ -636,48 +991,31 @@ int gwc_parse(gwc_config_t *c, const char *text, char *err, size_t errcap)
             break;
         }
     }
+    if (rc == 0 && have_caps) {
+        char *disabled = NULL;
+        int bad = 0;
+        if (caps.failed || caps_pending.failed) {
+            set_err(err, errcap, 0, "out of memory");
+            rc = -1;
+        } else if (parse_capabilities(caps.buf, &disabled, &bad) != 0) {
+            set_err(err, errcap, caps_line + bad, "unsupported syntax in 'capabilities'");
+            rc = -1;
+        } else {
+            free(c->capabilities_raw);
+            free(c->disabled_caps);
+            c->capabilities_raw = caps.buf;
+            c->disabled_caps = disabled;
+            caps.buf = NULL;
+        }
+    }
+    free(caps.buf);
+    free(caps_pending.buf);
     free(section);
     free(copy);
     return rc;
 }
 
 /* ---------------- YAML 子集：输出 ---------------- */
-
-typedef struct {
-    char *buf;
-    size_t len;
-    size_t cap;
-    bool failed;
-} strbuf_t;
-
-static void sb_put(strbuf_t *b, const char *s, size_t n)
-{
-    if (b->failed) {
-        return;
-    }
-    if (b->len + n + 1 > b->cap) {
-        size_t ncap = b->cap ? b->cap * 2 : 256;
-        char *nb;
-        while (ncap < b->len + n + 1) {
-            ncap *= 2;
-        }
-        nb = (char *)realloc(b->buf, ncap);
-        if (!nb) {
-            b->failed = true;
-            return;
-        }
-        b->buf = nb;
-        b->cap = ncap;
-    }
-    memcpy(b->buf + b->len, s, n);
-    b->len += n;
-    b->buf[b->len] = '\0';
-}
-
-static void sb_puts(strbuf_t *b, const char *s)
-{
-    sb_put(b, s, strlen(s));
-}
 
 static bool is_digit(char ch)
 {
@@ -856,6 +1194,11 @@ char *gwc_dump(const gwc_config_t *c)
             sb_puts(&b, "\n");
         }
         free(sorted);
+    }
+    if (c->capabilities_raw) {
+        /* 用户写的 capabilities 小节原样带回；文件里原本没有就不添加这个键 */
+        sb_puts(&b, c->capabilities_raw);
+        sb_puts(&b, "\n");
     }
     if (b.failed) {
         free(b.buf);

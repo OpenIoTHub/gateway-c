@@ -36,6 +36,25 @@ typedef struct {
     int n_ipv6;
 } oih_service_entry_t;
 
+/* 可增减的能力（PROTOCOL §6.1 的能力 id，位序即清单里的顺序）。ConnectTCP、Ping、CheckStatus、
+ * 子会话、工作连接、DeleteGatewayJwt 与 GetGatewayInfo 属于核心，不在其中。
+ * 扩展能力 files（§6.2）本实现不提供。 */
+#define OIH_CAP_STCP      (1u << 0)  /* ConnectSTCP */
+#define OIH_CAP_UDP       (1u << 1)  /* ConnectUDP */
+#define OIH_CAP_WS        (1u << 2)  /* ConnectWs / ConnectWss */
+#define OIH_CAP_SSH       (1u << 3)  /* ConnectSSH */
+#define OIH_CAP_SERIAL    (1u << 4)  /* ConnectSerialPort */
+#define OIH_CAP_MDNS      (1u << 5)  /* NewService{mDNSFind} */
+#define OIH_CAP_PORTSCAN  (1u << 6)  /* NewService{scanPort} */
+#define OIH_CAP_SYSSTATUS (1u << 7)  /* NewService{GetSystemStatus} */
+#define OIH_CAP_IPV6      (1u << 8)  /* NewService{GetIPv6Addr} */
+#define OIH_CAP_MULTICAST (1u << 9)  /* NewService{ListenMulticastUDP} */
+#define OIH_CAP_TAP       (1u << 10) /* NewService{tap} */
+#define OIH_CAP_TUN       (1u << 11) /* NewService{tun} */
+#define OIH_CAP_P2P       (1u << 12) /* ReqNewP2PCtrlAsServer / AsClient */
+#define OIH_CAP_DESKTOP   (1u << 13) /* 扩展能力 desktop（§6.3）：报告本机的远程桌面端口 */
+#define OIH_CAP_COUNT     14
+
 typedef struct {
     /* GatewayLogin 上报的信息；os/arch 为 NULL 时取 PAL 的值 */
     const char *version;
@@ -57,6 +76,10 @@ typedef struct {
     int scan_workers;    /* scanPort 并发数 */
     int scan_timeout_ms; /* scanPort 单端口超时 */
     bool enable_p2p;
+    /* 不提供的能力 id（PROTOCOL §13 的 capabilities.disabled），以逗号或空白分隔，如 "ssh,tap,tun"；
+     * NULL 或空串表示不裁剪，不认识的 id 忽略。只在 oih_gateway_new 时读取（不保留指针）。
+     * 被裁剪的能力不出现在 GetGatewayInfo 的清单里，收到对应的请求按"不认识"处理。 */
+    const char *disabled_caps;
 
     /* 收到 DeleteGatewayJwt 时回调（在回 models.OK 之前）：应用应从持久化配置中删除
      * 该 RunId 的 token。返回 0 表示已删除。随后核心会停止该服务器会话。 */
@@ -85,6 +108,12 @@ bool oih_gateway_logged(oih_gateway_t *gw);
 bool oih_gateway_is_online(oih_gateway_t *gw, const char *run_id);
 /* 第一个会话的 RunId 与服务器地址。0 成功。 */
 int oih_gateway_login_info(oih_gateway_t *gw, char *run_id, size_t run_id_cap, char *host, size_t host_cap);
+
+/* 本网关当前提供的能力（OIH_CAP_* 的按位或）：本构建编入的、所在平台做得了的，减去配置裁剪的。
+ * 创建之后不再变化。 */
+uint32_t oih_gateway_capabilities(oih_gateway_t *gw);
+/* 能力位对应的 id（index 为位序，0 .. OIH_CAP_COUNT-1）；越界返回 NULL。 */
+const char *oih_gateway_capability_id(int index);
 
 /* 注册一个本机服务（内容会被复制）。0 成功。 */
 int oih_gateway_register_service(oih_gateway_t *gw, const oih_service_entry_t *entry);

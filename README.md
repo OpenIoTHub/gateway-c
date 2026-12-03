@@ -39,13 +39,52 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 | `OIH_WITH_SSH` | `AUTO` | `ConnectSSH`（libssh2）。查找方式与 `OIH_WITH_TLS` 相同：本机找到就启用，交叉编译时 `AUTO` 不查找 |
 | `OIH_WITH_GRPC` | `ON` | HTTP/2（h2c）与一元 gRPC：本地 `GatewayLoginManager`，以及自动申请凭据的客户端（后者还需要 TLS） |
 | `OIH_WITH_MDNS_RESPONDER` | `ON` | 在局域网通告 `_openiothub-gateway._tcp` |
+| `OIH_WITH_DESKTOP` | `ON` | 扩展能力 `desktop`：`GetGatewayInfo` 里报告本机正在监听的远程桌面端口 |
 | `OIH_STATIC` | `OFF` | 静态链接可执行文件 |
 | `OIH_BUILD_TESTS` | `ON` | 编译单元测试（`ctest`） |
 
 关掉某一项时，对应源文件编译为空（或不加入构建），核心的其他文件不引用它依赖的平台接口。
-CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESPONDER`、`OIH_ENABLE_SSH`、
+CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESPONDER`、`OIH_ENABLE_SSH`、`OIH_ENABLE_DESKTOP`、
 `OIH_ENABLE_TUNTAP`（最后一项不由选项控制，只在 Linux / Android 上定义）。
-`tap` / `tun` 目前没有关闭用的 CMake 选项：非 Linux、非 Android 的平台不编译那段代码，收到请求直接关流。
+`tap` / `tun` 目前没有关闭用的 CMake 选项：非 Linux、非 Android 的平台不编译那段代码，
+这两项能力不提供（请求回 `Unknown service type`）；要在运行期关掉见下一节。
+
+## 网关信息与能力清单
+
+访问端用 `NewService{GetGatewayInfo}` 询问「这个网关是什么、能做什么」（[PROTOCOL §6.1](../../docs/PROTOCOL.md)）。
+应答里 `name` 为 `gateway-c`，`version` / `os` / `arch` 与登录时上报的相同，
+`capabilities` 只列出本构建编入、所在平台做得了、且没有被配置关掉的能力：
+
+| 能力 id | 何时提供 |
+| --- | --- |
+| `udp` `serial` `mdns` `portscan` `sysstatus` `multicast` `p2p` `ws` | 始终（ESP-IDF 固件按 Kconfig） |
+| `stcp` | 有 TLS 后端（`OIH_WITH_TLS`） |
+| `ssh` | 有 libssh2（`OIH_WITH_SSH`） |
+| `ipv6` | 系统有 IPv6 协议栈 |
+| `tap` `tun` | 仅 Linux / Android |
+| `desktop` | POSIX 与 Windows（`OIH_WITH_DESKTOP`）。每次应答时探测 `127.0.0.1` 的 3389（RDP）与 5900（VNC），连接超时 300 ms；一个都没有时 `endpoints` 为空数组 |
+| `files` | **不提供**。gateway-c 面向路由器与单片机，裁掉了共享目录；`NewService{files}` 回 `Unknown service type` |
+
+本机（darwin arm64，OpenSSL + libssh2）的默认清单是
+`stcp udp ws ssh serial mdns portscan sysstatus ipv6 multicast p2p desktop`，启动日志里有一行「提供的能力」。
+
+配置文件里可以再关掉几项（[PROTOCOL §13](../../docs/PROTOCOL.md)）：
+
+```yaml
+capabilities:
+    disabled: [ssh, tap, tun]   # 不提供的能力 id
+    files:                      # gateway-c 不使用，只负责原样保留
+        root: /srv/share
+        readonly: false
+```
+
+- 被关掉的能力不出现在清单里，收到请求按「不认识」处理：连接类（`ConnectUDP` 等）直接关流，
+  `NewService` 回 `JsonResponse{Code:1, Msg:"Failed", Result:"Unknown service type"}`。没编入的能力也一样。
+- `disabled` 可以写成行内序列 `[a, b]` 或块序列（`- a`）。读不懂的写法（例如跨行的行内序列）会报错并拒绝加载，
+  不会悄悄把用户关掉的能力开着。不认识的 id 忽略。
+- gateway-c 改写配置文件（保存 token、补 uuid）时，`capabilities` 整节连同注释原样写回，排在文件末尾；
+  文件里原本没有这个键就不添加。`-t <token>` 模式不读配置文件，不裁剪。
+- `startTime` / `uptime` 从网关对象创建（进程启动后随即进行）起算。
 
 内存上限在 `include/oih/oih_config.h`（`OIH_GRPC_MAX_MESSAGE`、`OIH_H2_*` 等），都可以用 `-D` 覆盖。
 HPACK 静态表与 Huffman 树在 `src/core/oih_hpack_tables.h`，由 `tools/gen_hpack_tables.py` 从
@@ -71,6 +110,9 @@ HPACK 静态表与 Huffman 树在 `src/core/oih_hpack_tables.h`，由 `tools/gen
 | `GetIPv6Addr` | ✅ | 回连方向始终可用；监听端口见下一行 |
 | IPv6 直连监听 | ✅ | **默认关闭**。`--ipv6-listen` 或 `GatewayEnableIPv6Listen=1` |
 | `tap` / `tun` | ⚠️ | 仅 Linux / Android（`/dev/net/tun`）。musl 与 Android NDK 交叉编译通过，**未运行验证**（创建网卡需要 root） |
+| `GetGatewayInfo`（网关信息与能力清单） | ✅ | 见「网关信息与能力清单」 |
+| 扩展能力 `desktop` | ✅ | 只报告本机已在监听的 RDP / VNC 端口，数据仍走 `ConnectTCP`。ESP-IDF 固件不提供 |
+| 扩展能力 `files` | ❌ | 有意不实现 |
 | `DeleteGatewayJwt` | ✅ | 删除本地凭据、应答 `OK`、断开该服务器（Go 版为空实现） |
 | 终端二维码、内置 HTTP 页面（默认 34323） | ✅ | `/` 为页面，`/DisplayQrHandler` 返回 SVG |
 | 本地 gRPC `GatewayLoginManager`（55443） | ✅ | h2c、一元调用；不提供 gRPC reflection。端口见 `--grpc-port` |
@@ -92,7 +134,7 @@ HPACK 静态表与 Huffman 树在 `src/core/oih_hpack_tables.h`，由 `tools/gen
   远端 shell 结束或认证失败后关闭流。主机密钥不校验，与 Go 版的 `InsecureIgnoreHostKey` 一致。
 - **`tap` / `tun` 只在 Linux / Android 上创建 TAP**（`IFF_TAP | IFF_NO_PI`，流与网卡之间不封帧）。
   接口名是 `OpenIoTHub-` 加 unix 时间的后 4 位（重名则顺延），地址 `192.168.69.1/24`，用 ioctl 配置，不调用 `ip` 命令。
-  其他平台（包括 macOS、Windows）收到请求直接关流。
+  其他平台（包括 macOS、Windows）不提供这两项能力，请求回 `Unknown service type`（此前是直接关流）。
 - **mDNS 通告只走 IPv4**。AAAA 记录仍写在 IPv4 报文里。不做名字探测（实例名与主机名用网关 UUID 保证唯一）。
   只回应源地址落在本机某个接口子网内的查询。
 - **本地 gRPC 是自写的 HTTP/2 + HPACK**，只做一元调用，不提供 reflection。单条消息默认不超过 64 KiB。
@@ -169,3 +211,12 @@ tests/interop/run.sh -server rs -gateway c     # 与 Rust 服务器
   `gateway.local_grpc`、`gateway.mdns_advertise`、`ipv6.gateway_listens`、`ipv6.gateway_dials`、
   `ssh.shell`、`ssh.shell_exit`、`ssh.bad_password`、`stcp.local` 均通过。
 - 本次没有设置 `OIH_STCP_TARGET`，也没有访问外网。
+
+2026-12-03，加入 `GetGatewayInfo`、能力裁剪与 `desktop` 之后，本机（darwin arm64）：
+
+- `ctest` 14 项里 13 项通过、0 失败；`go_interop` 被跳过：工作区里 `libs/openiothub_grpc_api` 正在改动，
+  `tests/gotools` 的 `go.mod` 需要 `go mod tidy` 才能构建，与本次改动无关。
+  `test_config`、`test_gateway` 在 AddressSanitizer + UBSan 下通过。
+- 互操作（`-include-unimplemented`）：对 server-go 为 **38 通过、0 失败、8 跳过**，对 server-rs 为 **40 通过、0 失败、6 跳过**。
+  `service.gateway_info`、`desktop.endpoints` 通过；5 个 `files.*` 用例因清单里没有 `files` 而跳过，符合预期。
+- MinGW（x86_64）交叉编译通过，警告为 0，没有在 Windows 上运行。ESP-IDF 固件的改动没有编译验证。

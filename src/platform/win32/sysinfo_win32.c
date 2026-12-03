@@ -39,7 +39,11 @@ static void win_host(oih_sysinfo_t *si)
     SYSTEM_INFO sys;
     HANDLE snap;
     HMODULE ntdll;
+    DWORD name_len = (DWORD)sizeof(si->hostname);
 
+    if (!GetComputerNameExA(ComputerNameDnsHostname, si->hostname, &name_len)) {
+        si->hostname[0] = '\0';
+    }
     si->uptime = (uint64_t)(GetTickCount64() / 1000u);
     si->boot_time = (uint64_t)time(NULL) - si->uptime;
     copy_str(si->os, sizeof(si->os), "windows");

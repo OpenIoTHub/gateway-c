@@ -141,6 +141,106 @@ static void svc_system_status(oih_stream_t *io)
     }
 }
 
+/* ---------------- GetGatewayInfo（PROTOCOL §6.1） ---------------- */
+
+/* 探测本机回环上的一个 TCP 端口是否有人监听 */
+static bool local_port_open(int port, int timeout_ms)
+{
+    oih_addr_t a;
+    oih_sock_t *s;
+
+    if (oih_addr_parse("127.0.0.1", (uint16_t)port, &a) != OIH_OK) {
+        return false;
+    }
+    s = oih_sock_tcp_connect(&a, timeout_ms, NULL, 0);
+    if (!s) {
+        return false;
+    }
+    oih_sock_close(s);
+    return true;
+}
+
+/* 扩展能力 desktop（§6.3）：现场探测本机的 RDP / VNC 端口，一个都没有时 endpoints 为空数组 */
+static void add_desktop_endpoints(cJSON *cap)
+{
+    static const struct {
+        const char *protocol;
+        int port;
+    } probes[] = { { "rdp", 3389 }, { "vnc", 5900 } };
+    cJSON *eps = cJSON_AddArrayToObject(cap, "endpoints");
+    size_t i;
+
+    for (i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        if (local_port_open(probes[i].port, OIH_DESKTOP_PROBE_TIMEOUT_MS)) {
+            cJSON *e = cJSON_CreateObject();
+            cJSON_AddStringToObject(e, "protocol", probes[i].protocol);
+            cJSON_AddStringToObject(e, "host", "127.0.0.1");
+            cJSON_AddNumberToObject(e, "port", probes[i].port);
+            cJSON_AddItemToArray(eps, e);
+        }
+    }
+}
+
+static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
+{
+    oih_sysinfo_t *si = (oih_sysinfo_t *)calloc(1, sizeof(*si));
+    cJSON *root = cJSON_CreateObject();
+    cJSON *caps;
+    char *text = NULL;
+    uint64_t uptime = (oih_pal_now_ms() - gw->start_ms) / 1000u;
+    int64_t now = oih_pal_unix_time();
+    int i;
+
+    if (!si || !root) {
+        free(si);
+        cJSON_Delete(root);
+        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        return;
+    }
+    oih_pal_sysinfo(si); /* 取不到的字段保持 0/空 */
+
+    cJSON_AddNumberToObject(root, "schema", 1);
+    cJSON_AddStringToObject(root, "name", "gateway-c");
+    cJSON_AddStringToObject(root, "version", gw->version);
+    cJSON_AddStringToObject(root, "os", gw->os); /* 与 GatewayLogin 上报的相同 */
+    cJSON_AddStringToObject(root, "arch", gw->arch);
+    cJSON_AddStringToObject(root, "hostname", si->hostname);
+    cJSON_AddStringToObject(root, "platform", si->platform);
+    cJSON_AddStringToObject(root, "platformVersion", si->platform_version);
+    cJSON_AddStringToObject(root, "kernelVersion", si->kernel_version);
+    /* 启动时刻由当前的墙上时间倒推：启动时尚未校时的设备校时之后也能给出；仍未校时为 0 */
+    cJSON_AddNumberToObject(root, "startTime",
+                            now > 0 && (uint64_t)now > uptime ? (double)((uint64_t)now - uptime) : 0.0);
+    cJSON_AddNumberToObject(root, "uptime", (double)uptime);
+    cJSON_AddNumberToObject(root, "bootTime", (double)si->boot_time);
+    cJSON_AddNumberToObject(root, "systemUptime", (double)si->uptime);
+    free(si);
+
+    /* 只列出当前确实提供的能力；files（§6.2）本实现不提供，从不列出 */
+    caps = cJSON_AddArrayToObject(root, "capabilities");
+    for (i = 0; i < OIH_CAP_COUNT; i++) {
+        cJSON *c;
+        if (!(gw->caps & (1u << i))) {
+            continue;
+        }
+        c = cJSON_CreateObject();
+        cJSON_AddStringToObject(c, "id", oih_gateway_capability_id(i));
+        if ((1u << i) == OIH_CAP_DESKTOP) {
+            add_desktop_endpoints(c);
+        }
+        cJSON_AddItemToArray(caps, c);
+    }
+
+    text = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (text) {
+        oih_msg_write_json_response(io, 0, "Success", text);
+        free(text);
+    } else {
+        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+    }
+}
+
 /* ---------------- scanPort ---------------- */
 
 typedef struct {
@@ -677,6 +777,26 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
 
 /* ---------------- 分发 ---------------- */
 
+/* 子服务对应的可裁剪能力（PROTOCOL §6.1）；0 表示核心服务或不认识的类型 */
+static uint32_t service_capability(const char *type)
+{
+    static const struct {
+        const char *type;
+        uint32_t cap;
+    } map[] = { { "mDNSFind", OIH_CAP_MDNS },         { "scanPort", OIH_CAP_PORTSCAN },
+                { "GetSystemStatus", OIH_CAP_SYSSTATUS }, { "GetIPv6Addr", OIH_CAP_IPV6 },
+                { "ListenMulticastUDP", OIH_CAP_MULTICAST }, { "tap", OIH_CAP_TAP },
+                { "tun", OIH_CAP_TUN } };
+    size_t i;
+
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        if (strcmp(type, map[i].type) == 0) {
+            return map[i].cap;
+        }
+    }
+    return 0;
+}
+
 void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
 {
     char type[64];
@@ -695,7 +815,13 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     oih_msg_free(m);
     OIH_LOGI(TAG, "NewService: %s", type);
 
-    if (strcmp(type, "GetSystemStatus") == 0) {
+    if ((service_capability(type) & ~gw->caps) != 0) {
+        /* 被裁剪的能力（配置关闭、未编入或平台做不了）：与不认识的类型同样应答 */
+        OIH_LOGW(TAG, "未提供的子服务: %s", type);
+        oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
+    } else if (strcmp(type, "GetGatewayInfo") == 0) {
+        svc_gateway_info(gw, io); /* Config 忽略 */
+    } else if (strcmp(type, "GetSystemStatus") == 0) {
         svc_system_status(io);
     } else if (strcmp(type, "scanPort") == 0) {
         svc_scan_port(gw, io, config);
@@ -708,18 +834,17 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
             free(config);
             return; /* io 已释放 */
         }
-    } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {
 #if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
+    } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {
         if (svc_tuntap(gw, io, type)) {
             free(config);
             return; /* io 已释放 */
         }
         /* 创建失败（没有权限等）：直接关流（对端期待的是裸帧而不是应答消息） */
-#else
-        /* 本构建不含虚拟网卡支持：直接关流（对端期待的是裸帧而不是应答消息） */
-        OIH_LOGW(TAG, "不支持的子服务: %s", type);
 #endif
     } else {
+        /* 不认识的类型，包括本实现不提供的扩展能力 files（§6.2）；
+         * 不含虚拟网卡支持的构建里 tap / tun 没有对应的能力位，已在上面按同样的方式应答 */
         oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
     }
     free(config);

@@ -225,6 +225,232 @@ static void test_file_roundtrip(void)
     gwc_free(&c);
 }
 
+/* ---------------- capabilities 小节（PROTOCOL §13） ---------------- */
+
+#define BASE_YAML                                         \
+    "gatewayuuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8\n" \
+    "logconfig:\n"                                        \
+    "    enablestdout: true\n"                            \
+    "    logfilepath: \"\"\n"                             \
+    "http_service_port: 34323\n"                          \
+    "loginwithtokenmap: {}\n"
+
+/* 解析 BASE_YAML + caps，检查 disabled；回写的文本应为 BASE_YAML + raw（raw 为 NULL 时与 caps 相同） */
+static void expect_caps(const char *caps, const char *disabled, const char *raw)
+{
+    gwc_config_t c, back;
+    char err[128] = "";
+    char text[2048], want[2048];
+    char *dump;
+
+    snprintf(text, sizeof(text), "%s%s", BASE_YAML, caps);
+    snprintf(want, sizeof(want), "%s%s", BASE_YAML, raw ? raw : caps);
+    gwc_init_default(&c);
+    if (gwc_parse(&c, text, err, sizeof(err)) != 0) {
+        fprintf(stderr, "parse failed (%s) for:\n%s\n", err, caps);
+        g_failures++;
+        gwc_free(&c);
+        return;
+    }
+    if (disabled) {
+        CHECK(c.disabled_caps != NULL && strcmp(c.disabled_caps, disabled) == 0);
+    } else {
+        CHECK(c.disabled_caps == NULL);
+    }
+    dump = gwc_dump(&c);
+    REQUIRE(dump != NULL);
+    if (strcmp(dump, want) != 0) {
+        fprintf(stderr, "dump mismatch, want:\n%s\ngot:\n%s\n", want, dump);
+        g_failures++;
+    }
+    /* 回写的文本再读一遍：内容不变 */
+    gwc_init_default(&back);
+    CHECK(gwc_parse(&back, dump, err, sizeof(err)) == 0);
+    CHECK((back.disabled_caps == NULL) == (c.disabled_caps == NULL));
+    CHECK(!back.disabled_caps || strcmp(back.disabled_caps, c.disabled_caps) == 0);
+    CHECK((back.capabilities_raw == NULL) == (c.capabilities_raw == NULL));
+    CHECK(!back.capabilities_raw || strcmp(back.capabilities_raw, c.capabilities_raw) == 0);
+    free(dump);
+    gwc_free(&back);
+    gwc_free(&c);
+}
+
+static void test_capabilities(void)
+{
+    gwc_config_t c;
+    char err[128];
+    char *text;
+
+    /* 文件里没有 capabilities：读到的为空，回写也不添加这个键 */
+    gwc_init_default(&c);
+    CHECK(gwc_parse(&c, BASE_YAML, err, sizeof(err)) == 0);
+    CHECK(c.capabilities_raw == NULL && c.disabled_caps == NULL);
+    text = gwc_dump(&c);
+    REQUIRE(text != NULL);
+    CHECK(strcmp(text, BASE_YAML) == 0);
+    CHECK(strstr(text, "capabilities") == NULL);
+    free(text);
+    gwc_free(&c);
+
+    /* 规范里的写法：行内序列 + files 子键 + 注释，原样保留 */
+    expect_caps("capabilities:\n"
+                "    disabled: [ssh, tap, tun]      # 裁剪\n"
+                "    files:\n"
+                "        root: /srv/share           # 共享目录\n"
+                "        readonly: false\n",
+                "ssh,tap,tun", NULL);
+    /* yaml.v3 写出的块序列（条目比键缩进更深） */
+    expect_caps("capabilities:\n"
+                "    disabled:\n"
+                "        - ssh\n"
+                "        - \"tap\"\n"
+                "        - 'tun'   # 注释\n"
+                "    files:\n"
+                "        root: \"/srv/my share\"\n"
+                "        readonly: true\n",
+                "ssh,tap,tun", NULL);
+    /* serde_yaml 等写出的块序列（条目与键同缩进）、2 空格缩进；files 里同名的 disabled 不算 */
+    expect_caps("capabilities:\n"
+                "  files:\n"
+                "    root: /srv/share\n"
+                "    disabled: [udp]\n"
+                "  disabled:\n"
+                "  - portscan\n"
+                "  - desktop\n"
+                "  future_key: {a: [1, 2], b: 'x, y'}\n",
+                "portscan,desktop", NULL);
+    /* 整节写成行内映射 */
+    expect_caps("capabilities: {disabled: [ssh, \"tap\", tun,], files: {root: /srv/it's, readonly: false}}\n",
+                "ssh,tap,tun", NULL);
+    /* 没有 disabled、空列表、null、空映射：都不裁剪，键仍然保留 */
+    expect_caps("capabilities:\n    files:\n        root: /srv/share\n", NULL, NULL);
+    expect_caps("capabilities:\n    disabled: []\n", NULL, NULL);
+    expect_caps("capabilities:\n    disabled: ~\n", NULL, NULL);
+    expect_caps("capabilities:\n    disabled:\n    files: {root: /x}\n", NULL, NULL);
+    expect_caps("capabilities: {}\n", NULL, NULL);
+    expect_caps("capabilities: null\n", NULL, NULL);
+    expect_caps("capabilities:\n", NULL, NULL);
+    /* 夹在中间的空行与顶格注释随小节保留；小节之后的不算在内（与其他注释一样不回写） */
+    expect_caps("capabilities:\n"
+                "    disabled: [mdns]\n"
+                "\n"
+                "# 说明\n"
+                "    files:\n"
+                "        root: /srv/share\n"
+                "\n"
+                "# 文件末尾的注释\n",
+                "mdns",
+                "capabilities:\n"
+                "    disabled: [mdns]\n"
+                "\n"
+                "# 说明\n"
+                "    files:\n"
+                "        root: /srv/share\n");
+
+    /* 小节不在文件末尾、CRLF 换行：后面的键照常解析；回写时小节排在最后 */
+    gwc_init_default(&c);
+    CHECK(gwc_parse(&c,
+                    "capabilities:\r\n"
+                    "    disabled: [ssh]\r\n"
+                    "    files:\r\n"
+                    "        root: C:\\share\r\n"
+                    "gatewayuuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8\r\n"
+                    "http_service_port: 8080\r\n"
+                    "loginwithtokenmap:\r\n"
+                    "    run-a: " TOKEN_A "\r\n",
+                    err, sizeof(err)) == 0);
+    CHECK(c.disabled_caps && strcmp(c.disabled_caps, "ssh") == 0);
+    CHECK(c.http_port == 8080 && c.n_tokens == 1);
+    CHECK(strcmp(c.uuid, "6ba7b810-9dad-11d1-80b4-00c04fd430c8") == 0);
+    /* 网关自己改配置（新增 token）之后回写：小节仍在，内容不变 */
+    CHECK(gwc_set_token(&c, "run-b", TOKEN_B) == 0);
+    text = gwc_dump(&c);
+    REQUIRE(text != NULL);
+    CHECK(strcmp(text, "gatewayuuid: 6ba7b810-9dad-11d1-80b4-00c04fd430c8\n"
+                       "logconfig:\n"
+                       "    enablestdout: true\n"
+                       "    logfilepath: \"\"\n"
+                       "http_service_port: 8080\n"
+                       "loginwithtokenmap:\n"
+                       "    run-a: " TOKEN_A "\n"
+                       "    run-b: " TOKEN_B "\n"
+                       "capabilities:\n"
+                       "    disabled: [ssh]\n"
+                       "    files:\n"
+                       "        root: C:\\share\n") == 0);
+    free(text);
+    gwc_free(&c);
+
+    /* 读不懂的 disabled 宁可报错，也不悄悄地把用户关掉的能力开着 */
+    expect_error(BASE_YAML "capabilities:\n    disabled: [ssh,\n        tap]\n");
+    expect_error(BASE_YAML "capabilities:\n    disabled: ssh\n");
+    expect_error(BASE_YAML "capabilities:\n    disabled: {ssh: true}\n");
+    expect_error(BASE_YAML "capabilities: [ssh]\n");
+    expect_error(BASE_YAML "capabilities: {disabled: [ssh]\n");
+    expect_error(BASE_YAML "capabilities: {disabled: ssh}\n");
+    expect_error(BASE_YAML "capabilities: null\n    disabled: [ssh]\n");
+}
+
+static char *read_text_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    char *buf = (char *)calloc(1, 8192);
+    REQUIRE(f != NULL && buf != NULL);
+    REQUIRE(fread(buf, 1, 8191, f) < 8191);
+    fclose(f);
+    return buf;
+}
+
+/* 落盘往返：gateway-c 改写配置文件时保留用户写的 capabilities；原本没有的文件不会多出这个键 */
+static void test_capabilities_file_roundtrip(void)
+{
+    static const char section[] = "capabilities:\n"
+                                  "    disabled: [ssh, tap, tun]   # capability ids not to provide\n"
+                                  "    files:\n"
+                                  "        root: /srv/share\n"
+                                  "        readonly: false\n";
+    const char *path = "test_config_caps_tmp.yaml";
+    gwc_config_t c;
+    char err[128];
+    char *text;
+    FILE *f;
+
+    f = fopen(path, "wb");
+    REQUIRE(f != NULL);
+    fputs(BASE_YAML, f);
+    fputs(section, f);
+    fclose(f);
+
+    gwc_init_default(&c);
+    CHECK(gwc_load(&c, path, err, sizeof(err)) == 0);
+    CHECK(c.disabled_caps && strcmp(c.disabled_caps, "ssh,tap,tun") == 0);
+    CHECK(gwc_set_token(&c, "run-a", TOKEN_A) == 0); /* 登录后写入 token */
+    CHECK(gwc_save(&c, path, err, sizeof(err)) == 0);
+    CHECK(gwc_del_token(&c, "run-a") == 0); /* DeleteGatewayJwt 后再写一次 */
+    CHECK(gwc_save(&c, path, err, sizeof(err)) == 0);
+    gwc_free(&c);
+    text = read_text_file(path);
+    CHECK(strcmp(text, BASE_YAML) != 0 && strncmp(text, BASE_YAML, strlen(BASE_YAML)) == 0);
+    CHECK(strcmp(text + strlen(BASE_YAML), section) == 0);
+    free(text);
+
+    /* 没有 capabilities 的文件 */
+    f = fopen(path, "wb");
+    REQUIRE(f != NULL);
+    fputs(BASE_YAML, f);
+    fclose(f);
+    gwc_init_default(&c);
+    CHECK(gwc_load(&c, path, err, sizeof(err)) == 0);
+    CHECK(gwc_set_token(&c, "run-a", TOKEN_A) == 0);
+    CHECK(gwc_save(&c, path, err, sizeof(err)) == 0);
+    gwc_free(&c);
+    text = read_text_file(path);
+    CHECK(strstr(text, "capabilities") == NULL);
+    CHECK(strstr(text, "run-a: " TOKEN_A) != NULL);
+    free(text);
+    remove(path);
+}
+
 int main(void)
 {
     test_init();
@@ -233,5 +459,7 @@ int main(void)
     RUN(test_parse_errors);
     RUN(test_dump_format);
     RUN(test_file_roundtrip);
+    RUN(test_capabilities);
+    RUN(test_capabilities_file_roundtrip);
     TEST_MAIN_END();
 }

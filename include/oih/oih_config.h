@@ -106,6 +106,10 @@
 #ifndef OIH_SCAN_TIMEOUT_MS
 #define OIH_SCAN_TIMEOUT_MS 1000
 #endif
+/* GetGatewayInfo 探测本机远程桌面端口（3389 / 5900）的单端口连接超时。 */
+#ifndef OIH_DESKTOP_PROBE_TIMEOUT_MS
+#define OIH_DESKTOP_PROBE_TIMEOUT_MS 300
+#endif
 /* mDNSFind 结果条数上限。                                        ESP32 建议 16 */
 #ifndef OIH_MDNS_MAX_RESULTS
 #define OIH_MDNS_MAX_RESULTS 256
@@ -140,6 +144,17 @@
  *   OIH_ENABLE_GRPC            HTTP/2 + 一元 gRPC 的服务端与客户端（选项 OIH_WITH_GRPC）
  *   OIH_ENABLE_SSH             ConnectSSH（选项 OIH_WITH_SSH 且找到 libssh2）
  *   OIH_ENABLE_TUNTAP          tap / tun 子服务（POSIX 平台）
+ *   OIH_ENABLE_DESKTOP         扩展能力 desktop：GetGatewayInfo 里报告本机的远程桌面端口
+ *                              （选项 OIH_WITH_DESKTOP；单片机上没有意义，ESP-IDF 固件不定义）
+ *
+ * 核心默认带的几项能力，固件可以不编译对应的源文件、改用替身（src/platform/esp-idf/feature_stubs.c）。
+ * 这时把下面的宏定义为 1，GetGatewayInfo 的能力清单才不会列出它们，对应的请求也按"不认识"处理：
+ *   OIH_DISABLE_WS             ConnectWs / ConnectWss（oih_ws.c）
+ *   OIH_DISABLE_P2P            P2P 打洞（oih_p2p.c 等；运行期另有 enable_p2p）
+ *   OIH_DISABLE_MDNS           mDNSFind（oih_mdns.c）
+ *   OIH_DISABLE_SERIAL         ConnectSerialPort（平台没有串口实现）
+ *
+ * 运行期的裁剪见 oih_gateway_config_t 的 disabled_caps（配置文件的 capabilities.disabled）。
  */
 
 /* ---- gRPC / HTTP/2（OIH_ENABLE_GRPC） ---- */

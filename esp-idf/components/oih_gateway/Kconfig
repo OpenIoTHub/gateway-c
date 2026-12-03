@@ -45,8 +45,8 @@ menu "OpenIoTHub gateway (gateway-c core)"
             bool "mDNSFind: browse the LAN for services"
             default y
             help
-                关闭后 mDNSFind 只返回本机注册的服务，可省约 6 KiB Flash。
-                启用下面的 mDNS 响应器时浏览代码总会被编入。
+                关闭后不提供 mDNSFind（能力清单里不列出 mdns，请求回 Unknown service type），
+                可省约 6 KiB Flash。启用下面的 mDNS 响应器时浏览代码总会被编入。
 
         config OIH_MDNS_RESPONDER
             bool "mDNS responder: advertise _openiothub-gateway._tcp"
@@ -131,6 +131,15 @@ menu "OpenIoTHub gateway (gateway-c core)"
             endif
 
         endif # OIH_SERIAL
+
+        config OIH_DISABLED_CAPABILITIES
+            string "Capabilities not to provide (comma separated ids)"
+            default ""
+            help
+                不提供的能力 id（docs/PROTOCOL.md §6.1），用逗号分隔，例如 "portscan,multicast"。
+                相当于桌面版配置文件里的 capabilities.disabled：这些能力不出现在 GetGatewayInfo
+                的能力清单里，收到对应的请求按"不认识"处理。代码仍然编入固件；要省 Flash 请关掉上面的开关。
+                可用的 id：stcp udp ws serial mdns portscan sysstatus ipv6 multicast p2p。
 
     endmenu
 

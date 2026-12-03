@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "oih/oih_log.h"
+#include "oih/oih_net.h"
 #include "oih_internal.h"
 
 static const char *TAG = "gateway";
@@ -47,6 +48,91 @@ void oih_gateway_config_init(oih_gateway_config_t *cfg)
     cfg->enable_p2p = true;
 }
 
+/* ---------------- 能力（PROTOCOL §6.1） ---------------- */
+
+/* 下标即 OIH_CAP_* 的位序，也是清单里的输出顺序 */
+static const char *const k_cap_ids[OIH_CAP_COUNT] = { "stcp", "udp",       "ws",  "ssh", "serial", "mdns", "portscan",
+                                                      "sysstatus", "ipv6", "multicast", "tap", "tun", "p2p", "desktop" };
+
+const char *oih_gateway_capability_id(int index)
+{
+    return index >= 0 && index < OIH_CAP_COUNT ? k_cap_ids[index] : NULL;
+}
+
+/* 把 "ssh,tap tun" 形式的 id 列表转成位图；不认识的 id（例如本实现不提供的 files）忽略 */
+static uint32_t caps_from_list(const char *list)
+{
+    uint32_t mask = 0;
+    const char *p = list ? list : "";
+
+    while (*p) {
+        const char *start;
+        size_t len;
+        int i;
+        while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+        }
+        start = p;
+        while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+            p++;
+        }
+        len = (size_t)(p - start);
+        for (i = 0; len > 0 && i < OIH_CAP_COUNT; i++) {
+            if (strlen(k_cap_ids[i]) == len && memcmp(k_cap_ids[i], start, len) == 0) {
+                mask |= 1u << i;
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+/* 本构建编入、所在平台做得了的能力（编译开关见 oih_config.h"可裁剪的能力"一节） */
+static uint32_t builtin_caps(const oih_gateway_config_t *cfg)
+{
+    uint32_t caps = OIH_CAP_UDP | OIH_CAP_PORTSCAN | OIH_CAP_SYSSTATUS | OIH_CAP_MULTICAST;
+    oih_sock_t *s;
+
+    if (oih_tls_available()) {
+        caps |= OIH_CAP_STCP;
+    }
+#if !(defined(OIH_DISABLE_WS) && OIH_DISABLE_WS)
+    caps |= OIH_CAP_WS; /* 没有 TLS 后端时只有 ConnectWs 可用 */
+#endif
+#if defined(OIH_ENABLE_SSH) && OIH_ENABLE_SSH
+    caps |= OIH_CAP_SSH;
+#endif
+#if !(defined(OIH_DISABLE_SERIAL) && OIH_DISABLE_SERIAL)
+    caps |= OIH_CAP_SERIAL;
+#endif
+#if !(defined(OIH_DISABLE_MDNS) && OIH_DISABLE_MDNS)
+    caps |= OIH_CAP_MDNS;
+#endif
+#if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
+    caps |= OIH_CAP_TAP | OIH_CAP_TUN;
+#endif
+#if !(defined(OIH_DISABLE_P2P) && OIH_DISABLE_P2P)
+    if (cfg->enable_p2p) {
+        caps |= OIH_CAP_P2P;
+    }
+#endif
+#if defined(OIH_ENABLE_DESKTOP) && OIH_ENABLE_DESKTOP
+    caps |= OIH_CAP_DESKTOP;
+#endif
+    /* GetIPv6Addr：系统带 IPv6 协议栈才提供 */
+    s = oih_sock_udp_open(OIH_AF_INET6, NULL, 0);
+    if (s) {
+        oih_sock_close(s);
+        caps |= OIH_CAP_IPV6;
+    }
+    return caps;
+}
+
+uint32_t oih_gateway_capabilities(oih_gateway_t *gw)
+{
+    return gw->caps;
+}
+
 oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
 {
     oih_gateway_t *gw = (oih_gateway_t *)calloc(1, sizeof(*gw));
@@ -58,6 +144,9 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
     } else {
         oih_gateway_config_init(&gw->cfg);
     }
+    gw->start_ms = oih_pal_now_ms();
+    gw->caps = builtin_caps(&gw->cfg) & ~caps_from_list(gw->cfg.disabled_caps);
+    gw->cfg.disabled_caps = NULL; /* 调用者的字符串不保留 */
     gw->cfg.mux.client = false; /* 网关恒为 yamux Server */
     if (gw->cfg.pump_buf < 512) {
         gw->cfg.pump_buf = 512;

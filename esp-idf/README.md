@@ -80,3 +80,16 @@ QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention
 `components/oih_gateway/CMakeLists.txt` 按名字列出核心文件，不按目录通配。当前纳入的是日志、工具、流、消息、yamux、网关、转发、子服务，以及按 Kconfig 打开的 WebSocket、P2P（Reed-Solomon、FEC、KCP）、mDNS。
 
 `src/core` 里的 `oih_grpc.c`、`oih_h2.c`、`oih_hpack.c` 在打开「从服务器获取配置」时编进来，和桌面版的自动配置走同一条一元调用。`oih_ipv6.c` 这份固件没有引用。
+
+## 能力清单（GetGatewayInfo）
+
+访问端用 `NewService{GetGatewayInfo}` 取网关信息与能力清单（[PROTOCOL §6.1](../../../docs/PROTOCOL.md)）。固件只列出确实编进来的能力：
+
+- 默认配置：`stcp udp ws mdns portscan sysstatus ipv6 multicast p2p`。
+- `stcp`、`ws`、`mdns`、`p2p`、`serial` 跟着 Kconfig 的 `OIH_TLS`、`OIH_WS`、`OIH_MDNS_FIND`（或 `OIH_MDNS_RESPONDER`）、`OIH_P2P`、`OIH_SERIAL` 走；`ipv6` 要求 lwIP 开了 IPv6。
+- `ssh`、`tap`、`tun`、`desktop`、`files` 固件不提供。
+- 没有 yaml 配置文件，要在不改代码的前提下再关掉几项，用 Kconfig 的 `OIH_DISABLED_CAPABILITIES`（逗号分隔的 id）。
+
+没列出的能力收到请求按「不认识」处理：连接类关流，`NewService` 回 `Unknown service type`。关掉 `OIH_MDNS_FIND` 且不开响应器时，`mDNSFind` 也是这样应答（以前返回本机注册的服务）。
+
+`startTime` 由当前时间倒推，没校时之前是 0；`uptime` 取单调时钟，始终有效。`hostname` 是 lwIP 的缺省主机名（`CONFIG_LWIP_LOCAL_HOSTNAME`）。这部分代码没有在 ESP-IDF 下编译验证过。

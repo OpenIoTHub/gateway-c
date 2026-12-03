@@ -306,6 +306,30 @@ static void do_delete_jwt(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io
 
 /* ---------------- 分发 ---------------- */
 
+/* 消息对应的可裁剪能力（PROTOCOL §6.1）；0 表示核心消息。NewService 的各子服务在 oih_services.c 里判断 */
+static uint32_t msg_capability(const oih_msg_t *m)
+{
+    if (oih_msg_is(m, OIH_MT_CONNECT_STCP)) {
+        return OIH_CAP_STCP;
+    }
+    if (oih_msg_is(m, OIH_MT_CONNECT_UDP)) {
+        return OIH_CAP_UDP;
+    }
+    if (oih_msg_is(m, OIH_MT_CONNECT_WS) || oih_msg_is(m, OIH_MT_CONNECT_WSS)) {
+        return OIH_CAP_WS;
+    }
+    if (oih_msg_is(m, OIH_MT_CONNECT_SSH)) {
+        return OIH_CAP_SSH;
+    }
+    if (oih_msg_is(m, OIH_MT_CONNECT_SERIAL)) {
+        return OIH_CAP_SERIAL;
+    }
+    if (oih_msg_is(m, OIH_MT_REQ_P2P_AS_SERVER) || oih_msg_is(m, OIH_MT_REQ_P2P_AS_CLIENT)) {
+        return OIH_CAP_P2P;
+    }
+    return 0;
+}
+
 void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth)
 {
     int hops = 0;
@@ -341,7 +365,11 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
             continue;
         }
 
-        if (oih_msg_is(&m, OIH_MT_CONNECT_TCP)) {
+        if ((msg_capability(&m) & ~gw->caps) != 0) {
+            /* 被裁剪的能力（配置关闭、未编入或平台做不了）：按"不认识这个请求"处理，关流 */
+            OIH_LOGW(TAG, "未提供的能力: %s", m.type);
+            oih_stream_destroy(io);
+        } else if (oih_msg_is(&m, OIH_MT_CONNECT_TCP)) {
             do_connect_tcp(gw, io, &m);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_STCP)) {
             do_connect_stcp(gw, io, &m);
@@ -377,7 +405,7 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
             oih_msg_free(&m);
             do_delete_jwt(gw, srv, io);
         } else {
-            /* 不该出现在网关侧的消息类型（以及未启用 SSH 后端的构建里的 ConnectSSH）：关流 */
+            /* 不该出现在网关侧的消息类型：关流 */
             OIH_LOGW(TAG, "不支持的消息类型: %s", m.type);
             oih_stream_destroy(io);
         }

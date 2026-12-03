@@ -7,6 +7,7 @@
  */
 #include "oih/oih_gateway.h"
 #include "oih/oih_msg.h"
+#include "oih/oih_net.h"
 #include "pty_helper.h"
 #include "test_common.h"
 
@@ -559,6 +560,323 @@ static void test_services(oih_yamux_t *mux)
     oih_msg_free(&resp);
 }
 
+/* ---------------- GetGatewayInfo 与能力裁剪（PROTOCOL §6.1 / §6.3） ---------------- */
+
+/* 请求 GetGatewayInfo，返回解析后的 Result（调用者 cJSON_Delete）；失败返回 NULL */
+static cJSON *gateway_info(oih_yamux_t *mux)
+{
+    oih_msg_t resp;
+    cJSON *j;
+
+    /* Config 被忽略：随便给点内容 */
+    if (!call(mux, OIH_MT_NEW_SERVICE, service_body("GetGatewayInfo", "ignored"), OIH_MT_JSON_RESPONSE, &resp)) {
+        return NULL;
+    }
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    CHECK(strcmp(oih_msg_str(&resp, "Msg", ""), "Success") == 0);
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    oih_msg_free(&resp);
+    if (!cJSON_IsObject(j)) {
+        cJSON_Delete(j);
+        return NULL;
+    }
+    return j;
+}
+
+/* 清单里 id 对应的那一项；没有返回 NULL */
+static const cJSON *find_capability(const cJSON *info, const char *id)
+{
+    const cJSON *it;
+    cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(info, "capabilities"))
+    {
+        if (strcmp(oih_json_str(it, "id", ""), id) == 0) {
+            return it;
+        }
+    }
+    return NULL;
+}
+
+/* 清单与 oih_gateway_capabilities() 一致：每项都有 id、不重复、没有 files，不多也不少 */
+static void check_capability_list(const cJSON *info, uint32_t caps)
+{
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(info, "capabilities");
+    const cJSON *it;
+    uint32_t seen = 0;
+    int i;
+
+    CHECK(cJSON_IsArray(list));
+    cJSON_ArrayForEach(it, list)
+    {
+        const char *id = oih_json_str(it, "id", "");
+        uint32_t bit = 0;
+        CHECK(cJSON_IsObject(it));
+        for (i = 0; i < OIH_CAP_COUNT; i++) {
+            if (strcmp(id, oih_gateway_capability_id(i)) == 0) {
+                bit = 1u << i;
+            }
+        }
+        CHECK(bit != 0);          /* 只会出现 §6.1 的 id；files 不在其中 */
+        CHECK((seen & bit) == 0); /* 不重复 */
+        seen |= bit;
+        if (bit != OIH_CAP_DESKTOP) {
+            CHECK(cJSON_GetArraySize(it) == 1); /* 除 desktop 外没有参数 */
+        }
+    }
+    CHECK(seen == caps);
+    CHECK(find_capability(info, "files") == NULL);
+}
+
+static bool has_endpoint(const cJSON *desktop, const char *protocol, int port)
+{
+    const cJSON *it;
+    cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(desktop, "endpoints"))
+    {
+        if (strcmp(oih_json_str(it, "protocol", ""), protocol) == 0 && oih_json_int(it, "port", 0) == port) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_gateway_info(oih_gateway_t *gw, oih_yamux_t *mux, uint64_t created_ms)
+{
+    static const char *const str_keys[] = { "name",     "version",         "os",           "arch",
+                                            "hostname", "platform",        "platformVersion", "kernelVersion" };
+    static const char *const num_keys[] = { "schema", "startTime", "uptime", "bootTime", "systemUptime" };
+    uint32_t caps = oih_gateway_capabilities(gw);
+    uint32_t expect = OIH_CAP_UDP | OIH_CAP_WS | OIH_CAP_SERIAL | OIH_CAP_MDNS | OIH_CAP_PORTSCAN | OIH_CAP_SYSSTATUS |
+                      OIH_CAP_MULTICAST | OIH_CAP_P2P;
+    cJSON *j = gateway_info(mux);
+    const cJSON *desktop, *it;
+    double now = (double)oih_pal_unix_time();
+    double elapsed = (double)(oih_pal_now_ms() - created_ms) / 1000.0;
+    oih_msg_t resp;
+    size_t i;
+
+    REQUIRE(j != NULL);
+    for (i = 0; i < sizeof(str_keys) / sizeof(str_keys[0]); i++) {
+        CHECK(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(j, str_keys[i])));
+    }
+    for (i = 0; i < sizeof(num_keys) / sizeof(num_keys[0]); i++) {
+        CHECK(cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(j, num_keys[i])));
+    }
+    CHECK(oih_json_int(j, "schema", 0) == 1);
+    CHECK(strcmp(oih_json_str(j, "name", ""), "gateway-c") == 0);
+    /* version / os / arch 与 GatewayLogin 上报的相同 */
+    CHECK(strcmp(oih_json_str(j, "version", ""), "9.9.9-test") == 0);
+    CHECK(strcmp(oih_json_str(j, "os", ""), oih_pal_os()) == 0);
+    CHECK(strcmp(oih_json_str(j, "arch", ""), oih_pal_arch()) == 0);
+    CHECK(strlen(oih_json_str(j, "hostname", "")) > 0);
+    CHECK(strlen(oih_json_str(j, "kernelVersion", "")) > 0);
+    /* uptime 从网关创建起算；startTime = 现在 - uptime */
+    {
+        double uptime = cJSON_GetObjectItemCaseSensitive(j, "uptime")->valuedouble;
+        double start = cJSON_GetObjectItemCaseSensitive(j, "startTime")->valuedouble;
+        double boot = cJSON_GetObjectItemCaseSensitive(j, "bootTime")->valuedouble;
+        CHECK(uptime >= elapsed - 2.0 && uptime <= elapsed + 2.0);
+        CHECK(start >= now - elapsed - 3.0 && start <= now - elapsed + 3.0);
+        CHECK(boot > 0 && boot <= start + 3.0);
+        CHECK(cJSON_GetObjectItemCaseSensitive(j, "systemUptime")->valuedouble >= uptime - 3.0);
+    }
+
+    /* 能力清单：与本构建的编译开关一致（ipv6 取决于系统有没有 IPv6 协议栈，不在这里断言） */
+    if (oih_tls_available()) {
+        expect |= OIH_CAP_STCP;
+    }
+#if defined(OIH_ENABLE_SSH) && OIH_ENABLE_SSH
+    expect |= OIH_CAP_SSH;
+#endif
+#if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
+    expect |= OIH_CAP_TAP | OIH_CAP_TUN;
+#endif
+#if defined(OIH_ENABLE_DESKTOP) && OIH_ENABLE_DESKTOP
+    expect |= OIH_CAP_DESKTOP;
+#endif
+    CHECK((caps & ~OIH_CAP_IPV6) == expect);
+    check_capability_list(j, caps);
+    fprintf(stderr, "        capabilities:");
+    cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(j, "capabilities"))
+    {
+        fprintf(stderr, " %s", oih_json_str(it, "id", "?"));
+    }
+    fprintf(stderr, "\n");
+
+    /* desktop：endpoints 必为数组（可以为空），元素是本机回环上的 rdp:3389 / vnc:5900 */
+    desktop = find_capability(j, "desktop");
+    CHECK((desktop != NULL) == ((caps & OIH_CAP_DESKTOP) != 0));
+    if (desktop) {
+        bool had_vnc = has_endpoint(desktop, "vnc", 5900);
+        CHECK(cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(desktop, "endpoints")));
+        CHECK(cJSON_GetArraySize(desktop) == 2);
+        cJSON_ArrayForEach(it, cJSON_GetObjectItemCaseSensitive(desktop, "endpoints"))
+        {
+            const char *proto = oih_json_str(it, "protocol", "");
+            int port = oih_json_int(it, "port", 0);
+            CHECK(strcmp(oih_json_str(it, "host", ""), "127.0.0.1") == 0);
+            CHECK((strcmp(proto, "rdp") == 0 && port == 3389) || (strcmp(proto, "vnc") == 0 && port == 5900));
+        }
+        fprintf(stderr, "        desktop endpoints: %d\n",
+                cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(desktop, "endpoints")));
+        if (!had_vnc) {
+            /* 本机没有 VNC 服务：临时占住 5900（占不到就跳过），下一次应答里应当出现 */
+            oih_addr_t lo;
+            oih_sock_t *l;
+            REQUIRE(oih_addr_parse("127.0.0.1", 0, &lo) == OIH_OK);
+            l = oih_sock_tcp_listen(&lo, 5900, 4);
+            if (l) {
+                cJSON *again = gateway_info(mux);
+                REQUIRE(again != NULL);
+                CHECK(has_endpoint(find_capability(again, "desktop"), "vnc", 5900));
+                cJSON_Delete(again);
+                oih_sock_shutdown(l);
+                oih_sock_close(l);
+            }
+        }
+    }
+    cJSON_Delete(j);
+
+    /* files（§6.2）本实现不提供：与不认识的类型同样应答 */
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("files", "{\"op\":\"list\",\"path\":\"/\"}"), OIH_MT_JSON_RESPONSE,
+               &resp));
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    CHECK(strcmp(oih_msg_str(&resp, "Msg", ""), "Failed") == 0);
+    CHECK(strcmp(oih_msg_str(&resp, "Result", ""), "Unknown service type") == 0);
+    oih_msg_free(&resp);
+#if !(defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP)
+    /* 没有编入的能力同样按"不认识"应答 */
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("tap", ""), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    CHECK(strcmp(oih_msg_str(&resp, "Result", ""), "Unknown service type") == 0);
+    oih_msg_free(&resp);
+#endif
+}
+
+/* 另起一个裁剪了能力的网关并等它登录 */
+static oih_gateway_t *start_trimmed_gateway(const char *disabled, oih_yamux_t **mux)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+
+    oih_gateway_config_init(&cfg);
+    cfg.version = "9.9.9-test";
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 400;
+    cfg.scan_timeout_ms = 300;
+    cfg.disabled_caps = disabled;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+    REQUIRE(oih_gateway_add_server(gw, g_token, NULL) == OIH_OK);
+    *mux = accept_login(5000);
+    REQUIRE(*mux != NULL);
+    return gw;
+}
+
+static void expect_unknown_service(oih_yamux_t *mux, const char *type, const char *config)
+{
+    oih_msg_t resp;
+    if (!call(mux, OIH_MT_NEW_SERVICE, service_body(type, config), OIH_MT_JSON_RESPONSE, &resp)) {
+        fprintf(stderr, "no JsonResponse for disabled service %s\n", type);
+        g_failures++;
+        return;
+    }
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    CHECK(strcmp(oih_msg_str(&resp, "Msg", ""), "Failed") == 0);
+    CHECK(strcmp(oih_msg_str(&resp, "Result", ""), "Unknown service type") == 0);
+    oih_msg_free(&resp);
+}
+
+/* capabilities.disabled：被关闭的能力不出现在清单里，请求按"不认识"处理；其余照常 */
+static void test_disabled_capabilities(uint32_t all_caps)
+{
+    oih_gateway_t *gw;
+    oih_yamux_t *mux;
+    oih_stream_t *io;
+    oih_msg_t resp;
+    cJSON *j, *o;
+    uint8_t buf[64];
+    char cfg[160];
+
+    /* 关掉一部分；不认识的 id（含本实现没有的 files）与多余的分隔符被忽略 */
+    gw = start_trimmed_gateway("udp, portscan  desktop,multicast,ws,serial,,files,no-such-cap", &mux);
+    CHECK(oih_gateway_capabilities(gw) ==
+          (all_caps & ~(OIH_CAP_UDP | OIH_CAP_PORTSCAN | OIH_CAP_DESKTOP | OIH_CAP_MULTICAST | OIH_CAP_WS |
+                        OIH_CAP_SERIAL)));
+    j = gateway_info(mux);
+    REQUIRE(j != NULL);
+    check_capability_list(j, oih_gateway_capabilities(gw));
+    CHECK(find_capability(j, "udp") == NULL && find_capability(j, "portscan") == NULL);
+    CHECK(find_capability(j, "desktop") == NULL && find_capability(j, "multicast") == NULL);
+    CHECK(find_capability(j, "ws") == NULL && find_capability(j, "serial") == NULL);
+    CHECK(find_capability(j, "mdns") != NULL && find_capability(j, "sysstatus") != NULL);
+    CHECK(find_capability(j, "p2p") != NULL);
+    cJSON_Delete(j);
+
+    /* 连接类：关流，不回任何数据 */
+    io = request(mux, OIH_MT_CONNECT_UDP, connect_body("127.0.0.1", g_udp_echo_port));
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+    o = cJSON_CreateObject();
+    snprintf(cfg, sizeof(cfg), "ws://127.0.0.1:%u/", (unsigned)g_echo_port);
+    cJSON_AddStringToObject(o, "TargetUrl", cfg);
+    cJSON_AddStringToObject(o, "Protocol", "");
+    cJSON_AddStringToObject(o, "Origin", "http://127.0.0.1/");
+    io = request(mux, OIH_MT_CONNECT_WS, o);
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "PortName", "/dev/null");
+    cJSON_AddNumberToObject(o, "BaudRate", 9600);
+    io = request(mux, OIH_MT_CONNECT_SERIAL, o);
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+
+    /* 子服务：Unknown service type（流式的 ListenMulticastUDP 也一样） */
+    snprintf(cfg, sizeof(cfg), "{\"Host\":\"127.0.0.1\",\"StartPort\":%d,\"EndPort\":%d}", g_echo_port, g_echo_port);
+    expect_unknown_service(mux, "scanPort", cfg);
+    expect_unknown_service(mux, "ListenMulticastUDP", "224.0.0.50:9898");
+    expect_unknown_service(mux, "files", "{\"op\":\"list\",\"path\":\"/\"}");
+
+    /* 没关掉的与核心的照常工作 */
+    CHECK(ping(mux));
+    CHECK(tcp_echo_via(mux, 1000, 7));
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("GetSystemStatus", ""), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+    oih_yamux_destroy(mux);
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_gateway_free(gw);
+
+    /* 全部关掉：清单为空数组，信息照常应答 */
+    gw = start_trimmed_gateway("stcp,udp,ws,ssh,serial,mdns,portscan,sysstatus,ipv6,multicast,tap,tun,p2p,desktop",
+                               &mux);
+    CHECK(oih_gateway_capabilities(gw) == 0);
+    j = gateway_info(mux);
+    REQUIRE(j != NULL);
+    CHECK(cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(j, "capabilities")));
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(j, "capabilities")) == 0);
+    CHECK(strcmp(oih_json_str(j, "name", ""), "gateway-c") == 0);
+    cJSON_Delete(j);
+    expect_unknown_service(mux, "GetSystemStatus", "");
+    expect_unknown_service(mux, "mDNSFind", "{\"Service\":\"_http._tcp\",\"Domain\":\"local\",\"Second\":1}");
+    expect_unknown_service(mux, "GetIPv6Addr", "{\"RunId\":\"\",\"Ipv6AddrIp\":\"::1\",\"Ipv6AddrPort\":1}");
+    expect_unknown_service(mux, "tap", "");
+    expect_unknown_service(mux, "tun", "");
+    io = request(mux, OIH_MT_CONNECT_STCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+    o = connect_body("127.0.0.1", 22);
+    cJSON_AddStringToObject(o, "UserName", "u");
+    cJSON_AddStringToObject(o, "PassWord", "p");
+    io = request(mux, OIH_MT_CONNECT_SSH, o);
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+    CHECK(ping(mux));
+    CHECK(tcp_echo_via(mux, 1000, 8));
+    oih_yamux_destroy(mux);
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_gateway_free(gw);
+}
+
 /* 工作连接（PROTOCOL §5.2）+ 其上的子会话；以及主会话流上的嵌套子会话 */
 static void test_work_conn_and_sub_session(oih_yamux_t *mux, oih_yamux_t **relay_out)
 {
@@ -998,6 +1316,8 @@ int main(void)
     static const char *const text[] = { "name=unit", "id=1" };
     static const char *const ipv4[] = { "127.0.0.1" };
     oih_service_entry_t svc;
+    uint64_t created_ms;
+    uint32_t all_caps;
     int i;
 
     test_init();
@@ -1015,6 +1335,7 @@ int main(void)
     cfg.reconnect_max_ms = 400;
     cfg.scan_timeout_ms = 300;
     cfg.on_delete_token = on_delete_token;
+    created_ms = oih_pal_now_ms();
     gw = oih_gateway_new(&cfg);
     REQUIRE(gw != NULL);
     memset(&svc, 0, sizeof(svc));
@@ -1058,6 +1379,9 @@ int main(void)
     test_check_status(mux);
     fprintf(stderr, "[ RUN ] services\n");
     test_services(mux);
+    fprintf(stderr, "[ RUN ] gateway_info\n");
+    test_gateway_info(gw, mux, created_ms);
+    all_caps = oih_gateway_capabilities(gw);
     fprintf(stderr, "[ RUN ] listen_multicast\n");
     test_listen_multicast(mux);
     fprintf(stderr, "[ RUN ] serial_port\n");
@@ -1081,6 +1405,9 @@ int main(void)
     oih_yamux_destroy(mux);
     CHECK(oih_gateway_stop(gw, 10000) == 0);
     oih_gateway_free(gw);
+
+    fprintf(stderr, "[ RUN ] disabled_capabilities\n");
+    test_disabled_capabilities(all_caps);
 
     tcp_echo_stop(&echo);
     udp_srv_stop(&udp_echo);

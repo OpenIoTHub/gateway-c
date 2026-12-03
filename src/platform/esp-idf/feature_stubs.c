@@ -6,6 +6,9 @@
  * 行为与"该能力不可用"一致——关流或返回失败，访问端立即得到结果而不是等超时。
  *
  * 每个替身只在对应的 CONFIG_OIH_* 关闭时才编译，签名取自核心的头文件（签名变化会在编译期报错）。
+ *
+ * 被裁掉的能力同时由组件的 CMakeLists.txt 定义 OIH_DISABLE_*（见 oih_config.h），核心据此不把它们
+ * 列进 GetGatewayInfo 的能力清单，并在分发时就拒绝对应的请求；替身是链接所需，也是最后一道防线。
  */
 #include <stdio.h>
 #include <string.h>
@@ -59,7 +62,8 @@ oih_stream_t *oih_ws_dial(const char *url, const char *protocol, const char *ori
 
 #if !CONFIG_OIH_MDNS_FIND && !CONFIG_OIH_MDNS_RESPONDER
 
-/* 对应 oih_mdns.c：不做网络浏览，mDNSFind 只返回本机注册的服务 */
+/* 对应 oih_mdns.c：只为链接通过。组件的 CMakeLists.txt 这时定义 OIH_DISABLE_MDNS=1，
+ * 核心不提供 mDNSFind（能力清单里没有 mdns，请求回 Unknown service type），不会走到这里 */
 int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJSON *array)
 {
     (void)service;

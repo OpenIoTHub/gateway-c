@@ -465,6 +465,10 @@ int oih_pal_sysinfo(oih_sysinfo_t *si)
         copy_str(si->os, sizeof(si->os), "linux"); /* gopsutil 报告的是内核类型 */
         copy_str(si->platform, sizeof(si->platform), "android");
     }
+    if (gethostname(si->hostname, sizeof(si->hostname)) != 0) {
+        si->hostname[0] = '\0';
+    }
+    si->hostname[sizeof(si->hostname) - 1] = '\0'; /* 被截断时不保证有结尾的 NUL */
     if (uname(&un) == 0) {
         copy_str(si->kernel_arch, sizeof(si->kernel_arch), un.machine);
         copy_str(si->kernel_version, sizeof(si->kernel_version), un.release);

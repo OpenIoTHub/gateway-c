@@ -46,6 +46,9 @@ struct oih_gateway {
     oih_mutex_t *mx;
     oih_cond_t *cond; /* 线程退出 / 停止通知 */
 
+    uint32_t caps;     /* 提供的能力（OIH_CAP_*），创建后不变 */
+    uint64_t start_ms; /* 创建时刻（单调时钟），GetGatewayInfo 的 uptime 由它算出 */
+
     oih_server_t *servers;
     bool stopping;
     int n_threads; /* 存活的服务器线程与处理线程数 */
