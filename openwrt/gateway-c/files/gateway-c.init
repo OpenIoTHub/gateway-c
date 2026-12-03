@@ -1,0 +1,62 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/gateway-c
+# Identity (uuid) and login tokens, written by the daemon. Kept across sysupgrade.
+CONF=/etc/gateway-c/gateway-c.yaml
+
+valid_port() {
+	case "$1" in
+		*[!0-9]*|"") return 1 ;;
+	esac
+	[ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+start_service() {
+	local enabled http_port http_lan grpc_port ipv6_listen log_level disabled_list disabled cap
+
+	config_load gateway-c
+	config_get_bool enabled main enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get http_port main http_port 34323
+	config_get_bool http_lan main http_lan 0
+	config_get grpc_port main grpc_port 55443
+	config_get_bool ipv6_listen main ipv6_listen 0
+	config_get log_level main log_level info
+	# a list (or a space separated option) of capability ids
+	config_get disabled_list main disabled
+	for cap in $disabled_list; do
+		case "$cap" in
+			*[!a-z0-9]*) ;;
+			*) disabled="${disabled:+$disabled,}$cap" ;;
+		esac
+	done
+
+	valid_port "$http_port" || http_port=34323
+	valid_port "$grpc_port" || grpc_port=55443
+	case "$log_level" in
+		debug|info|warn|error) ;;
+		*) log_level=info ;;
+	esac
+
+	mkdir -p "${CONF%/*}"
+
+	procd_open_instance
+	procd_set_param command "$PROG" -c "$CONF" --quiet --http-port "$http_port" --grpc-port "$grpc_port"
+	[ "$http_lan" -eq 1 ] || procd_append_param command --http-addr 127.0.0.1
+	[ "$ipv6_listen" -eq 1 ] && procd_append_param command --ipv6-listen
+	[ -n "$disabled" ] && procd_append_param command --disable "$disabled"
+	procd_set_param env OIH_LOG_LEVEL="$log_level"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param respawn
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger gateway-c
+}

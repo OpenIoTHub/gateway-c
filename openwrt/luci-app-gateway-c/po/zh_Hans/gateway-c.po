@@ -1,0 +1,307 @@
+msgid ""
+msgstr ""
+"Language: zh_Hans\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:305
+msgid "Accept direct IPv6 connections"
+msgstr "接受 IPv6 直连"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:263
+msgid "Access log"
+msgstr "访问日志"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:313
+msgid "Built-in page port"
+msgstr "内置页面端口"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:199
+msgid "Cancel"
+msgstr "取消"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:238
+msgid "Collecting data…"
+msgstr "正在收集数据…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:123
+msgid "Connected"
+msgstr "已连接"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:123
+msgid "Connecting…"
+msgstr "正在连接…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:273
+msgid "Count"
+msgstr "次数"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:324
+msgid "Debug"
+msgstr "调试"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:298
+msgid "Disabled features"
+msgstr "关闭的功能"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:294
+msgid "Enable"
+msgstr "启用"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:327
+msgid "Error"
+msgstr "错误"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:178
+msgid "Failed"
+msgstr "失败"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:248
+msgid "Features"
+msgstr "功能"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:299
+msgid ""
+"Features the gateway refuses to provide. Leave empty to provide everything."
+msgstr "网关不提供的功能。留空表示全部提供。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:245
+msgid "Gateway ID"
+msgstr "网关 ID"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:147
+msgid "Get the app"
+msgstr "获取 App"
+
+#: root/usr/share/rpcd/acl.d/luci-app-gateway-c.json:3
+msgid "Grant access to the OpenIoTHub gateway"
+msgstr "授予访问 OpenIoTHub 网关的权限"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:45
+msgid "IPv6 address report"
+msgstr "上报 IPv6 地址"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:325
+msgid "Info"
+msgstr "信息"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:306
+msgid ""
+"Lets the app connect straight to this gateway over IPv6. This entry has no "
+"authentication: anyone who can reach the port can use the gateway. The "
+"firewall must allow the port as well."
+msgstr "让 App 经 IPv6 直接连到本网关。这个入口没有认证：任何能连到该端口的人都能使用本网关。防火墙也需要放行该端口。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:317
+msgid "Local discovery port"
+msgstr "局域网发现端口"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:322
+msgid "Log level"
+msgstr "日志级别"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:43
+msgid "Multicast UDP"
+msgstr "组播 UDP"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:276
+msgid "No access yet."
+msgstr "暂无访问记录。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:122
+msgid "Not registered yet"
+msgstr "尚未注册"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:120
+msgid "Not running"
+msgstr "未运行"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:178
+msgid "OK"
+msgstr "成功"
+
+#: root/usr/share/luci/menu.d/luci-app-gateway-c.json:3
+msgid "OpenIoTHub"
+msgstr "OpenIoTHub"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:283
+msgid "OpenIoTHub Gateway"
+msgstr "OpenIoTHub 网关"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:44
+msgid "Peer-to-peer connections"
+msgstr "P2P 直连"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:41
+msgid "Port scan"
+msgstr "端口扫描"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:233
+msgid "QR code to add this gateway"
+msgstr "添加本网关的二维码"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:48
+msgid "Remote desktop detection"
+msgstr "远程桌面探测"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:214
+msgid "Reset"
+msgstr "重置"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:211
+msgid "Reset failed: %s"
+msgstr "重置失败：%s"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:196
+#: htdocs/luci-static/resources/view/gateway-c.js:254
+msgid "Reset gateway identity"
+msgstr "重置网关身份"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:272
+msgid "Result"
+msgstr "结果"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:120
+msgid "Running"
+msgstr "运行中"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:35
+msgid "SSH terminal"
+msgstr "SSH 终端"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:144
+msgid ""
+"Scan this QR code with the OpenIoTHub app to add this gateway to your "
+"account."
+msgstr "用 OpenIoTHub App（云亿连）扫描此二维码，把本网关添加到你的账号。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:36
+msgid "Serial ports"
+msgstr "串口"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:309
+msgid "Serve the built-in page to the network"
+msgstr "向网络开放内置页面"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:246
+msgid "Server"
+msgstr "服务器"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:243
+msgid "Server connection"
+msgstr "服务器连接"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:242
+msgid "Service"
+msgstr "服务"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:291
+msgid "Settings"
+msgstr "设置"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:228
+msgid "Status"
+msgstr "状态"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:42
+msgid "System status"
+msgstr "系统状态"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:38
+msgid "TLS forwarding"
+msgstr "TLS 转发"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:271
+msgid "Target"
+msgstr "目标"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:318
+msgid ""
+"The app uses this port to find and add this gateway inside the local network."
+msgstr "App 在局域网内通过这个端口发现并添加本网关。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:310
+msgid ""
+"The gateway has its own page with the QR code and the access log. It has no "
+"login. When off, it only listens on this device and is shown here."
+msgstr "网关自带一个显示二维码和访问日志的页面，没有登录保护。关闭时它只在本机监听，内容显示在本页。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:155
+msgid ""
+"The gateway is asking the server for an identity. This needs Internet "
+"access; the QR code appears here as soon as it succeeds."
+msgstr "网关正在向服务器申请身份，需要能访问互联网；申请成功后二维码会显示在这里。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:153
+msgid ""
+"The gateway is not running. Enable it below, then press \"Save & Apply\"."
+msgstr "网关没有运行。请在下方启用，然后点击“保存并应用”。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:284
+msgid ""
+"The gateway lets the OpenIoTHub app reach devices and services in this "
+"network from anywhere. Scan the QR code with the app to add this gateway, "
+"then add hosts and ports in the app."
+msgstr "网关让 OpenIoTHub App 可以从任何地方访问本网络内的设备和服务。用 App 扫描二维码添加本网关，然后在 App 里添加主机和端口。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:323
+msgid "The log is written to the system log."
+msgstr "日志写入系统日志。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:197
+msgid ""
+"This deletes the identity and login of this gateway and requests a new one. "
+"The gateway disappears from the account it was added to and must be added "
+"again with the new QR code."
+msgstr "这会删除本网关的身份和登录凭据，并重新申请。原来添加过它的账号里将看不到这个网关，需要用新的二维码重新添加。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:269
+msgid "Time"
+msgstr "时间"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:270
+msgid "Type"
+msgstr "类型"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:37
+msgid "UDP forwarding"
+msgstr "UDP 转发"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:247
+msgid "Uptime"
+msgstr "运行时间"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:244
+msgid "Version"
+msgstr "版本"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:46
+msgid "Virtual network (tap)"
+msgstr "虚拟网络（tap）"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:47
+msgid "Virtual network (tun)"
+msgstr "虚拟网络（tun）"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:154
+msgid "Waiting for the gateway to start…"
+msgstr "正在等待网关启动…"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:326
+msgid "Warning"
+msgstr "警告"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:39
+msgid "WebSocket forwarding"
+msgstr "WebSocket 转发"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:265
+msgid ""
+"What the app recently asked this gateway to reach. Kept in memory only, "
+"cleared when the gateway restarts."
+msgstr "App 最近让本网关访问了什么。只保存在内存里，网关重启后清空。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:40
+msgid "mDNS device discovery"
+msgstr "mDNS 设备发现"

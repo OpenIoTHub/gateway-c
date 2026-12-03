@@ -1,0 +1,18 @@
+{
+	"luci-app-gateway-c": {
+		"description": "Grant access to the OpenIoTHub gateway",
+		"read": {
+			"ubus": {
+				"service": [ "list" ],
+				"luci.gateway-c": [ "status", "access_log" ]
+			},
+			"uci": [ "gateway-c" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.gateway-c": [ "reset" ]
+			},
+			"uci": [ "gateway-c" ]
+		}
+	}
+}

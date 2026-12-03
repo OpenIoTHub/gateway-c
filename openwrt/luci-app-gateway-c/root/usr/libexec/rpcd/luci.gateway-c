@@ -1,0 +1,52 @@
+#!/bin/sh
+# rpcd plugin for luci-app-gateway-c: hands the gateway's own status page
+# (JSON over loopback) to LuCI, so the browser never talks to it directly.
+
+. /lib/functions.sh
+
+CONF=/etc/gateway-c/gateway-c.yaml
+
+base_url() {
+	local port
+
+	config_load gateway-c
+	config_get port main http_port 34323
+	case "$port" in
+		*[!0-9]*|"") port=34323 ;;
+	esac
+	echo "http://127.0.0.1:$port"
+}
+
+# fetch <path> <fallback>: print the gateway's JSON answer, or the fallback
+# when the gateway is not running or answers something else.
+fetch() {
+	local out
+
+	out="$(uclient-fetch -q -T 3 -O - "$(base_url)$1" 2>/dev/null)"
+	case "$out" in
+		"{"*"}") printf '%s\n' "$out" ;;
+		*) printf '%s\n' "$2" ;;
+	esac
+}
+
+case "$1" in
+	list)
+		echo '{"status":{},"access_log":{},"reset":{}}'
+		;;
+	call)
+		case "$2" in
+			status)
+				fetch '/api/status?qr=1' '{}'
+				;;
+			access_log)
+				fetch '/api/access-log?limit=50' '{"capacity":0,"entries":[]}'
+				;;
+			reset)
+				/etc/init.d/gateway-c stop >/dev/null 2>&1
+				rm -f "$CONF"
+				/etc/init.d/gateway-c start >/dev/null 2>&1
+				echo '{"result":true}'
+				;;
+		esac
+		;;
+esac

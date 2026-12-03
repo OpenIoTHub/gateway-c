@@ -1,0 +1,14 @@
+{
+	"admin/services/gateway-c": {
+		"title": "OpenIoTHub",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "gateway-c"
+		},
+		"depends": {
+			"acl": [ "luci-app-gateway-c" ],
+			"uci": { "gateway-c": true }
+		}
+	}
+}

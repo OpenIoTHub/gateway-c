@@ -1,0 +1,303 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:305
+msgid "Accept direct IPv6 connections"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:263
+msgid "Access log"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:313
+msgid "Built-in page port"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:199
+msgid "Cancel"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:238
+msgid "Collecting data…"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:123
+msgid "Connected"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:123
+msgid "Connecting…"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:273
+msgid "Count"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:324
+msgid "Debug"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:298
+msgid "Disabled features"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:294
+msgid "Enable"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:327
+msgid "Error"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:178
+msgid "Failed"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:248
+msgid "Features"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:299
+msgid ""
+"Features the gateway refuses to provide. Leave empty to provide everything."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:245
+msgid "Gateway ID"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:147
+msgid "Get the app"
+msgstr ""
+
+#: root/usr/share/rpcd/acl.d/luci-app-gateway-c.json:3
+msgid "Grant access to the OpenIoTHub gateway"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:45
+msgid "IPv6 address report"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:325
+msgid "Info"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:306
+msgid ""
+"Lets the app connect straight to this gateway over IPv6. This entry has no "
+"authentication: anyone who can reach the port can use the gateway. The "
+"firewall must allow the port as well."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:317
+msgid "Local discovery port"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:322
+msgid "Log level"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:43
+msgid "Multicast UDP"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:276
+msgid "No access yet."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:122
+msgid "Not registered yet"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:120
+msgid "Not running"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:178
+msgid "OK"
+msgstr ""
+
+#: root/usr/share/luci/menu.d/luci-app-gateway-c.json:3
+msgid "OpenIoTHub"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:283
+msgid "OpenIoTHub Gateway"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:44
+msgid "Peer-to-peer connections"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:41
+msgid "Port scan"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:233
+msgid "QR code to add this gateway"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:48
+msgid "Remote desktop detection"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:214
+msgid "Reset"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:211
+msgid "Reset failed: %s"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:196
+#: htdocs/luci-static/resources/view/gateway-c.js:254
+msgid "Reset gateway identity"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:272
+msgid "Result"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:120
+msgid "Running"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:35
+msgid "SSH terminal"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:144
+msgid ""
+"Scan this QR code with the OpenIoTHub app to add this gateway to your "
+"account."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:36
+msgid "Serial ports"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:309
+msgid "Serve the built-in page to the network"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:246
+msgid "Server"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:243
+msgid "Server connection"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:242
+msgid "Service"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:291
+msgid "Settings"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:228
+msgid "Status"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:42
+msgid "System status"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:38
+msgid "TLS forwarding"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:271
+msgid "Target"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:318
+msgid ""
+"The app uses this port to find and add this gateway inside the local network."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:310
+msgid ""
+"The gateway has its own page with the QR code and the access log. It has no "
+"login. When off, it only listens on this device and is shown here."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:155
+msgid ""
+"The gateway is asking the server for an identity. This needs Internet "
+"access; the QR code appears here as soon as it succeeds."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:153
+msgid ""
+"The gateway is not running. Enable it below, then press \"Save & Apply\"."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:284
+msgid ""
+"The gateway lets the OpenIoTHub app reach devices and services in this "
+"network from anywhere. Scan the QR code with the app to add this gateway, "
+"then add hosts and ports in the app."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:323
+msgid "The log is written to the system log."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:197
+msgid ""
+"This deletes the identity and login of this gateway and requests a new one. "
+"The gateway disappears from the account it was added to and must be added "
+"again with the new QR code."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:269
+msgid "Time"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:270
+msgid "Type"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:37
+msgid "UDP forwarding"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:247
+msgid "Uptime"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:244
+msgid "Version"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:46
+msgid "Virtual network (tap)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:47
+msgid "Virtual network (tun)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:154
+msgid "Waiting for the gateway to start…"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:326
+msgid "Warning"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:39
+msgid "WebSocket forwarding"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:265
+msgid ""
+"What the app recently asked this gateway to reach. Kept in memory only, "
+"cleared when the gateway restarts."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:40
+msgid "mDNS device discovery"
+msgstr ""
