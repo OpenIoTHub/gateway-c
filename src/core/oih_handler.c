@@ -21,6 +21,68 @@ static const char *TAG = "handle";
 #define MAX_WORK_CONN_HOPS 4
 #define WORK_CONN_DIAL_TIMEOUT_MS 10000
 
+/* ---------------- 访问日志（PROTOCOL §12.1） ---------------- */
+
+/* 这几个函数在拨号结果出来之后调用（而不是转发结束之后），target 的缓冲只在调用期间占用栈。
+ * 记录先于关流 / 开始转发：访问端看到结果时，记录已经在日志里了。 */
+
+static void log_host_port(oih_gateway_t *gw, const char *type, const char *host, int port, bool ok, const char *err)
+{
+    char target[OIH_ACCESS_LOG_TARGET_MAX + 1];
+
+    if (oih_gateway_access_log_capacity(gw) <= 0) {
+        return;
+    }
+    oih_access_format_host_port(target, sizeof(target), host, port);
+    oih_gateway_access_record(gw, type, target, ok, err);
+}
+
+/* URL 里的 userinfo、查询串与片段可能带凭据，不记 */
+static void log_url(oih_gateway_t *gw, const char *type, const char *url, bool ok, const char *err)
+{
+    char target[OIH_ACCESS_LOG_TARGET_MAX + 1];
+
+    if (oih_gateway_access_log_capacity(gw) <= 0) {
+        return;
+    }
+    oih_access_sanitize_url(target, sizeof(target), url);
+    if (!ok && memchr(url, '@', strcspn(url, "?#")) != NULL) {
+        /* 拨号的报错里会带上主机名（"lookup <host>: ..."），而 oih_ws_dial 不认 userinfo，
+         * 会把它当成主机名的一部分：URL 里有 '@' 时不记原始报错，免得凭据从 error 里漏出去 */
+        err = "dial failed";
+    }
+    oih_gateway_access_record(gw, type, target, ok, err);
+}
+
+/* 被裁剪 / 关闭的能力的请求：记为失败，原因 disabled。P2P 协商不记。
+ * ConnectSSH 的用户名与口令不记。 */
+static void log_disabled(oih_gateway_t *gw, const oih_msg_t *m)
+{
+    const char *type;
+
+    if (oih_msg_is(m, OIH_MT_CONNECT_WS) || oih_msg_is(m, OIH_MT_CONNECT_WSS)) {
+        log_url(gw, oih_msg_is(m, OIH_MT_CONNECT_WSS) ? OIH_ACCESS_WSS : OIH_ACCESS_WS,
+                oih_msg_str(m, "TargetUrl", ""), false, OIH_ACCESS_ERR_DISABLED);
+        return;
+    }
+    if (oih_msg_is(m, OIH_MT_CONNECT_SERIAL)) {
+        oih_gateway_access_record(gw, OIH_ACCESS_SERIAL, oih_msg_str(m, "PortName", ""), false,
+                                  OIH_ACCESS_ERR_DISABLED);
+        return;
+    }
+    if (oih_msg_is(m, OIH_MT_CONNECT_STCP)) {
+        type = OIH_ACCESS_STCP;
+    } else if (oih_msg_is(m, OIH_MT_CONNECT_UDP)) {
+        type = OIH_ACCESS_UDP;
+    } else if (oih_msg_is(m, OIH_MT_CONNECT_SSH)) {
+        type = OIH_ACCESS_SSH;
+    } else {
+        return;
+    }
+    log_host_port(gw, type, oih_msg_str(m, "TargetIP", ""), oih_msg_int(m, "TargetPort", 0), false,
+                  OIH_ACCESS_ERR_DISABLED);
+}
+
 /* ---------------- 转发 ---------------- */
 
 /* 把流与目标连接对接，结束后释放两者 */
@@ -41,7 +103,9 @@ static void do_connect_tcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     snprintf(host, sizeof(host), "%s", oih_msg_str(m, "TargetIP", ""));
     oih_msg_free(m);
     OIH_LOGI(TAG, "处理TCP连接: %s:%d", host, port);
+    err[0] = '\0';
     t = oih_stream_tcp_dial(host, port, gw->cfg.dial_timeout_ms, err, sizeof(err));
+    log_host_port(gw, OIH_ACCESS_TCP, host, port, t != NULL, err[0] ? err : "dial failed");
     if (!t) {
         OIH_LOGW(TAG, "TCP连接失败: %s:%d: %s", host, port, err);
         oih_stream_destroy(io); /* 拨号失败必须关流，让访问端立即得到 EOF */
@@ -59,7 +123,9 @@ static void do_connect_stcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     snprintf(host, sizeof(host), "%s", oih_msg_str(m, "TargetIP", ""));
     oih_msg_free(m);
     OIH_LOGI(TAG, "处理STCP连接: %s:%d", host, port);
+    err[0] = '\0';
     t = oih_tls_dial(host, port, gw->cfg.dial_timeout_ms, err, sizeof(err));
+    log_host_port(gw, OIH_ACCESS_STCP, host, port, t != NULL, err[0] ? err : "dial failed");
     if (!t) {
         OIH_LOGW(TAG, "STCP连接失败: %s:%d: %s", host, port, err);
         oih_stream_destroy(io);
@@ -78,6 +144,7 @@ static void do_connect_udp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     oih_msg_free(m);
     OIH_LOGI(TAG, "处理UDP连接: %s:%d", host, port);
     t = oih_stream_udp_dial(host, port, OIH_AF_INET); /* 与 Go 版一致用 udp4 */
+    log_host_port(gw, OIH_ACCESS_UDP, host, port, t != NULL, "dial udp failed");
     if (!t) {
         OIH_LOGW(TAG, "UDP连接失败: %s:%d", host, port);
         oih_stream_destroy(io);
@@ -97,7 +164,9 @@ static void do_connect_ws(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, boo
     snprintf(origin, sizeof(origin), "%s", oih_msg_str(m, "Origin", ""));
     oih_msg_free(m);
     OIH_LOGI(TAG, "处理WebSocket%s连接: %s", secure ? " Secure" : "", url);
+    err[0] = '\0';
     t = oih_ws_dial(url, proto, origin, gw->cfg.dial_timeout_ms, err, sizeof(err));
+    log_url(gw, secure ? OIH_ACCESS_WSS : OIH_ACCESS_WS, url, t != NULL, err[0] ? err : "dial failed");
     if (!t) {
         OIH_LOGW(TAG, "WebSocket连接失败: %s: %s", url, err);
         oih_stream_destroy(io);
@@ -136,6 +205,8 @@ static void do_connect_ssh(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
         }
         free(password);
     }
+    /* 只记 host:port：用户名与口令不进访问日志 */
+    log_host_port(gw, OIH_ACCESS_SSH, host, port, t != NULL, err[0] ? err : "out of memory");
     if (!t) {
         OIH_LOGW(TAG, "SSH连接失败: %s@%s:%d: %s", user, host, port, err[0] ? err : "out of memory");
         oih_stream_destroy(io);
@@ -206,10 +277,13 @@ static void do_connect_serial(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     port = oih_serial_open(&opts, err, sizeof(err));
     if (!port) {
         OIH_LOGW(TAG, "串口连接失败: %s: %s", name, err[0] ? err : "not supported on this platform");
+        oih_gateway_access_record(gw, OIH_ACCESS_SERIAL, name, false,
+                                  err[0] ? err : "not supported on this platform");
         oih_stream_destroy(io);
         return;
     }
     ss = (serial_stream_t *)calloc(1, sizeof(*ss));
+    oih_gateway_access_record(gw, OIH_ACCESS_SERIAL, name, ss != NULL, "out of memory");
     if (!ss) {
         oih_serial_close(port);
         oih_stream_destroy(io);
@@ -368,6 +442,7 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
         if ((msg_capability(&m) & ~gw->caps) != 0) {
             /* 被裁剪的能力（配置关闭、未编入或平台做不了）：按"不认识这个请求"处理，关流 */
             OIH_LOGW(TAG, "未提供的能力: %s", m.type);
+            log_disabled(gw, &m);
             oih_stream_destroy(io);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_TCP)) {
             do_connect_tcp(gw, io, &m);

@@ -17,6 +17,7 @@ set(srcs
     "${GWC_CORE}/oih_gateway.c"
     "${GWC_CORE}/oih_handler.c"
     "${GWC_CORE}/oih_services.c"
+    "${GWC_CORE}/oih_access_log.c"
     "${GWC_PLAT}/pal_esp.c"
     "${GWC_PLAT}/sysinfo_esp.c"
     "${GWC_PLAT}/serial_esp.c"
@@ -122,6 +123,10 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC
     OIH_KCP_SND_WND=${CONFIG_OIH_KCP_SND_WND}
     OIH_KCP_RCV_WND=${CONFIG_OIH_KCP_RCV_WND}
     OIH_STORE_MAX_TOKENS=${CONFIG_OIH_MAX_SERVERS}
+    # 访问日志（PROTOCOL §12.1）：网关对象里的定长数组；容量为 0 时不编入
+    OIH_ACCESS_LOG_CAPACITY=${CONFIG_OIH_ACCESS_LOG_CAPACITY}
+    OIH_ACCESS_LOG_TARGET_MAX=${CONFIG_OIH_ACCESS_LOG_TARGET_MAX}
+    OIH_ACCESS_LOG_ERROR_MAX=${CONFIG_OIH_ACCESS_LOG_ERROR_MAX}
 )
 if(CONFIG_OIH_FEC_RECOVER)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_FEC_RECOVER=1)

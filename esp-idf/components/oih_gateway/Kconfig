@@ -238,6 +238,32 @@ menu "OpenIoTHub gateway (gateway-c core)"
             range 1 256
             default 16
 
+        config OIH_ACCESS_LOG_CAPACITY
+            int "Access log: entries kept in RAM (0 = compiled out)"
+            range 0 200
+            default 32
+            help
+                访问日志（docs/PROTOCOL.md §12.1）：访问端最近让网关做了什么（类型、目标、是否成功）。
+                记录放在网关对象里的一个定长数组中，满了以后覆盖最旧的，不写 Flash；
+                占用的内存 = 条数 × 每条大小（每条约为下面两项之和再加 24 字节，
+                缺省 32 × 216 字节 ≈ 7 KiB，随网关对象一次分配）。
+                桌面版的缺省是 200 条。设为 0 时不编入这项功能，/api/access-log 返回空列表。
+
+        config OIH_ACCESS_LOG_TARGET_MAX
+            int "Access log: max bytes of a target"
+            range 32 256
+            default 128
+            help
+                每条记录里 target（host:port、URL、串口名、子服务类型）的最大字节数，
+                超出的在 UTF-8 字符边界截断。§12.1 约定的上限是 256，这里为了省内存缺省取小一些。
+
+        config OIH_ACCESS_LOG_ERROR_MAX
+            int "Access log: max bytes of an error text"
+            range 16 128
+            default 64
+            help
+                每条记录里失败原因的最大字节数（§12.1 约定的上限是 128）。
+
         config OIH_KCP_SND_WND
             int "KCP send window (segments)"
             depends on OIH_P2P

@@ -18,51 +18,63 @@ static const char *TAG = "service";
 void oih_check_status_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
 {
     char type[16], addr[300], host[256], err[200];
-    int port = 0;
+    char target[OIH_ACCESS_LOG_TARGET_MAX + 1];
+    const char *message = "";
+    oih_stream_t *t = NULL;
+    int port = 0, code = 1;
+    size_t n;
 
-    (void)gw;
     snprintf(type, sizeof(type), "%s", oih_msg_str(m, "Type", ""));
     snprintf(addr, sizeof(addr), "%s", oih_msg_str(m, "Addr", ""));
     oih_msg_free(m);
 
+    err[0] = '\0';
     if (strcmp(type, "tcp") != 0 && strcmp(type, "udp") != 0 && strcmp(type, "tls") != 0) {
-        oih_msg_write_check_status(io, 1, "type not support");
+        message = "type not support";
     } else if (oih_split_host_port(addr, host, sizeof(host), &port) != OIH_OK || port <= 0) {
         snprintf(err, sizeof(err), "address %.120s: missing or invalid port", addr);
-        oih_msg_write_check_status(io, 1, err);
+        message = err;
     } else if (strcmp(type, "tcp") == 0) {
         /* 与 Go 版一致：1 秒内连上即在线 */
-        oih_stream_t *t = oih_stream_tcp_dial(host, port, 1000, err, sizeof(err));
-        if (t) {
-            oih_stream_destroy(t);
-            oih_msg_write_check_status(io, 0, "");
-        } else {
-            oih_msg_write_check_status(io, 1, err);
-        }
+        t = oih_stream_tcp_dial(host, port, 1000, err, sizeof(err));
+        message = err;
     } else if (strcmp(type, "udp") == 0) {
         /* 与 Go 的 net.DialTimeout("udp") 一致：地址可解析、本地套接字可建立即成功 */
-        oih_stream_t *t = oih_stream_udp_dial(host, port, OIH_AF_UNSPEC);
-        if (t) {
-            oih_stream_destroy(t);
-            oih_msg_write_check_status(io, 0, "");
-        } else {
-            oih_msg_write_check_status(io, 1, "dial udp failed");
-        }
+        t = oih_stream_udp_dial(host, port, OIH_AF_UNSPEC);
+        message = "dial udp failed";
     } else {
-        oih_stream_t *t = oih_tls_dial(host, port, 10000, err, sizeof(err));
-        if (t) {
-            oih_stream_destroy(t);
-            oih_msg_write_check_status(io, 0, "");
-        } else {
-            oih_msg_write_check_status(io, 1, err);
-        }
+        t = oih_tls_dial(host, port, 10000, err, sizeof(err));
+        message = err;
     }
+    if (t) {
+        oih_stream_destroy(t);
+        code = 0;
+        message = "";
+    }
+    /* 访问日志（PROTOCOL §12.1）：target 为 <type>://<addr>；先记再应答 */
+    n = oih_access_copy_utf8(target, sizeof(target), type);
+    n += oih_access_copy_utf8(target + n, sizeof(target) - n, "://");
+    oih_access_copy_utf8(target + n, sizeof(target) - n, addr);
+    oih_gateway_access_record(gw, OIH_ACCESS_CHECK, target, code == 0, message);
+
+    oih_msg_write_check_status(io, code, message);
     oih_stream_destroy(io);
+}
+
+/* ---------------- 子服务的应答 ---------------- */
+
+/* 写 models.JsonResponse 并记访问日志（PROTOCOL §12.1）：code 为 0 才算成功，失败的原因取 result。
+ * 先记再写：访问端读到应答时，记录已经在日志里了。 */
+static void svc_reply(oih_gateway_t *gw, oih_stream_t *io, const char *type, int code, const char *msg,
+                      const char *result)
+{
+    oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, code == 0, result);
+    oih_msg_write_json_response(io, code, msg, result);
 }
 
 /* ---------------- GetSystemStatus ---------------- */
 
-static void svc_system_status(oih_stream_t *io)
+static void svc_system_status(oih_gateway_t *gw, oih_stream_t *io)
 {
     oih_sysinfo_t *si = (oih_sysinfo_t *)calloc(1, sizeof(*si));
     cJSON *root = cJSON_CreateObject();
@@ -73,7 +85,7 @@ static void svc_system_status(oih_stream_t *io)
     if (!si || !root) {
         free(si);
         cJSON_Delete(root);
-        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        svc_reply(gw, io, "GetSystemStatus", 1, "Failed", "out of memory");
         return;
     }
     oih_pal_sysinfo(si); /* 取不到的字段保持 0/空 */
@@ -134,10 +146,10 @@ static void svc_system_status(oih_stream_t *io)
     cJSON_Delete(root);
     free(si);
     if (text) {
-        oih_msg_write_json_response(io, 0, "Success", text);
+        svc_reply(gw, io, "GetSystemStatus", 0, "Success", text);
         free(text);
     } else {
-        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        svc_reply(gw, io, "GetSystemStatus", 1, "Failed", "out of memory");
     }
 }
 
@@ -194,7 +206,7 @@ static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
     if (!si || !root) {
         free(si);
         cJSON_Delete(root);
-        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        svc_reply(gw, io, "GetGatewayInfo", 1, "Failed", "out of memory");
         return;
     }
     oih_pal_sysinfo(si); /* 取不到的字段保持 0/空 */
@@ -234,10 +246,10 @@ static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
     text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (text) {
-        oih_msg_write_json_response(io, 0, "Success", text);
+        svc_reply(gw, io, "GetGatewayInfo", 0, "Success", text);
         free(text);
     } else {
-        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        svc_reply(gw, io, "GetGatewayInfo", 1, "Failed", "out of memory");
     }
 }
 
@@ -299,7 +311,7 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
 
     if (!cJSON_IsObject(cfg)) {
         cJSON_Delete(cfg);
-        oih_msg_write_json_response(io, 1, "Failed", "invalid scanPort config");
+        svc_reply(gw, io, "scanPort", 1, "Failed", "invalid scanPort config");
         return;
     }
     snprintf(host, sizeof(host), "%s", oih_json_str(cfg, "Host", ""));
@@ -316,7 +328,7 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
     memset(&ctx, 0, sizeof(ctx));
     if (end < start || oih_pal_resolve(host, 0, OIH_AF_UNSPEC, &ctx.addr, 1) <= 0) {
         /* 空区间或主机无法解析：没有开放端口 */
-        oih_msg_write_json_response(io, 0, "Success", "[]");
+        svc_reply(gw, io, "scanPort", 0, "Success", "[]");
         return;
     }
     OIH_LOGI(TAG, "scanPort %s %d-%d", host, start, end);
@@ -342,7 +354,7 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
         }
         free(ctx.open);
         free(threads);
-        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        svc_reply(gw, io, "scanPort", 1, "Failed", "out of memory");
         return;
     }
     /* 并发受限：workers 个线程从共享计数器取端口 */
@@ -396,6 +408,7 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
 
     if (aborted) {
         free(ctx.open);
+        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "scanPort", false, "canceled by the client");
         return;
     }
     arr = cJSON_CreateArray();
@@ -408,10 +421,10 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
     text = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
     if (text) {
-        oih_msg_write_json_response(io, 0, "Success", text);
+        svc_reply(gw, io, "scanPort", 0, "Success", text);
         free(text);
     } else {
-        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        svc_reply(gw, io, "scanPort", 1, "Failed", "out of memory");
     }
 }
 
@@ -458,7 +471,7 @@ static void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, const char *confi
 
     if (!cJSON_IsObject(cfg)) {
         cJSON_Delete(cfg);
-        oih_msg_write_json_response(io, 1, "Failed", "invalid mDNSFind config");
+        svc_reply(gw, io, "mDNSFind", 1, "Failed", "invalid mDNSFind config");
         return;
     }
     oih_strlcpy(service, sizeof(service), oih_json_str(cfg, "Service", ""));
@@ -469,7 +482,7 @@ static void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, const char *confi
     /* 与 Go 版一致：浏览 Second×250ms，然后追加本机注册的服务 */
     arr = cJSON_CreateArray();
     if (!arr) {
-        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        svc_reply(gw, io, "mDNSFind", 1, "Failed", "out of memory");
         return;
     }
     if (seconds > 120) {
@@ -509,10 +522,10 @@ static void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, const char *confi
     text = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
     if (text) {
-        oih_msg_write_json_response(io, 0, "Success", text);
+        svc_reply(gw, io, "mDNSFind", 0, "Success", text);
         free(text);
     } else {
-        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        svc_reply(gw, io, "mDNSFind", 1, "Failed", "out of memory");
     }
 }
 
@@ -551,8 +564,8 @@ static void mcast_destroy(oih_stream_t *s)
     free(ms);
 }
 
-/* 成功时接管 io 并返回 true（流式服务，无应答消息） */
-static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char *config)
+/* 成功时接管 io 并返回 true（流式服务，无应答消息）；失败时 *why 是一句原因 */
+static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char *config, const char **why)
 {
     char host[128];
     int port = 0;
@@ -563,6 +576,7 @@ static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char
     if (oih_split_host_port(config, host, sizeof(host), &port) != OIH_OK ||
         oih_addr_parse(host, (uint16_t)port, &group) != OIH_OK) {
         OIH_LOGW(TAG, "ListenMulticastUDP: 地址非法: %s", config);
+        *why = "invalid multicast address";
         return false;
     }
     memset(&bind_addr, 0, sizeof(bind_addr));
@@ -571,16 +585,19 @@ static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char
     sock = oih_sock_udp_open(group.family, &bind_addr, OIH_UDP_REUSEADDR);
     if (!sock) {
         OIH_LOGW(TAG, "ListenMulticastUDP: 绑定端口 %d 失败", port);
+        *why = "bind failed";
         return false;
     }
     if (oih_sock_udp_join_group(sock, &group) != OIH_OK) {
         OIH_LOGW(TAG, "ListenMulticastUDP: 加入组播组 %s 失败", host);
         oih_sock_close(sock);
+        *why = "join multicast group failed";
         return false;
     }
     ms = (mcast_stream_t *)calloc(1, sizeof(*ms));
     if (!ms) {
         oih_sock_close(sock);
+        *why = "out of memory";
         return false;
     }
     ms->base.read = mcast_read;
@@ -589,6 +606,8 @@ static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char
     ms->base.destroy = mcast_destroy;
     ms->sock = sock;
     OIH_LOGI(TAG, "ListenMulticastUDP %s", config);
+    /* 流式服务没有应答消息：监听建立即成功，在开始转发之前记访问日志 */
+    oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "ListenMulticastUDP", true, "");
     oih_pump_join(io, &ms->base, 2048, gw->cfg.udp_max_datagram, gw->cfg.handler_stack);
     oih_stream_destroy(&ms->base);
     oih_stream_destroy(io);
@@ -639,9 +658,13 @@ static bool svc_tuntap(oih_gateway_t *gw, oih_stream_t *io, const char *type)
     dev = oih_tuntap_open(err, sizeof(err));
     if (!dev) {
         OIH_LOGW(TAG, "%s: 创建虚拟网卡失败: %s", type, err[0] ? err : "not supported on this platform");
+        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false,
+                                  err[0] ? err : "not supported on this platform");
         return false;
     }
     ts = (tuntap_stream_t *)calloc(1, sizeof(*ts));
+    /* 流式服务没有应答消息：网卡建好即成功，在开始转发之前记访问日志 */
+    oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, ts != NULL, "out of memory");
     if (!ts) {
         oih_tuntap_close(dev);
         return false;
@@ -742,7 +765,7 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
 
     if (!cJSON_IsObject(cfg)) {
         cJSON_Delete(cfg);
-        oih_msg_write_json_response(io, 1, "Failed", "invalid GetIPv6Addr config");
+        svc_reply(gw, io, "GetIPv6Addr", 1, "Failed", "invalid GetIPv6Addr config");
         return;
     }
     oih_strlcpy(ip, sizeof(ip), oih_json_str(cfg, "Ipv6AddrIp", ""));
@@ -762,7 +785,7 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
         local_global_ipv6(my_ip, sizeof(my_ip));
     }
     snprintf(result, sizeof(result), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"%s\",\"Ipv6AddrPort\":%d}", my_ip, my_port);
-    oih_msg_write_json_response(io, 0, "Success", result);
+    svc_reply(gw, io, "GetIPv6Addr", 0, "Success", result);
 
     task = (ipv6_task_t *)calloc(1, sizeof(*task));
     if (!task) {
@@ -802,11 +825,13 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     char type[64];
     char *config;
     const char *cs = oih_msg_str(m, "Config", "");
+    const char *why = "failed";
     size_t clen = strlen(cs);
 
     snprintf(type, sizeof(type), "%s", oih_msg_str(m, "Type", ""));
     config = (char *)malloc(clen + 1);
     if (!config) {
+        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, "out of memory");
         oih_msg_free(m);
         oih_stream_destroy(io);
         return;
@@ -818,11 +843,12 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     if ((service_capability(type) & ~gw->caps) != 0) {
         /* 被裁剪的能力（配置关闭、未编入或平台做不了）：与不认识的类型同样应答 */
         OIH_LOGW(TAG, "未提供的子服务: %s", type);
+        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, OIH_ACCESS_ERR_DISABLED);
         oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
     } else if (strcmp(type, "GetGatewayInfo") == 0) {
         svc_gateway_info(gw, io); /* Config 忽略 */
     } else if (strcmp(type, "GetSystemStatus") == 0) {
-        svc_system_status(io);
+        svc_system_status(gw, io);
     } else if (strcmp(type, "scanPort") == 0) {
         svc_scan_port(gw, io, config);
     } else if (strcmp(type, "mDNSFind") == 0) {
@@ -830,10 +856,11 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     } else if (strcmp(type, "GetIPv6Addr") == 0) {
         svc_get_ipv6_addr(gw, io, config);
     } else if (strcmp(type, "ListenMulticastUDP") == 0) {
-        if (svc_listen_multicast(gw, io, config)) {
+        if (svc_listen_multicast(gw, io, config, &why)) {
             free(config);
             return; /* io 已释放 */
         }
+        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, why);
 #if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
     } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {
         if (svc_tuntap(gw, io, type)) {
@@ -845,6 +872,7 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     } else {
         /* 不认识的类型，包括本实现不提供的扩展能力 files（§6.2）；
          * 不含虚拟网卡支持的构建里 tap / tun 没有对应的能力位，已在上面按同样的方式应答 */
+        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, "unknown service type");
         oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
     }
     free(config);

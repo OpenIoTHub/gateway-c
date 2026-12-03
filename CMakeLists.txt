@@ -18,6 +18,7 @@ set_property(CACHE OIH_WITH_SSH PROPERTY STRINGS AUTO ON OFF)
 option(OIH_WITH_MDNS_RESPONDER "mDNS 通告（_openiothub-gateway._tcp 响应器）" ON)
 option(OIH_WITH_GRPC "HTTP/2 + 一元 gRPC：本地 GatewayLoginManager、首次运行自动申请凭据（后者还需要 TLS）" ON)
 option(OIH_WITH_DESKTOP "扩展能力 desktop：GetGatewayInfo 里报告本机正在监听的远程桌面端口（3389 / 5900）" ON)
+set(OIH_ACCESS_LOG_CAPACITY "" CACHE STRING "访问日志最多保留的条数（留空取 oih_config.h 的缺省 200；0 = 不编入）")
 option(OIH_BUILD_TESTS "构建单元测试" ON)
 option(OIH_STATIC "静态链接可执行文件（musl 等）" OFF)
 set(OIH_BUILD_COMMIT "" CACHE STRING "写入 --version 输出的提交号")
@@ -50,6 +51,7 @@ set(OIH_CORE_SOURCES
     src/core/oih_gateway.c
     src/core/oih_handler.c
     src/core/oih_services.c
+    src/core/oih_access_log.c
     src/core/oih_ws.c
     src/core/oih_mdns.c
     src/core/oih_rs.c
@@ -64,6 +66,13 @@ set(OIH_CORE_SOURCES
 list(APPEND OIH_CORE_SOURCES src/core/oih_ipv6.c)
 # 特性宏（OIH_ENABLE_*）：未定义时对应的源文件编译为空，核心不引用相关的平台接口
 set(OIH_FEATURE_DEFINITIONS "")
+# 访问日志的容量：网关对象里的定长数组，编译期决定
+if(NOT OIH_ACCESS_LOG_CAPACITY STREQUAL "")
+    if(NOT OIH_ACCESS_LOG_CAPACITY MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "OIH_ACCESS_LOG_CAPACITY 必须是非负整数")
+    endif()
+    list(APPEND OIH_FEATURE_DEFINITIONS OIH_ACCESS_LOG_CAPACITY=${OIH_ACCESS_LOG_CAPACITY})
+endif()
 # 远程桌面端口探测只用到 PAL 的 TCP 连接，没有单独的源文件
 if(OIH_WITH_DESKTOP)
     list(APPEND OIH_FEATURE_DEFINITIONS OIH_ENABLE_DESKTOP=1)

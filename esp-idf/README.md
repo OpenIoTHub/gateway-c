@@ -77,9 +77,15 @@ QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention
 
 ## 固件编进了哪些核心文件
 
-`components/oih_gateway/CMakeLists.txt` 按名字列出核心文件，不按目录通配。当前纳入的是日志、工具、流、消息、yamux、网关、转发、子服务，以及按 Kconfig 打开的 WebSocket、P2P（Reed-Solomon、FEC、KCP）、mDNS。
+`components/oih_gateway/CMakeLists.txt` 按名字列出核心文件，不按目录通配。当前纳入的是日志、工具、流、消息、yamux、网关、转发、子服务、访问日志，以及按 Kconfig 打开的 WebSocket、P2P（Reed-Solomon、FEC、KCP）、mDNS。
 
 `src/core` 里的 `oih_grpc.c`、`oih_h2.c`、`oih_hpack.c` 在打开「从服务器获取配置」时编进来，和桌面版的自动配置走同一条一元调用。`oih_ipv6.c` 这份固件没有引用。
+
+## 访问日志
+
+核心记下访问端最近的请求（[PROTOCOL §12.1](../../../docs/PROTOCOL.md)，说明见上一级 README 的「访问日志」）。固件里它是网关对象中的一个定长数组，只在内存里，不写 Flash：Kconfig 的 `OIH_ACCESS_LOG_CAPACITY` 定条数（缺省 32，`0` 表示不编入），`OIH_ACCESS_LOG_TARGET_MAX` / `OIH_ACCESS_LOG_ERROR_MAX` 定每条里字符串的上限（缺省 128 / 64 字节，比协议约定的 256 / 128 小），缺省配置下约 7 KiB。
+
+管理页的 `GET /api/access-log[?limit=N]` 返回这份日志，不要求口令；页面上还没有对应的表格。应用代码可以直接调 `oih_gateway_access_log()` 取快照。
 
 ## 能力清单（GetGatewayInfo）
 

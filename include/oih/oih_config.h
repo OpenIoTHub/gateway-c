@@ -115,6 +115,22 @@
 #define OIH_MDNS_MAX_RESULTS 256
 #endif
 
+/* ---- 访问日志（PROTOCOL §12.1） ---- */
+/* 最多保留的条数：网关对象里一个定长数组，满了以后覆盖最旧的；占用 = 条数 × 每条大小
+ * （缺省 200 × 408 字节 ≈ 80 KiB）。0 表示不编入这项功能（接口仍在，返回空列表）。
+ *                                                              ESP32 建议 32 */
+#ifndef OIH_ACCESS_LOG_CAPACITY
+#define OIH_ACCESS_LOG_CAPACITY 200
+#endif
+/* 每条记录里 target / error 的最大字节数，超出的在 UTF-8 字符边界截断。
+ * §12.1 约定的是 256 / 128；资源受限的设备可以取小一些。            ESP32 建议 128 / 64 */
+#ifndef OIH_ACCESS_LOG_TARGET_MAX
+#define OIH_ACCESS_LOG_TARGET_MAX 256
+#endif
+#ifndef OIH_ACCESS_LOG_ERROR_MAX
+#define OIH_ACCESS_LOG_ERROR_MAX 128
+#endif
+
 /* ---- KCP / FEC（P2P） ---- */
 #ifndef OIH_KCP_MTU
 #define OIH_KCP_MTU 1350 /* UDP 负载上限，含 8 字节 FEC 头 */

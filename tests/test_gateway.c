@@ -1305,6 +1305,167 @@ static void test_delete_jwt(oih_gateway_t *gw, oih_yamux_t *mux, oih_yamux_t *re
     CHECK(oih_gateway_del_server(gw, g_run_id) == OIH_ERR);
 }
 
+/* 访问日志（PROTOCOL §12.1）：流分发时记了什么、没记什么 */
+static void expect_entry(const oih_access_entry_t *e, const char *type, const char *target, bool ok,
+                         const char *error, uint32_t count)
+{
+    if (strcmp(e->type, type) != 0 || strcmp(e->target, target) != 0 || e->ok != ok || e->count != count ||
+        (error && strcmp(e->error, error) != 0)) {
+        fprintf(stderr, "access log entry: got {%s, %s, %s, \"%s\", %u}, want {%s, %s, %s, \"%s\", %u}\n", e->type,
+                e->target, e->ok ? "ok" : "fail", e->error, (unsigned)e->count, type, target, ok ? "ok" : "fail",
+                error ? error : "(any)", (unsigned)count);
+        g_failures++;
+    }
+}
+
+static void test_access_log(void)
+{
+    oih_gateway_t *gw;
+    oih_yamux_t *mux, *sub;
+    oih_yamux_config_t sub_cfg;
+    oih_stream_t *io;
+    oih_msg_t resp;
+    oih_access_entry_t e[16];
+    oih_sock_t *l;
+    cJSON *o, *root;
+    uint8_t buf[64];
+    uint16_t dead;
+    char echo_target[64], dead_target[64], url[200], want[200], check[80];
+    char *json;
+    int n, i = 0;
+    int64_t before = oih_pal_unix_time();
+
+    /* udp、ssh、portscan 关掉；其余照常 */
+    gw = start_trimmed_gateway("udp,ssh,portscan", &mux);
+    if (oih_gateway_access_log_capacity(gw) < 16) {
+        fprintf(stderr, "    access log capacity %d: skipped\n", oih_gateway_access_log_capacity(gw));
+        oih_yamux_destroy(mux);
+        CHECK(oih_gateway_stop(gw, 10000) == 0);
+        oih_gateway_free(gw);
+        return;
+    }
+    l = test_listen(&dead); /* 一个没人监听的端口 */
+    oih_sock_shutdown(l);
+    oih_sock_close(l);
+    snprintf(echo_target, sizeof(echo_target), "127.0.0.1:%u", (unsigned)g_echo_port);
+    snprintf(dead_target, sizeof(dead_target), "127.0.0.1:%u", (unsigned)dead);
+
+    /* 登录、Ping 不记 */
+    CHECK(ping(mux));
+    CHECK(oih_gateway_access_log(gw, e, 16) == 0);
+
+    /* 1. ConnectTCP 成功两次：连上目标时就记（此时转发还没结束），合并为一条 */
+    io = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(echo_check(io, 100, 1));
+    n = oih_gateway_access_log(gw, e, 16); /* 流还开着 */
+    CHECK(n == 1);
+    expect_entry(&e[0], "tcp", echo_target, true, "", 1);
+    CHECK(e[0].time >= before && e[0].time <= oih_pal_unix_time());
+    oih_stream_destroy(io);
+    CHECK(tcp_echo_via(mux, 100, 2));
+
+    /* 2. ConnectTCP 连不上：失败，带原因；先记后关流 */
+    for (n = 0; n < 2; n++) {
+        io = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", dead));
+        CHECK(io->read(io, buf, sizeof(buf), 10000) == 0);
+        oih_stream_destroy(io);
+    }
+
+    /* 3. 被关掉的能力：ConnectUDP、ConnectSSH（不记用户名与口令） */
+    io = request(mux, OIH_MT_CONNECT_UDP, connect_body("::1", 53));
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+    o = connect_body("192.168.7.7", 22);
+    cJSON_AddStringToObject(o, "UserName", "root-user-name");
+    cJSON_AddStringToObject(o, "PassWord", "hunter2-secret");
+    io = request(mux, OIH_MT_CONNECT_SSH, o);
+    CHECK(io->read(io, buf, sizeof(buf), 5000) == 0);
+    oih_stream_destroy(io);
+
+    /* 4. ConnectWs 连不上：URL 里的 userinfo、查询串、片段不记 */
+    snprintf(url, sizeof(url), "ws://alice:s3cret@127.0.0.1:%u/chat?token=abcdef#frag", (unsigned)dead);
+    snprintf(want, sizeof(want), "ws://127.0.0.1:%u/chat", (unsigned)dead);
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "TargetUrl", url);
+    cJSON_AddStringToObject(o, "Protocol", "");
+    cJSON_AddStringToObject(o, "Origin", "");
+    io = request(mux, OIH_MT_CONNECT_WS, o);
+    CHECK(io->read(io, buf, sizeof(buf), 10000) == 0);
+    oih_stream_destroy(io);
+
+    /* 5. NewService：成功、被关掉的、不认识的 */
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("GetGatewayInfo", ""), OIH_MT_JSON_RESPONSE, &resp));
+    oih_msg_free(&resp);
+    expect_unknown_service(mux, "scanPort", "{\"Host\":\"127.0.0.1\",\"StartPort\":1,\"EndPort\":2}");
+    expect_unknown_service(mux, "files", "{\"op\":\"list\",\"path\":\"/etc\"}");
+
+    /* 6. CheckStatusRequest：<type>://<addr> */
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", "tcp");
+    cJSON_AddStringToObject(o, "Addr", echo_target);
+    CHECK(call(mux, OIH_MT_CHECK_STATUS_REQUEST, o, OIH_MT_CHECK_STATUS_RESPONSE, &resp));
+    oih_msg_free(&resp);
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "Type", "bogus");
+    cJSON_AddStringToObject(o, "Addr", "10.0.0.1:1");
+    CHECK(call(mux, OIH_MT_CHECK_STATUS_REQUEST, o, OIH_MT_CHECK_STATUS_RESPONSE, &resp));
+    oih_msg_free(&resp);
+
+    /* 7. 子会话本身不记，其上的请求照常记；Ping 仍然不记 */
+    io = request(mux, OIH_MT_NEW_SUB_SESSION, NULL);
+    oih_yamux_config_init(&sub_cfg);
+    sub_cfg.client = true;
+    sub_cfg.keepalive_ms = 0;
+    sub = oih_yamux_create(io, &sub_cfg);
+    REQUIRE(sub != NULL);
+    CHECK(ping(sub));
+    CHECK(tcp_echo_via(sub, 100, 3));
+    oih_yamux_destroy(sub);
+    CHECK(ping(mux));
+
+    n = oih_gateway_access_log(gw, e, 16);
+    CHECK(n == 11);
+    if (n == 11) {
+        snprintf(check, sizeof(check), "tcp://%s", echo_target);
+        expect_entry(&e[i++], "tcp", echo_target, true, "", 1); /* 子会话里的那次 */
+        expect_entry(&e[i++], "check", "bogus://10.0.0.1:1", false, "type not support", 1);
+        expect_entry(&e[i++], "check", check, true, "", 1);
+        expect_entry(&e[i++], "service", "files", false, "unknown service type", 1);
+        expect_entry(&e[i++], "service", "scanPort", false, "disabled", 1);
+        expect_entry(&e[i++], "service", "GetGatewayInfo", true, "", 1);
+        expect_entry(&e[i], "ws", want, false, NULL, 1);
+        CHECK(e[i].error[0] != '\0');
+        i++;
+        expect_entry(&e[i++], "ssh", "192.168.7.7:22", false, "disabled", 1);
+        expect_entry(&e[i++], "udp", "[::1]:53", false, "disabled", 1); /* IPv6 加方括号 */
+        expect_entry(&e[i], "tcp", dead_target, false, NULL, 2);
+        CHECK(e[i].error[0] != '\0');
+        i++;
+        expect_entry(&e[i], "tcp", echo_target, true, "", 2);
+    }
+    /* limit 截掉的是旧的 */
+    CHECK(oih_gateway_access_log(gw, e, 1) == 1);
+    expect_entry(&e[0], "tcp", echo_target, true, "", 1);
+
+    /* 整份 JSON 里不出现任何凭据 */
+    json = oih_gateway_access_log_json(gw, 0, NULL);
+    REQUIRE(json != NULL);
+    CHECK(strstr(json, "hunter2") == NULL && strstr(json, "root-user-name") == NULL);
+    CHECK(strstr(json, "alice") == NULL && strstr(json, "s3cret") == NULL);
+    CHECK(strstr(json, "abcdef") == NULL && strstr(json, "frag") == NULL);
+    CHECK(strstr(json, "/etc") == NULL); /* 本实现没有 files：只记子服务的类型 */
+    root = cJSON_Parse(json);
+    REQUIRE(root != NULL);
+    CHECK(oih_json_int(root, "capacity", -1) == OIH_ACCESS_LOG_CAPACITY);
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(root, "entries")) == 11);
+    cJSON_Delete(root);
+    free(json);
+
+    oih_yamux_destroy(mux);
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_gateway_free(gw);
+}
+
 int main(void)
 {
     oih_gateway_config_t cfg;
@@ -1408,6 +1569,8 @@ int main(void)
 
     fprintf(stderr, "[ RUN ] disabled_capabilities\n");
     test_disabled_capabilities(all_caps);
+    fprintf(stderr, "[ RUN ] access_log\n");
+    test_access_log();
 
     tcp_echo_stop(&echo);
     udp_srv_stop(&udp_echo);

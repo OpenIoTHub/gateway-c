@@ -40,6 +40,7 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 | `OIH_WITH_GRPC` | `ON` | HTTP/2（h2c）与一元 gRPC：本地 `GatewayLoginManager`，以及自动申请凭据的客户端（后者还需要 TLS） |
 | `OIH_WITH_MDNS_RESPONDER` | `ON` | 在局域网通告 `_openiothub-gateway._tcp` |
 | `OIH_WITH_DESKTOP` | `ON` | 扩展能力 `desktop`：`GetGatewayInfo` 里报告本机正在监听的远程桌面端口 |
+| `OIH_ACCESS_LOG_CAPACITY` | 空（即 200） | 访问日志最多保留的条数，见「访问日志」。`0` 表示不编入 |
 | `OIH_STATIC` | `OFF` | 静态链接可执行文件 |
 | `OIH_BUILD_TESTS` | `ON` | 编译单元测试（`ctest`） |
 
@@ -90,6 +91,30 @@ capabilities:
 HPACK 静态表与 Huffman 树在 `src/core/oih_hpack_tables.h`，由 `tools/gen_hpack_tables.py` 从
 `golang.org/x/net/http2/hpack` 生成；正常构建不需要再跑这个脚本。
 
+## 访问日志
+
+网关记下访问端最近让它做了什么（[PROTOCOL §12.1](../../docs/PROTOCOL.md)）：每条是类型（`tcp` `stcp` `udp` `ssh` `ws` `wss`
+`serial` `service` `check`）、目标、是否成功、失败原因、连续发生的次数和最近一次的时间。
+内置页面 `/` 在二维码下面列出最近 50 条，每 5 秒刷新；`GET /api/access-log[?limit=N]` 返回 JSON，从新到旧。
+
+- **只在内存里，条数固定**。日志是网关对象里的一个定长数组（缺省 200 条，每条 408 字节，共约 80 KiB），
+  写满后覆盖最旧的；记录时不分配内存，不写文件，重启后清空。
+  `target` 超过 256 字节、`error` 超过 128 字节时在 UTF-8 字符边界截断。
+- 与最新一条的类型、目标、结果都相同的请求不新增记录，只把次数加一并更新时间和原因。
+- 转发类请求在拨号结果出来时就记（不等转发结束）；`NewService` 以网关是否给出成功的应答为准；
+  被裁剪 / 关闭的能力的请求记为失败，原因是 `disabled`。`Ping`、工作连接、子会话和 P2P 协商不记。
+- 不记凭据：`ConnectSSH` 只记 `host:port`；URL 去掉 userinfo、查询串和片段，URL 里带 `@` 时也不记拨号的原始报错
+  （本实现的 WebSocket 客户端不认 userinfo，报错里会带着它）。本实现没有 `files`，子服务只记类型。
+- 页面的脚本只用 `textContent` 填表；JSON 里的字符串按规则转义（另把 `<` `>` `&` 写成 `\u00XX`，不合法的 UTF-8 字节换成 U+FFFD）。
+
+容量在编译期决定：`-DOIH_ACCESS_LOG_CAPACITY=<条数>`，`0` 表示不编入（接口还在，返回 `{"capacity":0,"entries":[]}`）。
+每条的字符串上限是 `OIH_ACCESS_LOG_TARGET_MAX` / `OIH_ACCESS_LOG_ERROR_MAX`（`include/oih/oih_config.h`）。
+ESP-IDF 固件由 Kconfig 给出，缺省 32 条、128 / 64 字节（约 7 KiB）。
+
+别的程序嵌入核心时用 `include/oih/oih_gateway.h` 里的 `oih_gateway_access_log()`（取快照）、
+`oih_gateway_access_log_json()`（§12.1 的应答体）、`oih_gateway_access_log_capacity()` 和 `oih_gateway_access_record()`；
+环形缓冲本身与整理 target 的小工具在 `include/oih/oih_access_log.h`。
+
 ## 功能对照（相对 gateway-go）
 
 | 功能 | 状态 | 备注 |
@@ -115,6 +140,7 @@ HPACK 静态表与 Huffman 树在 `src/core/oih_hpack_tables.h`，由 `tools/gen
 | 扩展能力 `files` | ❌ | 有意不实现 |
 | `DeleteGatewayJwt` | ✅ | 删除本地凭据、应答 `OK`、断开该服务器（Go 版为空实现） |
 | 终端二维码、内置 HTTP 页面（默认 34323） | ✅ | `/` 为页面，`/DisplayQrHandler` 返回 SVG |
+| 访问日志（`/api/access-log` 与页面上的表格） | ✅ | 内存里的定长环形缓冲，见「访问日志」 |
 | 本地 gRPC `GatewayLoginManager`（55443） | ✅ | h2c、一元调用；不提供 gRPC reflection。端口见 `--grpc-port` |
 | mDNS 通告 `_openiothub-gateway._tcp` | ✅ | 实例名 `OpenIoTHubGateway-<uuid>`，端口是本地 gRPC 端口；gRPC 没监听成功则不通告。退出时发 goodbye |
 | 首次运行自动向云端申请凭据 | ✅ | 配置里没有 token 时，经 TLS 上的 gRPC 调用 `GenerateJwtQRCodePair`。需要 TLS 与 gRPC；`OIH_IOT_MANAGER_ADDR=off` 关闭 |
@@ -220,3 +246,13 @@ tests/interop/run.sh -server rs -gateway c     # 与 Rust 服务器
 - 互操作（`-include-unimplemented`）：对 server-go 为 **38 通过、0 失败、8 跳过**，对 server-rs 为 **40 通过、0 失败、6 跳过**。
   `service.gateway_info`、`desktop.endpoints` 通过；5 个 `files.*` 用例因清单里没有 `files` 而跳过，符合预期。
 - MinGW（x86_64）交叉编译通过，警告为 0，没有在 Windows 上运行。ESP-IDF 固件的改动没有编译验证。
+
+2026-12-03，加入访问日志之后，本机（darwin arm64）：
+
+- `ctest` 15 项里 14 项通过、0 失败（新增 `test_access_log`）；`go_interop` 仍因 `tests/gotools` 需要 `go mod tidy` 被跳过。
+  AddressSanitizer + UBSan 下同样 14 项通过；ThreadSanitizer 下跑了 `test_gateway` 与 `test_access_log`，通过。
+  `-DOIH_ACCESS_LOG_CAPACITY=0`，以及 32 条、128 / 64 字节的构建也跑过这两项。编译警告为 0。
+- ESP-IDF v5.5.3 下 esp32c3 的缺省配置能构建（固件多了 `/api/access-log`，管理页没有加表格），没有上板或在 QEMU 里运行。
+- 互操作（对 server-go，缺省用例集）：**39 通过、0 失败、8 跳过**，新增的 `gateway.access_log` 通过；
+  跳过的是 `stcp.public`、server-go 的两项 TLS 限制和 5 个 `files.*`。对 server-rs 没有跑。
+- 没有用 MinGW 重新编译，也没有在 Windows 上运行。

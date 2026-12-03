@@ -66,6 +66,12 @@ struct oih_gateway {
     int ipv6_pending; /* 尚未发来首条消息的入站连接数 */
     /* GetIPv6Addr 对外报告的本机地址；空串表示自动探测（oih_gateway_set_public_ipv6） */
     char public_ipv6[48];
+
+    /* 访问日志（PROTOCOL §12.1）：定长环形缓冲，受 mx 保护。存储就在本对象里，记录时不分配内存 */
+    oih_access_log_t access_log;
+#if OIH_ACCESS_LOG_CAPACITY > 0
+    oih_access_entry_t access_entries[OIH_ACCESS_LOG_CAPACITY];
+#endif
 };
 
 /* ---- 线程计数 ---- */

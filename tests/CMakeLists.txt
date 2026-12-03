@@ -20,6 +20,7 @@ oih_add_test(test_kcp)      # KCP 会话（含丢包）
 oih_add_test(test_ws)       # WebSocket 客户端
 oih_add_test(test_mdns)     # mDNS 浏览器的报文生成与解析
 oih_add_test(test_gateway pty_helper.c)  # 网关核心端到端（进程内假服务器）
+oih_add_test(test_access_log)  # 访问日志：环形缓冲、target 整理、JSON 转义、/api/access-log
 
 # ---- 可裁剪能力的测试 ----
 if(OIH_WITH_MDNS_RESPONDER)

@@ -728,6 +728,42 @@ static esp_err_t cloud_login_post(httpd_req_t *req)
 #endif
 }
 
+/* ---------------- /api/access-log（PROTOCOL §12.1） ---------------- */
+
+/* 访问日志：{"capacity":N,"entries":[...]}，从新到旧；?limit=N 限制条数，缺省或不合法时是全部。
+ * 日志在核心的网关对象里（定长数组，条数见 Kconfig 的 OIH_ACCESS_LOG_CAPACITY）。
+ * 只读、不含凭据，与 /status 一样不要求口令。 */
+static esp_err_t access_log_get(httpd_req_t *req)
+{
+    char query[48], val[12];
+    size_t len = 0, i;
+    int limit = 0;
+    char *json;
+    esp_err_t rc;
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "limit", val, sizeof(val)) == ESP_OK) {
+        for (i = 0; val[i]; i++) {
+            if (val[i] < '0' || val[i] > '9') {
+                limit = 0;
+                break;
+            }
+            if (limit < 100000) {
+                limit = limit * 10 + (val[i] - '0');
+            }
+        }
+    }
+    json = oih_gateway_access_log_json(app_gateway(), limit, &len);
+    if (!json) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    rc = httpd_resp_send(req, json, (ssize_t)len);
+    free(json);
+    return rc;
+}
+
 /* ---------------- 启动 ---------------- */
 
 esp_err_t web_ui_start(int port)
@@ -736,6 +772,7 @@ esp_err_t web_ui_start(int port)
         { .uri = "/", .method = HTTP_GET, .handler = index_get },
         { .uri = "/DisplayQrHandler", .method = HTTP_GET, .handler = qr_get },
         { .uri = "/status", .method = HTTP_GET, .handler = status_get },
+        { .uri = "/api/access-log", .method = HTTP_GET, .handler = access_log_get },
         { .uri = "/token", .method = HTTP_POST, .handler = token_post },
         { .uri = "/token_delete", .method = HTTP_POST, .handler = token_delete_post },
         { .uri = "/config_use", .method = HTTP_POST, .handler = config_use_post },

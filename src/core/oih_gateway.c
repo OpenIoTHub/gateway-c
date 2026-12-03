@@ -145,6 +145,11 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
         oih_gateway_config_init(&gw->cfg);
     }
     gw->start_ms = oih_pal_now_ms();
+#if OIH_ACCESS_LOG_CAPACITY > 0
+    oih_access_log_init(&gw->access_log, gw->access_entries, OIH_ACCESS_LOG_CAPACITY);
+#else
+    oih_access_log_init(&gw->access_log, NULL, 0);
+#endif
     gw->caps = builtin_caps(&gw->cfg) & ~caps_from_list(gw->cfg.disabled_caps);
     gw->cfg.disabled_caps = NULL; /* 调用者的字符串不保留 */
     gw->cfg.mux.client = false; /* 网关恒为 yamux Server */
@@ -173,6 +178,66 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
     gw->cfg.os = gw->os;
     gw->cfg.arch = gw->arch;
     return gw;
+}
+
+/* ---------------- 访问日志（PROTOCOL §12.1） ---------------- */
+
+int oih_gateway_access_log_capacity(oih_gateway_t *gw)
+{
+    return gw ? gw->access_log.capacity : 0; /* 创建后不变 */
+}
+
+void oih_gateway_access_record(oih_gateway_t *gw, const char *type, const char *target, bool ok, const char *error)
+{
+    int64_t now;
+
+    if (!gw || gw->access_log.capacity <= 0) {
+        return;
+    }
+    now = oih_pal_unix_time();
+    oih_mutex_lock(gw->mx);
+    oih_access_log_record(&gw->access_log, now, type, target, ok, error);
+    oih_mutex_unlock(gw->mx);
+}
+
+int oih_gateway_access_log(oih_gateway_t *gw, oih_access_entry_t *out, int max)
+{
+    int n;
+
+    if (!gw || !out || max <= 0 || gw->access_log.capacity <= 0) {
+        return 0;
+    }
+    oih_mutex_lock(gw->mx);
+    n = oih_access_log_snapshot(&gw->access_log, out, max);
+    oih_mutex_unlock(gw->mx);
+    return n;
+}
+
+char *oih_gateway_access_log_json(oih_gateway_t *gw, int limit, size_t *len_out)
+{
+    oih_access_entry_t *snap = NULL;
+    char *json;
+    int n = 0;
+
+    if (gw && gw->access_log.capacity > 0) {
+        oih_mutex_lock(gw->mx);
+        n = gw->access_log.count;
+        oih_mutex_unlock(gw->mx);
+        if (limit > 0 && limit < n) {
+            n = limit;
+        }
+        if (n > 0) {
+            /* 临时快照：生成 JSON 时不占着锁；用完即还 */
+            snap = (oih_access_entry_t *)malloc((size_t)n * sizeof(*snap));
+            if (!snap) {
+                return NULL;
+            }
+            n = oih_gateway_access_log(gw, snap, n);
+        }
+    }
+    json = oih_access_log_to_json(snap, n, oih_gateway_access_log_capacity(gw), len_out);
+    free(snap);
+    return json;
 }
 
 /* ---------------- 线程计数 ---------------- */

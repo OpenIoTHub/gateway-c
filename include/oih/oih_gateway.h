@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "oih/oih_access_log.h"
 #include "oih/oih_config.h"
 #include "oih/oih_kcp.h"
 #include "oih/oih_yamux.h"
@@ -130,6 +131,20 @@ int oih_gateway_ipv6_listen_port(oih_gateway_t *gw);
 /* 指定 GetIPv6Addr 对外报告的本机 IPv6 地址（IP 字面量）。NULL 或空串恢复自动探测
  * （取本机路由表为全球单播目的地址选出的源地址）。0 成功，OIH_ERR 表示不是合法的 IPv6 地址。 */
 int oih_gateway_set_public_ipv6(oih_gateway_t *gw, const char *ip);
+
+/* ---- 访问日志（PROTOCOL §12.1，oih_access_log.h） ----
+ * 网关在分发每条流时记下访问端的请求（类型、目标、是否成功）。日志放在网关对象里的定长数组中
+ * （OIH_ACCESS_LOG_CAPACITY 条，编译期决定；为 0 时不编入，下面的函数返回空结果），不落盘。
+ * 这组函数可以在任意线程调用。 */
+/* 最多保留的条数。 */
+int oih_gateway_access_log_capacity(oih_gateway_t *gw);
+/* 把最近的记录从新到旧复制到 out（至多 max 条），返回复制的条数。 */
+int oih_gateway_access_log(oih_gateway_t *gw, oih_access_entry_t *out, int max);
+/* §12.1 的应答体：{"capacity":N,"entries":[...]}，从新到旧；limit <= 0 表示全部。
+ * 返回 malloc 的字符串（调用者 free），len_out 非 NULL 时写入长度；内存不足返回 NULL。 */
+char *oih_gateway_access_log_json(oih_gateway_t *gw, int limit, size_t *len_out);
+/* 记一条（核心在流分发时自己调用；应用层有自己的入口时也可以用）。语义见 oih_access_log_record。 */
+void oih_gateway_access_record(oih_gateway_t *gw, const char *type, const char *target, bool ok, const char *error);
 
 /* 停止全部会话并等待处理线程退出（最多 wait_ms 毫秒）。返回仍在运行的线程数。 */
 int oih_gateway_stop(oih_gateway_t *gw, int wait_ms);
