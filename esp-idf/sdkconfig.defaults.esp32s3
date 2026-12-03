@@ -1,0 +1,5 @@
+# ESP32-S3 上常见的外置 PSRAM（封装内 8 MB，如 WROOM-1 N8R8 / N16R8）走八线。
+# 四线初始化读不到这颗颗粒，会误判成没有外置内存。四线的 2 MB 颗粒在这里会初始化失败，
+# 仍按 sdkconfig.defaults.psram 退回片内内存。时钟跟 Flash 的 80 MHz 对齐，两者共用 MSPI 时钟。
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
