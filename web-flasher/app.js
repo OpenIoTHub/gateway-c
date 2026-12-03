@@ -1,5 +1,5 @@
 // 读取 CI 生成的 firmware/index.json，填好版本信息和下载表，再把刷机按钮指向 firmware/manifest.json。
-// 语言见 i18n.js：默认跟随浏览器，二十种都对不上就用英语；右上角的选择记在 localStorage。
+// 语言见 i18n.js：默认跟随浏览器，二十五种都对不上就用英语；右上角的选择记在 localStorage。
 // 页面上的文字只用 textContent，或 i18n.js 的 renderInline（只生成文本和固定标签）。
 
 const FIRMWARE_DIR = "firmware/";
