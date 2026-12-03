@@ -26,7 +26,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PAGE_FILES = ["index.html", "style.css", "app.js"]
+PAGE_FILES = ["index.html", "style.css", "app.js", "i18n.js"]
 
 # 刷机组件。升级时两项一起改：npm view esp-web-tools@<版本> dist.integrity
 ESP_WEB_TOOLS_VERSION = "10.5.2"

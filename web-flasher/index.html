@@ -1,83 +1,102 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OpenIoTHub 网关固件 · ESP32 网页刷机</title>
-<meta name="description" content="在浏览器里给 ESP32 系列开发板刷入 OpenIoTHub 网关固件（gateway-c），不需要安装任何工具。">
+<title>OpenIoTHub gateway firmware · flash an ESP32 in the browser</title>
+<meta name="description" content="Flash the OpenIoTHub gateway firmware (gateway-c) onto an ESP32 board in the browser. Nothing to install.">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main>
+  <div class="top">
+    <label class="lang">
+      <span class="visually-hidden" id="lang-label" data-i18n="langLabel">Language</span>
+      <select id="lang" aria-labelledby="lang-label">
+        <option value="auto">System language</option>
+        <option value="en">English</option>
+        <option value="zh">简体中文</option>
+        <option value="ja">日本語</option>
+        <option value="es">Español</option>
+        <option value="de">Deutsch</option>
+      </select>
+    </label>
+  </div>
+
   <header>
-    <h1>OpenIoTHub 网关固件</h1>
-    <p class="lead">把 ESP32 开发板变成 OpenIoTHub（云亿连）内网穿透网关。用 USB 线接上电脑，在这个页面里直接刷入，不需要安装工具。</p>
-    <p class="meta" id="meta">正在读取固件信息…</p>
+    <h1 data-i18n="title">OpenIoTHub gateway firmware</h1>
+    <p class="lead" data-i18n="lead">Turn an ESP32 board into an OpenIoTHub (云亿连) gateway that reaches devices on your local network. Plug it into a computer with USB and flash it from this page. Nothing to install.</p>
+    <p class="meta" id="meta" data-i18n="metaLoading">Loading firmware information…</p>
   </header>
 
   <section class="card" id="install">
-    <h2>刷入固件</h2>
-    <ol>
-      <li>用<strong>能传数据</strong>的 USB 线把开发板接到电脑。</li>
-      <li>点下面的按钮，在弹出的列表里选中开发板的串口。</li>
-      <li>页面会识别芯片型号并选用对应的固件，按提示操作，大约一两分钟写完。</li>
+    <h2 data-i18n="installTitle">Flash the firmware</h2>
+    <ol data-i18n-list="installSteps">
+      <li>Connect the board to the computer with a USB cable that <strong>carries data</strong>.</li>
+      <li>Click the button below and pick the board's serial port from the list.</li>
+      <li>The page detects the chip and selects the matching firmware. Follow the prompts; writing takes a minute or two.</li>
     </ol>
     <div class="action" id="action">
       <esp-web-install-button id="install-button" hidden>
-        <button slot="activate" class="primary">连接开发板并刷入</button>
-        <p slot="unsupported" class="warn">这个浏览器不支持网页串口。请在电脑上用新版 Chrome 或 Edge 打开本页，或者下载下面的固件文件用 esptool 烧录。</p>
-        <p slot="not-allowed" class="warn">网页串口只能在 HTTPS 页面或 localhost 上使用。</p>
+        <button slot="activate" class="primary" data-i18n="btnInstall">Connect and flash</button>
+        <p slot="unsupported" class="warn" data-i18n="unsupported">This browser cannot use the Web Serial API. Open this page in a current version of Chrome or Edge on a computer, or download a firmware file below and flash it with esptool.</p>
+        <p slot="not-allowed" class="warn" data-i18n="notAllowed">Web Serial only works on HTTPS pages and on localhost.</p>
       </esp-web-install-button>
       <p class="warn" id="load-error" hidden></p>
     </div>
-    <ul class="notes">
-      <li>刷机对话框是英文的。<em>Erase device</em> 表示先擦除整片 Flash：新板子或想清掉已保存的 Wi-Fi 和网关配置时勾选；只想升级并保留配置就不要勾。</li>
-      <li>列表里看不到串口时，先装好板上 USB 转串口芯片（CP210x、CH34x）的驱动。</li>
-      <li>连接不上时，按住板上的 <kbd>BOOT</kbd> 键再点一下 <kbd>RESET</kbd>（或重新插线），让芯片进入下载模式后重试。写完之后按一下 <kbd>RESET</kbd>。</li>
+    <ul class="notes" data-i18n-list="notes">
+      <li>The flashing dialog is in English. <em>Erase device</em> wipes the whole flash: check it on a new board, or when you want to clear the saved Wi-Fi and gateway settings. Leave it unchecked to upgrade and keep those settings.</li>
+      <li>If the port is missing from the list, install the driver for the board's USB-to-serial chip (CP210x or CH34x).</li>
+      <li>If it will not connect, hold <kbd>BOOT</kbd> and tap <kbd>RESET</kbd> (or replug the cable) so the chip enters download mode, then try again. Press <kbd>RESET</kbd> once writing finishes.</li>
     </ul>
   </section>
 
   <section class="card">
-    <h2>支持的芯片与固件下载</h2>
+    <h2 data-i18n="chipsTitle">Supported chips and downloads</h2>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>芯片</th><th>升级包（网页 OTA 用）</th><th>整片镜像（esptool 用）</th></tr>
+          <tr>
+            <th data-i18n="colChip">Chip</th>
+            <th data-i18n="colApp">Update package (web OTA)</th>
+            <th data-i18n="colFactory">Full image (esptool)</th>
+          </tr>
         </thead>
         <tbody id="chips">
-          <tr><td colspan="3" class="muted">正在读取…</td></tr>
+          <tr><td colspan="3" class="muted" data-i18n="chipsLoading">Loading…</td></tr>
         </tbody>
       </table>
     </div>
-    <p class="muted">固件按 4 MB Flash 编译。ESP32-S3 / C3 / C6 / C5 的固件带蓝牙配网，初代 ESP32 没有。</p>
+    <p class="muted" data-i18n="chipsNote">Firmware is built for 4 MB of flash. The ESP32-S3, C3, C6 and C5 builds include Bluetooth provisioning; the original ESP32 build does not.</p>
   </section>
 
   <section class="card">
-    <h2>刷完之后：配网</h2>
-    <ol>
-      <li>开发板启动后会开一个名为 <code>OIH-Gateway-XXXX</code> 的热点。手机连上它，配网页面会自动弹出；没弹出就打开 <code>http://192.168.4.1/</code>。</li>
-      <li>选择要接入的 Wi-Fi 并填写密码。也可以用云亿连 / OpenIoTHub 应用里的「设备配网」（AirKiss、蓝牙）。</li>
-      <li>连上路由器之后，管理页在 <code>http://&lt;设备 IP&gt;:34323/</code>，页面上的二维码用应用扫一下就能添加这个网关。</li>
+    <h2 data-i18n="setupTitle">After flashing: join your Wi-Fi</h2>
+    <ol data-i18n-list="setupSteps">
+      <li>On startup the board opens a hotspot named <code>OIH-Gateway-XXXX</code>. Join it from a phone and the setup page should open on its own. If it does not, open <code>http://192.168.4.1/</code>.</li>
+      <li>Choose the Wi-Fi network and enter its password. You can also use device provisioning in the 云亿连 / OpenIoTHub app (AirKiss or Bluetooth).</li>
+      <li>Once the board is on your router, its admin page is at <code>http://&lt;device IP&gt;:34323/</code>. Scan the QR code there with the app to add this gateway.</li>
     </ol>
-    <p class="muted">按住 <kbd>BOOT</kbd> 键 2 秒松开重新进入配网，按住 5 秒恢复出厂。</p>
+    <p class="muted" data-i18n="setupHint">Hold <kbd>BOOT</kbd> for 2 seconds and release to enter setup again. Hold it for 5 seconds to factory-reset.</p>
   </section>
 
   <section class="card">
-    <h2>已经在运行的设备：网页 OTA 升级</h2>
-    <p>设备已经联网时不用接 USB 线：在上表下载对应芯片的<strong>升级包</strong>，打开设备管理页的 <code>http://&lt;设备 IP&gt;:34323/ota</code>，选中这个文件上传即可。Wi-Fi 和网关配置都会保留；新固件启动失败会自动回到升级前的版本。</p>
+    <h2 data-i18n="otaTitle">Already running: update over the web</h2>
+    <p data-i18n="otaBody">If the device is already online, no USB cable is needed. Download the <strong>update package</strong> for its chip from the table above, open <code>http://&lt;device IP&gt;:34323/ota</code> on the device, and upload that file. Wi-Fi and gateway settings are kept. If the new firmware fails to start, the device goes back to the previous version.</p>
   </section>
 
   <section class="card">
-    <h2>用 esptool 烧录</h2>
-    <p>下载对应芯片的<strong>整片镜像</strong>，从 0 地址写入。它从引导程序一直写到应用分区，中间的配置区也会被覆盖：已保存的 Wi-Fi 和网关配置会被清掉。</p>
+    <h2 data-i18n="esptoolTitle">Flash with esptool</h2>
+    <p data-i18n="esptoolBody">Download the <strong>full image</strong> for the chip and write it at address 0. It spans from the bootloader through the app partition and overwrites the settings area in between, so the saved Wi-Fi and gateway settings are erased.</p>
     <pre><code id="esptool-cmd">esptool.py --chip esp32c3 write_flash 0x0 gateway-c-esp32c3-factory.bin</code></pre>
   </section>
 
   <footer>
-    <p><a id="repo-link" href="https://github.com/OpenIoTHub/gateway-c" rel="noopener">源码：OpenIoTHub/gateway-c</a> · 刷机组件：<a href="https://esphome.github.io/esp-web-tools/" rel="noopener">ESP Web Tools</a></p>
+    <p><span data-i18n="footerSource">Source:</span> <a id="repo-link" href="https://github.com/OpenIoTHub/gateway-c" rel="noopener">OpenIoTHub/gateway-c</a> · <span data-i18n="footerTool">Flasher:</span> <a href="https://esphome.github.io/esp-web-tools/" rel="noopener">ESP Web Tools</a></p>
   </footer>
 </main>
+<script src="i18n.js"></script>
+<script src="app.js"></script>
 <script type="module" src="vendor/esp-web-tools/install-button.js"></script>
-<script type="module" src="app.js"></script>
 </body>
 </html>
