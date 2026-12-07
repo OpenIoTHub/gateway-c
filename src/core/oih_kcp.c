@@ -21,6 +21,8 @@ static const char *TAG = "kcp";
 #define KCP_RX_BUF   2048
 /* 一次唤醒最多连续处理的报文数（之后统一 flush，合并 ACK） */
 #define KCP_RX_BATCH 32
+/* 队列里的一段除数据之外占的内存（ikcp 的段头与堆的簿记），按 cfg.mem_room 算段数时用 */
+#define KCP_SEG_OVERHEAD 96
 
 typedef struct {
     oih_stream_t base; /* 必须是首成员 */
@@ -35,6 +37,7 @@ typedef struct {
     bool closed;
 
     ikcpcb *kcp;
+    uint32_t rcv_wnd_full; /* 配置的接收窗口；设了 cfg.mem_room 时 kcp->rcv_wnd 在它以内浮动 */
     oih_fec_encoder_t *enc;
     oih_fec_decoder_t *dec;
 
@@ -63,6 +66,11 @@ void oih_kcp_config_init(oih_kcp_config_t *cfg)
     cfg->parity_shards = OIH_FEC_PARITY_SHARDS;
     cfg->fec_recover = OIH_FEC_RECOVER ? true : false;
     cfg->thread_stack = 0;
+}
+
+size_t oih_kcp_tight_mem(const oih_kcp_config_t *cfg)
+{
+    return 2u * OIH_KCP_TIGHT_SEGS * ((size_t)cfg->mtu + KCP_SEG_OVERHEAD);
 }
 
 static uint32_t now32(void)
@@ -132,10 +140,43 @@ static void kcp_packet_input(kcp_sess_t *k, const uint8_t *pkt, size_t len)
     }
 }
 
-static bool kcp_can_write(const kcp_sess_t *k)
+/* len 字节的数据进了发送队列占多少内存 */
+static size_t kcp_queued_size(const kcp_sess_t *k, size_t len)
+{
+    size_t segs = (len + (size_t)k->kcp->mss - 1) / (size_t)k->kcp->mss;
+    return len + segs * KCP_SEG_OVERHEAD;
+}
+
+/* 调用者持 mx：现在能不能把 len 字节放进发送队列 */
+static bool kcp_can_write(const kcp_sess_t *k, size_t len)
 {
     uint32_t waitsnd = (uint32_t)ikcp_waitsnd(k->kcp);
-    return waitsnd < k->kcp->snd_wnd && waitsnd < k->kcp->rmt_wnd;
+    if (waitsnd >= k->kcp->snd_wnd || waitsnd >= k->kcp->rmt_wnd) {
+        return false;
+    }
+    /* 内存放不下这次的数据时不让发送队列再涨：队列里已有保底的那几段在等确认，就等它们被确认了再写 */
+    return !k->cfg.mem_room || waitsnd < OIH_KCP_TIGHT_SEGS ||
+           k->cfg.mem_room(k->cfg.mem_user) >= kcp_queued_size(k, len);
+}
+
+/* 调用者持 mx：接收窗口跟着空闲内存走（cfg.mem_room）。
+ * ikcp 只收序号落在窗口里的段，并把窗口里还空着的位置随每个发出的段通告给对端，
+ * 所以收窄窗口就是让对端少发，已经收下的数据一段不丢。 */
+static void kcp_fit_rcv_wnd(kcp_sess_t *k)
+{
+    size_t segs = k->cfg.mem_room(k->cfg.mem_user) / ((size_t)k->cfg.mtu + KCP_SEG_OVERHEAD);
+    uint32_t wnd = k->rcv_wnd_full;
+
+    if (segs < wnd) {
+        wnd = segs < OIH_KCP_TIGHT_SEGS ? OIH_KCP_TIGHT_SEGS : (uint32_t)segs;
+    }
+    /* 队列已经顶满当前窗口时不调大：对端收到的通告是"没有位置了"，它在等本端读走数据之后的通知，
+     * 那个通知由 ikcp_recv 在队列从满变成不满时发出；此刻把窗口调大，队列就不算满，通知也就不发了。
+     * 应用读走数据之后的下一轮再调。 */
+    if (wnd > k->kcp->rcv_wnd && k->kcp->nrcv_que >= k->kcp->rcv_wnd) {
+        return;
+    }
+    k->kcp->rcv_wnd = wnd;
 }
 
 /* 调用者持 mx：按当前状态唤醒读者/写者 */
@@ -144,7 +185,8 @@ static void kcp_notify(kcp_sess_t *k)
     if (ikcp_peeksize(k->kcp) > 0) {
         oih_cond_broadcast(k->rcond);
     }
-    if (kcp_can_write(k)) {
+    /* 写的一方各自要写多少这里不知道：放得下一段就叫醒，由它按自己的长度再判断 */
+    if (kcp_can_write(k, (size_t)k->kcp->mss)) {
         oih_cond_broadcast(k->wcond);
     }
 }
@@ -191,6 +233,9 @@ static void kcp_thread(void *arg)
             break;
         }
         k->kcp->current = now32();
+        if (k->cfg.mem_room) {
+            kcp_fit_rcv_wnd(k);
+        }
         while (n > 0) {
             /* 同一远端地址只对应一个会话：忽略其他来源的报文 */
             if (oih_addr_equal(&from, &k->remote)) {
@@ -280,13 +325,13 @@ static int kcp_write(oih_stream_t *io, const void *buf, size_t len)
     uint64_t deadline = io->write_timeout_ms > 0 ? oih_pal_now_ms() + (uint64_t)io->write_timeout_ms : 0;
 
     oih_mutex_lock(k->mx);
-    /* 发送队列不能超过两端的滑动窗口：等待对端确认腾出空间 */
+    /* 发送队列不能超过两端的滑动窗口，内存紧张时也不能超过内存放得下的量：等待对端确认腾出空间 */
     for (;;) {
         if (k->closed) {
             oih_mutex_unlock(k->mx);
             return OIH_ERR;
         }
-        if (kcp_can_write(k)) {
+        if (kcp_can_write(k, len)) {
             break;
         }
         if (io->write_timeout_ms > 0) {
@@ -416,6 +461,7 @@ static kcp_sess_t *kcp_new(oih_sock_t *sock, const oih_addr_t *remote, uint32_t 
     k->kcp->stream = 1;
     ikcp_nodelay(k->kcp, k->cfg.nodelay, k->cfg.interval, k->cfg.resend, k->cfg.nc);
     ikcp_wndsize(k->kcp, k->cfg.snd_wnd, k->cfg.rcv_wnd);
+    k->rcv_wnd_full = k->kcp->rcv_wnd;
     /* ikcp 的 MTU 不含 FEC 头：kcp-go 的 SetMtu(1350) 对应这里的 1342 */
     if (ikcp_setmtu(k->kcp, k->cfg.mtu - k->hdr) != 0) {
         kcp_free(k);

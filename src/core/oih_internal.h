@@ -67,6 +67,13 @@ struct oih_gateway {
     /* GetIPv6Addr 对外报告的本机地址；空串表示自动探测（oih_gateway_set_public_ipv6） */
     char public_ipv6[48];
 
+    /* 内存闸门（cfg.mem）。这两项受 mem_mx 保护：yamux 的读线程在持有流的锁时也要读它们，
+     * 所以单用一把锁，并且拿着它的时候不再拿别的锁（mx 可以在它外面，不能在它里面） */
+    oih_mutex_t *mem_mx;
+    size_t mem_pending;        /* 已放行、还没把内存分配完的流的预留之和 */
+    size_t mem_held;           /* 流、会话存活期间一直留着的那一份（在途的数据）之和 */
+    oih_mem_stats_t mem_stats;
+
     /* 访问日志（PROTOCOL §12.1）：定长环形缓冲，受 mx 保护。存储就在本对象里，记录时不分配内存 */
     oih_access_log_t access_log;
 #if OIH_ACCESS_LOG_CAPACITY > 0
@@ -79,21 +86,45 @@ struct oih_gateway {
  * fn 返回后由包装函数负责递减计数。 */
 int oih_gw_spawn(oih_gateway_t *gw, oih_thread_fn fn, void *arg, size_t stack);
 
-/* ---- 流分发（oih_handler.c） ---- */
+/* ---- 内存闸门（oih_gateway.c；说明见 oih_gateway.h 的 oih_mem_gate_t） ---- */
+/* 闸门里为一条流记下的预留。分两个阶段：
+ *   放行之后、内存分配完之前（held 为 false）：记在 mem_pending 里，这部分内存马上要被拿走，
+ *     谁都不能再动（新流、流的接收缓冲、KCP 的队列）；
+ *   转发或会话建起来之后（held 为 true）：只剩在途数据的那一份，记在 mem_held 里。它是"最多会用到"
+ *     的数，放行新流和 KCP 的队列要给它让位置；流的接收缓冲（每块一两千字节）不看它，
+ *     否则排队等内存的新流会因为别的流占着这一份而被直接拒绝。 */
+typedef struct {
+    size_t bytes;
+    bool held;
+} oih_mem_resv_t;
+
+/* 一条新流开工之前调用。内存够（或没设闸门）时返回 true，*resv 是为它记下的预留（没设闸门为 0）；
+ * 不够就等，直到够了、流到达后满了 wait_ms、流已作废（被复位、会话关闭）或网关停止，
+ * 后几种情况返回 false（*resv 为 0，调用者关流）。st 可为 NULL（时限从调用时算起）。 */
+bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t *resv);
+/* 转发或会话建起来之后调用：这条流的预留改成存活期间一直要留的 keep 字节（在途的数据，
+ * 见 oih_mem_gate_t；可增可减，不检查内存够不够），*resv 随之更新。没设闸门时什么也不做。 */
+void oih_gw_mem_hold(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep);
+/* 归还全部预留并把 *resv 清零：这条流结束了。*resv 为 0 时什么也不做，所以可以在每条出口上都调用。 */
+void oih_gw_mem_settle(oih_gateway_t *gw, oih_mem_resv_t *resv);
+
+/* ---- 流分发（oih_handler.c） ----
+ * resv 是这条流过内存闸门时记下的预留（oih_gw_mem_admit）：转发或会话建起来之后降到在途数据的那一份
+ * （oih_gw_mem_hold），流处理完之后全部归还。 */
 /* 读取首条消息并分发；接管 io 的所有权。 */
-void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth);
-/* 在新线程中处理一条流；接管 io 的所有权（失败时负责释放）。 */
-int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth);
+void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth, oih_mem_resv_t *resv);
+/* 在新线程中处理一条流；接管 io 与预留 resv（失败时负责释放 / 归还）。 */
+int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth, oih_mem_resv_t resv);
 /* 循环接受会话上的新流并逐个分发，直到会话关闭；随后销毁会话。
  * main_of 非 NULL 时把会话登记为该服务器的主会话。 */
 void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, int depth, oih_server_t *main_of);
 
 /* ---- 子服务与探测（oih_services.c） ---- */
-void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m);
+void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv);
 void oih_check_status_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m);
 
 /* ---- P2P（oih_p2p.c） ---- */
 void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_msg_t *m, bool as_server,
-                    int depth);
+                    int depth, oih_mem_resv_t *resv);
 
 #endif /* OIH_INTERNAL_H */

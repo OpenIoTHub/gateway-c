@@ -180,52 +180,81 @@ oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family)
 typedef struct {
     oih_stream_t *src;
     oih_stream_t *dst;
+    uint8_t *buf;
     size_t bufsz;
 } pump_dir_t;
+
+struct oih_pump {
+    pump_dir_t fwd; /* a→b，在调用 oih_pump_run 的线程里 */
+    pump_dir_t rev; /* b→a，在 th 里 */
+    oih_thread_t *th;
+};
 
 static void pump_one_direction(void *arg)
 {
     pump_dir_t *d = (pump_dir_t *)arg;
-    uint8_t *buf = (uint8_t *)malloc(d->bufsz);
 
-    if (buf) {
-        for (;;) {
-            int n = d->src->read(d->src, buf, d->bufsz, -1);
-            if (n <= 0) {
-                break;
-            }
-            if (d->dst->write(d->dst, buf, (size_t)n) != n) {
-                break;
-            }
+    for (;;) {
+        int n = d->src->read(d->src, d->buf, d->bufsz, -1);
+        if (n <= 0) {
+            break;
         }
-        free(buf);
-    } else {
-        OIH_LOGE(TAG, "pump buffer alloc failed (%lu bytes)", (unsigned long)d->bufsz);
+        if (d->dst->write(d->dst, d->buf, (size_t)n) != n) {
+            break;
+        }
     }
     /* 任一方向结束即关闭两侧，让另一方向的阻塞读写退出 */
     d->src->close(d->src);
     d->dst->close(d->dst);
 }
 
+oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size)
+{
+    oih_pump_t *p = (oih_pump_t *)calloc(1, sizeof(*p));
+
+    if (p) {
+        p->fwd.src = a;
+        p->fwd.dst = b;
+        p->fwd.bufsz = buf_a2b;
+        p->fwd.buf = (uint8_t *)malloc(buf_a2b);
+        p->rev.src = b;
+        p->rev.dst = a;
+        p->rev.bufsz = buf_b2a;
+        p->rev.buf = (uint8_t *)malloc(buf_b2a);
+    }
+    if (!p || !p->fwd.buf || !p->rev.buf) {
+        OIH_LOGE(TAG, "pump buffer alloc failed (%lu + %lu bytes)", (unsigned long)buf_a2b, (unsigned long)buf_b2a);
+    } else {
+        /* 两个缓冲和这个线程是一条转发要的全部内存：都在这里分配，之后转发期间不再分配 */
+        p->th = oih_thread_create(pump_one_direction, &p->rev, stack_size);
+        if (p->th) {
+            return p;
+        }
+        OIH_LOGE(TAG, "pump thread create failed");
+    }
+    if (p) {
+        free(p->fwd.buf);
+        free(p->rev.buf);
+        free(p);
+    }
+    a->close(a);
+    b->close(b);
+    return NULL;
+}
+
+void oih_pump_run(oih_pump_t *p)
+{
+    pump_one_direction(&p->fwd);
+    oih_thread_join(p->th);
+    free(p->fwd.buf);
+    free(p->rev.buf);
+    free(p);
+}
+
 void oih_pump_join(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size)
 {
-    pump_dir_t fwd, rev;
-    oih_thread_t *th;
-
-    fwd.src = a;
-    fwd.dst = b;
-    fwd.bufsz = buf_a2b;
-    rev.src = b;
-    rev.dst = a;
-    rev.bufsz = buf_b2a;
-
-    th = oih_thread_create(pump_one_direction, &rev, stack_size);
-    if (!th) {
-        OIH_LOGE(TAG, "pump thread create failed");
-        a->close(a);
-        b->close(b);
-        return;
+    oih_pump_t *p = oih_pump_start(a, b, buf_a2b, buf_b2a, stack_size);
+    if (p) {
+        oih_pump_run(p);
     }
-    pump_one_direction(&fwd);
-    oih_thread_join(th);
 }

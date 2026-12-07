@@ -283,6 +283,43 @@ menu "OpenIoTHub gateway (gateway-c core)"
 
     endmenu
 
+    menu "Memory gate"
+
+        config OIH_MEM_GATE
+            bool "Hold new streams back while internal RAM is short"
+            default y
+            help
+                每条转发中的流要两个线程的栈、两个泵缓冲、一个接收缓冲和一条目标连接，
+                没有外置 PSRAM 时合计三十 KiB 上下的片内内存。同时来的流一多，片内内存会被用光：
+                线程起不来、网卡收包缓冲分配不到，正在转发的流也跟着停住，释放不出内存，设备就此卡死。
+
+                打开后，新流在起线程之前先看片内空闲内存：够一条流的用量再加下面的余量才开工，
+                不够就等别的流结束（等待中的流只占一千多字节），等到超时仍不够才关掉这条流。
+                TLS 握手同样先等内存，并且一次只做一条。代价是内存紧张时并发的流变成先后进行。
+                线程栈和 4 KB 以下的块只从片内内存分配，所以有外置 PSRAM 的板子同样受这道闸门保护，
+                只是每条流算下来的用量小得多。
+
+        config OIH_MEM_RESERVE
+            int "Internal RAM left free after a stream starts (bytes)"
+            depends on OIH_MEM_GATE
+            range 8192 131072
+            default 24576
+            help
+                新流开工之后片内内存至少还剩这么多，留给 lwIP 与 Wi-Fi 的收发缓冲、管理网页、
+                mDNS 和子服务的临时分配。TLS 握手要的内存在这之外另算。
+
+        config OIH_MEM_WAIT_MS
+            int "How long a new stream waits for memory (ms)"
+            depends on OIH_MEM_GATE
+            range 0 25000
+            default 10000
+            help
+                到时内存仍不够就关掉这条流，访问端读到 EOF。0 表示不等。
+                要小于 yamux 读线程的等待上限（30 秒）。等待中的流如果发来的数据占满了自己的接收缓冲、
+                堵住了会话的读线程，2 秒后就不再等：正在转发的流收不到数据就结束不了，等下去没有意义。
+
+    endmenu
+
     menu "Threads"
 
         config OIH_TASK_PRIORITY

@@ -28,6 +28,9 @@ static char *dup_str(const char *s)
     return d;
 }
 
+static bool gw_mem_ok(void *user, size_t bytes);
+static size_t gw_mem_room(void *user);
+
 void oih_gateway_config_init(oih_gateway_config_t *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
@@ -46,6 +49,8 @@ void oih_gateway_config_init(oih_gateway_config_t *cfg)
     cfg->scan_workers = OIH_SCAN_WORKERS;
     cfg->scan_timeout_ms = OIH_SCAN_TIMEOUT_MS;
     cfg->enable_p2p = true;
+    cfg->mem.wait_ms = OIH_MEM_WAIT_MS; /* 闸门本身缺省不设（available 为 NULL） */
+    cfg->mem.stall_ms = OIH_MEM_STALL_MS;
 }
 
 /* ---------------- 能力（PROTOCOL §6.1） ---------------- */
@@ -165,12 +170,33 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
     if (gw->cfg.reconnect_max_ms < gw->cfg.reconnect_min_ms) {
         gw->cfg.reconnect_max_ms = gw->cfg.reconnect_min_ms;
     }
+    if (gw->cfg.mem.wait_ms < 0) {
+        gw->cfg.mem.wait_ms = 0;
+    }
+    if (gw->cfg.mem.stall_ms < 0) {
+        gw->cfg.mem.stall_ms = 0;
+    }
+    if (gw->cfg.mem.available) {
+        /* 等内存的流不能把会话的读线程一直堵着：交给 yamux 去复位这样的流 */
+        if (gw->cfg.mux.unread_stall_timeout_ms == 0) {
+            gw->cfg.mux.unread_stall_timeout_ms = (uint32_t)gw->cfg.mem.stall_ms;
+        }
+        if (gw->cfg.mem.flow_need > gw->cfg.mem.stream_need) {
+            gw->cfg.mem.flow_need = gw->cfg.mem.stream_need;
+        }
+        /* 流的接收缓冲（新流的、扩容的）、P2P 会话的 KCP 收发队列同样不许动到余量 */
+        gw->cfg.mux.mem_ok = gw_mem_ok;
+        gw->cfg.mux.mem_user = gw;
+        gw->cfg.kcp.mem_room = gw_mem_room;
+        gw->cfg.kcp.mem_user = gw;
+    }
     gw->version = dup_str(gw->cfg.version ? gw->cfg.version : OIH_GATEWAY_VERSION);
     gw->os = dup_str(gw->cfg.os ? gw->cfg.os : oih_pal_os());
     gw->arch = dup_str(gw->cfg.arch ? gw->cfg.arch : oih_pal_arch());
     gw->mx = oih_mutex_new();
     gw->cond = oih_cond_new();
-    if (!gw->version || !gw->os || !gw->arch || !gw->mx || !gw->cond) {
+    gw->mem_mx = oih_mutex_new();
+    if (!gw->version || !gw->os || !gw->arch || !gw->mx || !gw->cond || !gw->mem_mx) {
         oih_gateway_free(gw);
         return NULL;
     }
@@ -290,6 +316,194 @@ int oih_gw_spawn(oih_gateway_t *gw, oih_thread_fn fn, void *arg, size_t stack)
     return OIH_OK;
 }
 
+/* ---------------- 内存闸门（oih_mem_gate_t） ---------------- */
+
+/* 有流在等内存时隔多久再看一次。光等"有线程退出 / 有预留归还"的通知不够：线程退出之后，
+ * 它的栈要到平台回收了才算空闲（FreeRTOS 上由空闲任务回收）；别的模块释放内存也不会通知这里。 */
+#define MEM_POLL_MS 100
+
+bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t *resv)
+{
+    const oih_mem_gate_t *g = &gw->cfg.mem;
+    uint64_t arrived, now;
+    size_t avail = 0, pending = 0;
+    uint32_t waited_ms;
+    const char *why = NULL;
+    bool waited = false, admitted = false;
+
+    resv->bytes = 0;
+    resv->held = false;
+    if (!g->available) {
+        return true;
+    }
+    /* 等待的时限从流到达算起：排在别的流后面等的时间也算，一批流同时到就同时到期，
+     * 不会一条接一条各等一遍 */
+    now = oih_pal_now_ms();
+    arrived = now;
+    if (st) {
+        uint32_t age = oih_yamux_stream_age_ms(st);
+        arrived = now > age ? now - age : 0;
+    }
+    /* 锁的次序：网关的 mx 在外，流的锁在内（与 oih_gateway_stop 里关会话的次序相同） */
+    oih_mutex_lock(gw->mx);
+    for (;;) {
+        uint64_t left;
+
+        if (gw->stopping) {
+            break;
+        }
+        avail = g->available(g->user);
+        if (st) {
+            int status = oih_yamux_stream_status(st);
+            if (status == OIH_YAMUX_STREAM_STALLED) {
+                /* 它发来的数据占满了自己的接收缓冲，会话的读线程停在它上面：正在转发的流收不到数据，
+                 * 也就结束不了、还不出内存。yamux 已经把它复位（mux.unread_stall_timeout_ms） */
+                why = "its unread data was holding up the session";
+                break;
+            }
+            if (status != OIH_YAMUX_STREAM_OPEN) {
+                break; /* 访问端不要了，或会话没了 */
+            }
+        }
+        /* 已放行的流还没分配完的那部分、存活的流留给在途数据的那一份，都不能再分给别人 */
+        oih_mutex_lock(gw->mem_mx);
+        pending = gw->mem_pending + gw->mem_held;
+        if (avail >= pending && avail - pending >= g->stream_need + g->reserve) {
+            gw->mem_pending += g->stream_need;
+            resv->bytes = g->stream_need;
+            admitted = true;
+        }
+        oih_mutex_unlock(gw->mem_mx);
+        if (admitted) {
+            break;
+        }
+        now = oih_pal_now_ms();
+        if (now - arrived >= (uint64_t)g->wait_ms) {
+            why = g->wait_ms > 0 ? "waited long enough" : "waiting is disabled";
+            break;
+        }
+        if (!waited) {
+            waited = true;
+            oih_mutex_lock(gw->mem_mx);
+            gw->mem_stats.waiting++;
+            oih_mutex_unlock(gw->mem_mx);
+            OIH_LOGI(TAG, "内存不够开新流（空闲 %lu，已预留 %lu，一条流要 %lu，余量 %lu）：等别的流结束",
+                     (unsigned long)avail, (unsigned long)pending, (unsigned long)g->stream_need,
+                     (unsigned long)g->reserve);
+        }
+        left = (uint64_t)g->wait_ms - (now - arrived);
+        oih_cond_timedwait(gw->cond, gw->mx, left < MEM_POLL_MS ? (uint32_t)left : MEM_POLL_MS);
+    }
+    oih_mutex_unlock(gw->mx);
+
+    now = oih_pal_now_ms();
+    waited_ms = (uint32_t)(now - arrived);
+    oih_mutex_lock(gw->mem_mx);
+    if (waited) {
+        gw->mem_stats.waiting--;
+    }
+    if (admitted && waited) {
+        gw->mem_stats.delayed++;
+        if (waited_ms > gw->mem_stats.max_wait_ms) {
+            gw->mem_stats.max_wait_ms = waited_ms;
+        }
+    }
+    if (why) {
+        gw->mem_stats.refused++;
+    }
+    oih_mutex_unlock(gw->mem_mx);
+
+    if (admitted && waited) {
+        OIH_LOGI(TAG, "到达 %lu ms 后内存够了，新流开工", (unsigned long)waited_ms);
+    } else if (why) {
+        OIH_LOGW(TAG, "内存不够开新流，关闭这条流（到达后 %lu ms，空闲 %lu，已预留 %lu，要 %lu + 余量 %lu；%s）",
+                 (unsigned long)waited_ms, (unsigned long)avail, (unsigned long)pending,
+                 (unsigned long)g->stream_need, (unsigned long)g->reserve, why);
+    }
+    return admitted;
+}
+
+/* 把 *resv 从它所在的那一项里拿掉，再按 keep 记进 mem_held（keep 为 0 就是全部归还） */
+static void mem_resv_set(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep)
+{
+    size_t old = resv->bytes;
+    size_t *sum;
+
+    if (!gw->cfg.mem.available || (old == 0 && keep == 0)) {
+        return;
+    }
+    oih_mutex_lock(gw->mx);
+    oih_mutex_lock(gw->mem_mx);
+    sum = resv->held ? &gw->mem_held : &gw->mem_pending;
+    *sum = *sum > old ? *sum - old : 0;
+    gw->mem_held += keep;
+    oih_mutex_unlock(gw->mem_mx);
+    if (keep < old) {
+        oih_cond_broadcast(gw->cond); /* 等内存的流可以重新算一遍 */
+    }
+    oih_mutex_unlock(gw->mx);
+    resv->bytes = keep;
+    resv->held = keep > 0;
+}
+
+void oih_gw_mem_hold(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep)
+{
+    mem_resv_set(gw, resv, keep);
+}
+
+void oih_gw_mem_settle(oih_gateway_t *gw, oih_mem_resv_t *resv)
+{
+    mem_resv_set(gw, resv, 0);
+}
+
+/* P2P 会话的 KCP 收发队列每次要涨之前来问（oih_kcp_config_t 的 mem_room）：扣掉预留和余量之后
+ * 还能再拿多少。调用者持有 KCP 会话的锁，这里只拿 mem_mx。 */
+static size_t gw_mem_room(void *user)
+{
+    oih_gateway_t *gw = (oih_gateway_t *)user;
+    const oih_mem_gate_t *g = &gw->cfg.mem;
+    size_t avail = g->available(g->user);
+    size_t pending;
+
+    oih_mutex_lock(gw->mem_mx);
+    pending = gw->mem_pending + gw->mem_held;
+    oih_mutex_unlock(gw->mem_mx);
+    if (avail < pending || avail - pending < g->reserve) {
+        return 0;
+    }
+    return avail - pending - g->reserve;
+}
+
+/* yamux 给流分配或扩大接收缓冲之前来问（oih_yamux_config_t 的 mem_ok）：
+ * 拿走 bytes 字节之后余量还在吗。调用者持有会话或流的锁，这里只拿 mem_mx。
+ * 只扣已放行、还没分配完的预留，不扣留给在途数据的那一份（mem_held）：那是各条流都忙到顶时才用得上的数，
+ * 为它把一两千字节的排队缓冲也挡在外面，等内存的新流就排不了队、只能被拒绝。 */
+static bool gw_mem_ok(void *user, size_t bytes)
+{
+    oih_gateway_t *gw = (oih_gateway_t *)user;
+    const oih_mem_gate_t *g = &gw->cfg.mem;
+    size_t avail = g->available(g->user);
+    bool ok;
+
+    oih_mutex_lock(gw->mem_mx);
+    ok = avail >= gw->mem_pending && avail - gw->mem_pending >= g->reserve + bytes;
+    if (!ok) {
+        gw->mem_stats.denied++;
+    }
+    oih_mutex_unlock(gw->mem_mx);
+    return ok;
+}
+
+void oih_gateway_mem_stats(oih_gateway_t *gw, oih_mem_stats_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (gw) {
+        oih_mutex_lock(gw->mem_mx);
+        *out = gw->mem_stats;
+        oih_mutex_unlock(gw->mem_mx);
+    }
+}
+
 /* ---------------- 会话注册表与接受循环 ---------------- */
 
 /* 登记会话；网关正在停止（或该服务器已被删除）时返回 false。 */
@@ -342,10 +556,16 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
     if (session_register(gw, sess, main_of)) {
         for (;;) {
             oih_yamux_stream_t *st = oih_yamux_accept(sess, -1);
+            oih_mem_resv_t resv;
             if (!st) {
                 break; /* 会话已关闭 */
             }
-            oih_spawn_handler(gw, srv, oih_yamux_stream_io(st), depth);
+            /* 内存闸门：不够开工就在这里等。等的时候本会话后面的新流留在 accept 队列里，按先后顺序来 */
+            if (!oih_gw_mem_admit(gw, st, &resv)) {
+                oih_stream_destroy(oih_yamux_stream_io(st)); /* 访问端读到 EOF */
+                continue;
+            }
+            oih_spawn_handler(gw, srv, oih_yamux_stream_io(st), depth, resv);
         }
         /* 注销之后停止流程不会再触碰本会话，可以安全销毁 */
         session_unregister(gw, sess, main_of);
@@ -720,6 +940,9 @@ void oih_gateway_free(oih_gateway_t *gw)
     }
     if (gw->cond) {
         oih_cond_free(gw->cond);
+    }
+    if (gw->mem_mx) {
+        oih_mutex_free(gw->mem_mx);
     }
     free(gw);
 }

@@ -51,8 +51,19 @@ typedef struct {
     uint32_t ping_timeout_ms;
     uint32_t conn_write_timeout_ms;   /* 底层连接写停滞超时，0 不限 */
     uint32_t reader_stall_timeout_ms; /* 见 oih_config.h */
+    /* 仅当接收缓冲上限小于窗口时生效：应用一次也没读过的流（还在 accept 队列里，或取走了但还没开始
+     * 处理）把接收缓冲占满、让读线程停在它上面超过这么久，就复位它。读线程等它的时候同一会话其他流的
+     * 帧都读不进来，而这条流没人在处理，等下去没有尽头。0 关闭（这类流也按 reader_stall_timeout_ms 等）。
+     * 网关设了内存闸门时把它设为闸门的 stall_ms。 */
+    uint32_t unread_stall_timeout_ms;
     uint32_t deadlock_grace_ms;       /* 见 oih_config.h；0 关闭死锁规避 */
     size_t thread_stack;              /* 内部线程栈大小，0 为平台默认 */
+    /* 内存紧张的设备：给对端新开的流分配接收缓冲、或把某条流的接收缓冲扩大之前先问一声，
+     * "再拿 bytes 字节，内存还够吗"。回答不够时新流回 RST，扩容按分配失败处理（读线程等应用把数据读走）。
+     * 在读线程里调用，此时持有会话或流的锁：回调里不得调用本会话的任何函数。NULL 表示不问。
+     * 网关设了内存闸门时由它填写。 */
+    bool (*mem_ok)(void *user, size_t bytes);
+    void *mem_user;
 } oih_yamux_config_t;
 
 void oih_yamux_config_init(oih_yamux_config_t *cfg);
@@ -78,6 +89,15 @@ void oih_yamux_shutdown(oih_yamux_t *s);
 void oih_yamux_destroy(oih_yamux_t *s);
 
 uint32_t oih_yamux_stream_id(const oih_yamux_stream_t *st);
+
+/* 流是否还能用。取走了流但暂时不处理它的调用者（例如网关在等内存）据此决定要不要继续等。 */
+#define OIH_YAMUX_STREAM_OPEN    0
+#define OIH_YAMUX_STREAM_RESET   1 /* 对端复位，或会话已失效 */
+#define OIH_YAMUX_STREAM_STALLED 2 /* 一直没人读，被本端复位（见 unread_stall_timeout_ms） */
+int oih_yamux_stream_status(oih_yamux_stream_t *st);
+
+/* 流建立（收到对端的 SYN，或本端 open）至今的毫秒数。 */
+uint32_t oih_yamux_stream_age_ms(const oih_yamux_stream_t *st);
 
 static inline oih_stream_t *oih_yamux_stream_io(oih_yamux_stream_t *st)
 {

@@ -70,6 +70,7 @@ static void log_sink(oih_log_level_t level, const char *tag, const char *line, v
 static void log_stats(void)
 {
     oih_esp_stack_stat_t stacks[OIH_ESP_STACK_STAT_SLOTS];
+    uint32_t cores[OIH_ESP_MAX_CORES];
     uint32_t alive = 0, peak = 0, failed = 0;
     int i, n = oih_esp_stack_stats(stacks, OIH_ESP_STACK_STAT_SLOTS);
 
@@ -77,6 +78,21 @@ static void log_stats(void)
     ESP_LOGI(TAG, "内存：空闲 %u 字节，历史最低 %u；网关线程：存活 %u，峰值 %u，创建失败 %u",
              (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(), (unsigned)alive,
              (unsigned)peak, (unsigned)failed);
+#if CONFIG_OIH_MEM_GATE
+    if (app_gateway()) {
+        oih_mem_stats_t gate;
+        oih_gateway_mem_stats(app_gateway(), &gate);
+        ESP_LOGI(TAG, "内存闸门：片内空闲 %u 字节；在等内存的流 %u，等过后开工 %u（最久 %u ms），"
+                      "没等到被关掉 %u，没给的接收缓冲 %u 次",
+                 (unsigned)oih_esp_mem_free(0), (unsigned)gate.waiting, (unsigned)gate.delayed,
+                 (unsigned)gate.max_wait_ms, (unsigned)gate.refused, (unsigned)gate.denied);
+    }
+#endif
+    /* 双核芯片：网关线程不绑核，开始和结束时各记一次所在的核 */
+    if (oih_esp_core_samples(cores, OIH_ESP_MAX_CORES) == 2) {
+        ESP_LOGI(TAG, "网关线程所在的核（起止各记一次）：核 0 %u 次，核 1 %u 次", (unsigned)cores[0],
+                 (unsigned)cores[1]);
+    }
 #if CONFIG_SPIRAM
     if (esp_psram_is_initialized()) {
         ESP_LOGI(TAG, "外置 PSRAM：共 %u 字节，空闲 %u", (unsigned)esp_psram_get_size(),

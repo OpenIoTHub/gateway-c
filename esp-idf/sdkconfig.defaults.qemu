@@ -26,3 +26,8 @@ CONFIG_OIH_APP_STATS_INTERVAL_SEC=10
 # ESP-IDF 的这个 QEMU 专用驱动在溢出后收包任务会空转、把整个系统饿死，所以开到上限
 CONFIG_ETH_OPENETH_DMA_RX_BUFFER_NUM=64
 CONFIG_ETH_OPENETH_DMA_TX_BUFFER_NUM=4
+
+# 内存闸门的余量：上面这 64 个收包缓冲启动时就从堆里拿走了约 100 KiB，网卡收包不再临时向堆要内存，
+# 而真芯片上 Wi-Fi 的收包缓冲是随用随分配、要靠余量兜着的。QEMU 里的堆也因此比真芯片少这 100 KiB：
+# 按缺省的 24576 留余量，初代 ESP32 的仿真连一条流都放不进来。这里只留协议栈之外的那部分。
+CONFIG_OIH_MEM_RESERVE=12288

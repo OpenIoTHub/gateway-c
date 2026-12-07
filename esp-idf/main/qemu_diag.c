@@ -10,9 +10,12 @@
  * 在 rtos_int_exit 返回前改阈值：那个函数会换成任务栈，用 C 包装会跳到非法地址；
  * 定时器服务例程本身也不是按优先级 4 写的，抬上去之后固件会立刻软件复位。
  * 因此这里只保留 tick 钩子，用来抓住「节拍中断穿透了临界区」的情况。
+ *
+ * 钩子读的是 RISC-V 移植层的临界区计数、中断阈值寄存器和 mepc。Xtensa 的芯片
+ * （esp32、esp32s3，双核）没有这几样东西，那边的 QEMU 构建不挂钩子。
  */
 #include "sdkconfig.h"
-#if CONFIG_OIH_APP_NET_OPENETH
+#if CONFIG_OIH_APP_NET_OPENETH && CONFIG_IDF_TARGET_ARCH_RISCV
 #include "esp_freertos_hooks.h"
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"

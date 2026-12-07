@@ -1466,6 +1466,327 @@ static void test_access_log(void)
     oih_gateway_free(gw);
 }
 
+/* ---------------- 内存闸门（oih_mem_gate_t） ---------------- */
+
+/* 测试控制的"空闲内存"：核心每次要放行新流时来问 */
+static oih_mutex_t *g_mem_mx;
+static size_t g_mem_avail;
+static int g_mem_calls;
+
+static size_t test_mem_available(void *user)
+{
+    size_t v;
+    (void)user;
+    oih_mutex_lock(g_mem_mx);
+    v = g_mem_avail;
+    g_mem_calls++;
+    oih_mutex_unlock(g_mem_mx);
+    return v;
+}
+
+static void set_mem_avail(size_t v)
+{
+    oih_mutex_lock(g_mem_mx);
+    g_mem_avail = v;
+    oih_mutex_unlock(g_mem_mx);
+}
+
+static int mem_calls(void)
+{
+    int n;
+    oih_mutex_lock(g_mem_mx);
+    n = g_mem_calls;
+    oih_mutex_unlock(g_mem_mx);
+    return n;
+}
+
+/* 等闸门的计数变成给定的值 */
+static bool wait_mem_stats(oih_gateway_t *gw, uint32_t waiting, uint32_t delayed, uint32_t refused)
+{
+    oih_mem_stats_t st;
+    int i;
+
+    for (i = 0; i < 500; i++) {
+        oih_gateway_mem_stats(gw, &st);
+        if (st.waiting == waiting && st.delayed == delayed && st.refused == refused) {
+            return true;
+        }
+        oih_pal_sleep_ms(10);
+    }
+    fprintf(stderr, "    mem stats: waiting=%u delayed=%u refused=%u (wanted %u %u %u)\n", (unsigned)st.waiting,
+            (unsigned)st.delayed, (unsigned)st.refused, (unsigned)waiting, (unsigned)delayed, (unsigned)refused);
+    return false;
+}
+
+static bool read_pong(oih_stream_t *io)
+{
+    oih_msg_t resp;
+    bool ok = oih_msg_read(io, &resp, 5000) == OIH_OK;
+    if (ok) {
+        ok = oih_msg_is(&resp, OIH_MT_PONG);
+        oih_msg_free(&resp);
+    }
+    return ok;
+}
+
+/* 内存不够时新流等着，够了再开工；等不到就关流；已经在转发的流不受影响。
+ * 闸门的参数：一条流要 4000，余量 500，到达后最多等 3 秒，堵住读线程 300 ms 就不再等。
+ * 流的接收缓冲从 256 起、最大 1024：新流进队要 256 + 512（流对象），所以
+ *   空闲 < 1268            新流进不了队，直接回 RST
+ *   1268 ≤ 空闲 < 4500     新流排队等；其中空闲 < 1524 时接收缓冲扩不到 1024
+ *   空闲 ≥ 4500            新流开工 */
+static void test_mem_gate(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_yamux_t *mux;
+    oih_yamux_stream_t *st;
+    oih_stream_t *a, *b, *c;
+    oih_mem_stats_t stats;
+    uint8_t buf[64], *big, *back;
+    uint64_t t0, took;
+    uint32_t denied;
+    int calls;
+
+    g_mem_mx = oih_mutex_new();
+    REQUIRE(g_mem_mx != NULL);
+    big = (uint8_t *)malloc(16384);
+    back = (uint8_t *)malloc(16384);
+    REQUIRE(big && back);
+    test_fill(big, 16384, 6);
+    set_mem_avail(100000);
+
+    oih_gateway_config_init(&cfg);
+    CHECK(cfg.mem.available == NULL); /* 缺省不设闸门 */
+    CHECK(cfg.mem.wait_ms == OIH_MEM_WAIT_MS && cfg.mem.stall_ms == OIH_MEM_STALL_MS);
+    cfg.version = "9.9.9-test";
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 400;
+    /* 受限设备的小接收缓冲：等内存的流收到的数据一多就会占满缓冲、堵住会话的读线程 */
+    cfg.mux.stream_buf_init = 256;
+    cfg.mux.stream_buf_max = 1024;
+    cfg.mem.available = test_mem_available;
+    cfg.mem.stream_need = 4000;
+    cfg.mem.reserve = 500;
+    cfg.mem.wait_ms = 3000;
+    cfg.mem.stall_ms = 300;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+    REQUIRE(oih_gateway_add_server(gw, g_token, NULL) == OIH_OK);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+
+    /* 1. 内存够：立即开工，谁也没等 */
+    CHECK(ping(mux));
+    CHECK(tcp_echo_via(mux, 5000, 1));
+    CHECK(wait_mem_stats(gw, 0, 0, 0));
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.denied == 0);
+
+    /* 2. 差 1 字节：流等着（首条消息和数据留在它的接收缓冲里）；内存回来之后开工 */
+    set_mem_avail(4499);
+    a = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(a->write(a, "hello", 5) == 5);
+    CHECK(wait_mem_stats(gw, 1, 0, 0));
+    CHECK(a->read(a, buf, sizeof(buf), 300) == OIH_TIMEOUT); /* 还没开工：没有回显 */
+    set_mem_avail(4500);
+    CHECK(oih_stream_read_full(a, buf, 5, 5000) == OIH_OK && memcmp(buf, "hello", 5) == 0);
+    CHECK(wait_mem_stats(gw, 0, 1, 0));
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.max_wait_ms >= 250 && stats.max_wait_ms < 3000);
+
+    /* 3. 转发建起来之后预留就归还了：a 还开着，同样的读数够再开一条 */
+    CHECK(ping(mux));
+    CHECK(wait_mem_stats(gw, 0, 1, 0));
+
+    /* 4. 已经放行、内存还没分配完的流占着预留：b 开了流却不发首条消息（它的处理线程在等），
+     *    此时 8499 − 预留 4000 < 4500，后来的 c 要等；b 处理完、预留归还之后 c 开工 */
+    set_mem_avail(8499);
+    calls = mem_calls();
+    st = oih_yamux_open(mux);
+    REQUIRE(st != NULL);
+    b = oih_yamux_stream_io(st);
+    for (t0 = oih_pal_now_ms(); mem_calls() < calls + 2 && oih_pal_now_ms() - t0 < 5000;) {
+        oih_pal_sleep_ms(5); /* 等 b 进了队（问一次）、过了闸门（再问一次） */
+    }
+    c = request(mux, OIH_MT_PING, NULL);
+    CHECK(wait_mem_stats(gw, 1, 1, 0));
+    CHECK(c->read(c, buf, 1, 300) == OIH_TIMEOUT);
+    CHECK(oih_msg_write(b, OIH_MT_PING, NULL) == OIH_OK);
+    CHECK(read_pong(b));
+    CHECK(read_pong(c));
+    CHECK(wait_mem_stats(gw, 0, 2, 0));
+    oih_stream_destroy(b);
+    oih_stream_destroy(c);
+
+    /* 5. 一直不够：流到达 wait_ms 之后关掉，访问端读到 EOF */
+    set_mem_avail(2500);
+    t0 = oih_pal_now_ms();
+    c = request(mux, OIH_MT_PING, NULL);
+    CHECK(c->read(c, buf, sizeof(buf), 15000) == 0);
+    took = oih_pal_now_ms() - t0;
+    CHECK(took >= 2900 && took < 10000);
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 2, 1));
+
+    /* 6. 等内存的流发来的数据占满了它的接收缓冲（扩到上限 1024 也装不下 16 KiB），会话的读线程停在
+     *    它上面：stall_ms 之后就复位它，不等满 wait_ms。读线程放开，一直开着的 a 照常转发 */
+    t0 = oih_pal_now_ms();
+    c = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(c->write(c, big, 16384) == 16384);
+    CHECK(c->read(c, buf, sizeof(buf), 15000) == OIH_ERR);
+    took = oih_pal_now_ms() - t0;
+    CHECK(took >= 250 && took < 2500);
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 2, 2));
+    CHECK(echo_check(a, 3000, 7));
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.denied == 0); /* 到这里为止缓冲要多少给多少 */
+
+    /* 7. 接收缓冲的扩容也不许动到余量。600 字节的负载要把缓冲从 256 扩到 1024（空闲须 ≥ 1524）：
+     *    空闲 2500 时扩得了，流带着这些数据等，内存回来之后原样送到目标；
+     *    空闲 1300 时不给扩，数据装不下、堵住读线程，300 ms 后被复位 */
+    c = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(c->write(c, big, 600) == 600);
+    CHECK(wait_mem_stats(gw, 1, 2, 2));
+    CHECK(c->read(c, back, 600, 700) == OIH_TIMEOUT); /* 远超 300 ms：没有被当成堵塞 */
+    set_mem_avail(100000);
+    CHECK(oih_stream_read_full(c, back, 600, 5000) == OIH_OK && memcmp(back, big, 600) == 0);
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 3, 2));
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.denied == 0);
+
+    set_mem_avail(1300);
+    t0 = oih_pal_now_ms();
+    c = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(c->write(c, big, 600) == 600);
+    CHECK(c->read(c, back, 600, 15000) == OIH_ERR);
+    took = oih_pal_now_ms() - t0;
+    CHECK(took >= 250 && took < 2500);
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 3, 3));
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.denied >= 1);
+    denied = stats.denied;
+
+    /* 8. 连排队要的那点内存都会动到余量（空闲 1267 < 1268）：新流直接回 RST，不占内存；
+     *    已经在转发的 a 不受影响 */
+    set_mem_avail(1267);
+    t0 = oih_pal_now_ms();
+    c = request(mux, OIH_MT_PING, NULL);
+    CHECK(c->read(c, buf, sizeof(buf), 15000) == OIH_ERR);
+    CHECK(oih_pal_now_ms() - t0 < 2000);
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 3, 3)); /* 没进过闸门，不算"没等到" */
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.denied == denied + 1);
+    CHECK(echo_check(a, 3000, 8));
+    set_mem_avail(1268);
+    c = request(mux, OIH_MT_PING, NULL);
+    CHECK(wait_mem_stats(gw, 1, 3, 3)); /* 多 1 字节就能排队 */
+    set_mem_avail(100000);
+    CHECK(read_pong(c));
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 4, 3));
+
+    /* 9. 内存回来：一切照旧 */
+    CHECK(ping(mux));
+    CHECK(tcp_echo_via(mux, 20000, 9));
+    oih_stream_destroy(a);
+    CHECK(wait_mem_stats(gw, 0, 4, 3));
+
+    /* 10. 有流在等的时候停止网关：等待立即结束，不算"没等到内存" */
+    set_mem_avail(2500);
+    c = request(mux, OIH_MT_PING, NULL);
+    CHECK(wait_mem_stats(gw, 1, 4, 3));
+    t0 = oih_pal_now_ms();
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    CHECK(oih_pal_now_ms() - t0 < 2500);
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.waiting == 0 && stats.refused == 3);
+    oih_stream_destroy(c);
+    oih_yamux_destroy(mux);
+    oih_gateway_free(gw);
+    oih_mutex_free(g_mem_mx);
+    free(big);
+    free(back);
+}
+
+/* 在途数据的那一份（flow_need）在流存活期间一直预留着：正在转发的流哪怕此刻空闲，
+ * 新流也要在它之外再有 stream_need + reserve 才开工；流结束之后这一份归还。
+ * 闸门的参数：一条流要 4000（其中在途数据 1000），余量 500，到达后最多等 3 秒。 */
+static void test_mem_gate_flow(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_yamux_t *mux;
+    oih_stream_t *a, *c;
+    oih_mem_stats_t stats;
+    uint8_t buf[8];
+
+    g_mem_mx = oih_mutex_new();
+    REQUIRE(g_mem_mx != NULL);
+    set_mem_avail(100000);
+
+    oih_gateway_config_init(&cfg);
+    CHECK(cfg.mem.flow_need == 0);
+    cfg.version = "9.9.9-test";
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 400;
+    cfg.mux.stream_buf_init = 256; /* 新流进队只要 256 + 512，下面的读数都够 */
+    cfg.mux.stream_buf_max = 1024;
+    cfg.mem.available = test_mem_available;
+    cfg.mem.stream_need = 4000;
+    cfg.mem.flow_need = 1000;
+    cfg.mem.reserve = 500;
+    cfg.mem.wait_ms = 3000;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+    REQUIRE(oih_gateway_add_server(gw, g_token, NULL) == OIH_OK);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+
+    /* a 在转发，之后空闲着：它的 1000 留在预留里 */
+    a = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(echo_check(a, 3000, 1));
+    CHECK(wait_mem_stats(gw, 0, 0, 0));
+
+    /* 5499 − 1000 < 4500：新流等着；多 1 字节就开工 */
+    set_mem_avail(5499);
+    c = request(mux, OIH_MT_PING, NULL);
+    CHECK(wait_mem_stats(gw, 1, 0, 0));
+    CHECK(c->read(c, buf, 1, 300) == OIH_TIMEOUT);
+    set_mem_avail(5500);
+    CHECK(read_pong(c));
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 1, 0));
+    CHECK(echo_check(a, 3000, 2)); /* a 不受影响 */
+
+    /* a 的那一份不挡新流排队：排队只要 256 + 512，加余量 500 是 1268，不必再让出 a 的 1000 */
+    set_mem_avail(1268);
+    c = request(mux, OIH_MT_PING, NULL);
+    CHECK(wait_mem_stats(gw, 1, 1, 0));
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.denied == 0);
+    set_mem_avail(5500);
+    CHECK(read_pong(c));
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 2, 0));
+
+    /* a 结束，它的那一份归还：4500 就够开一条（归还若没发生，这条流等满 3 秒后被关掉） */
+    oih_stream_destroy(a);
+    set_mem_avail(4500);
+    CHECK(ping(mux));
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.waiting == 0 && stats.refused == 0);
+
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_yamux_destroy(mux);
+    oih_gateway_free(gw);
+    oih_mutex_free(g_mem_mx);
+}
+
 int main(void)
 {
     oih_gateway_config_t cfg;
@@ -1571,6 +1892,10 @@ int main(void)
     test_disabled_capabilities(all_caps);
     fprintf(stderr, "[ RUN ] access_log\n");
     test_access_log();
+    fprintf(stderr, "[ RUN ] mem_gate\n");
+    test_mem_gate();
+    fprintf(stderr, "[ RUN ] mem_gate_flow\n");
+    test_mem_gate_flow();
 
     tcp_echo_stop(&echo);
     udp_srv_stop(&udp_echo);

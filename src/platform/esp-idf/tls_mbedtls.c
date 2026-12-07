@@ -9,6 +9,9 @@
  * 握手（公钥运算 + 证书链校验）的栈开销远大于普通的流处理线程，所以握手放在一个临时的大栈线程里
  * 完成（CONFIG_OIH_TLS_HANDSHAKE_STACK），其余线程的栈不必为它预留。
  *
+ * 握手也是这份固件里最吃内存的一步，打开内存闸门（CONFIG_OIH_MEM_GATE）时握手一条一条来，
+ * 开始之前先等片内内存够用，见下面"握手排队"一节。
+ *
  * 注意：ESP-IDF 默认不检查证书有效期（CONFIG_MBEDTLS_HAVE_TIME_DATE=n，设备可能尚未校时）。
  */
 #include <errno.h>
@@ -32,6 +35,7 @@
 
 #include "oih/oih_net.h"
 #include "oih/oih_util.h"
+#include "pal_esp.h"
 
 #ifndef CONFIG_OIH_TLS_HANDSHAKE_STACK
 #define CONFIG_OIH_TLS_HANDSHAKE_STACK 10240
@@ -307,17 +311,143 @@ static void handshake_thread(void *p)
     }
 }
 
+/* ---------------- 握手排队 ----------------
+ *
+ * 一条 TLS 连接的收发缓冲在建立之后一直占着（缺省 16 KiB + 4 KiB）；握手期间还要加上握手线程的栈、
+ * 证书链和公钥运算的临时内存，合计四十多 KiB。几条连接同时握手，片内内存会一下子见底，
+ * 连带正在转发的流和 Wi-Fi 的收包缓冲都分配不到内存。
+ *
+ * 所以打开内存闸门时：同一时刻只做一次握手；开始之前先等片内空闲内存够这一次握手、外加闸门的余量。
+ * 排队和等内存都算在拨号超时里，到时还轮不到或内存仍不够，这次拨号失败（访问端读到 EOF），
+ * 已经建立的连接不受影响。代价是并发的 TLS 拨号变成先后进行。 */
+
+#if CONFIG_OIH_MEM_GATE
+
+/* 握手线程的栈之外，握手期间 mbedTLS 自己临时占用的内存（证书链、密钥交换、握手摘要） */
+#define TLS_HANDSHAKE_TRANSIENT 12288
+
+#if CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
+/* mbedTLS 的内存全部在外置 PSRAM 里：片内只有握手线程的栈 */
+#define TLS_HANDSHAKE_NEED  ((size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK)
+#define TLS_HANDSHAKE_BLOCK ((size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK)
+#else
+#define TLS_HANDSHAKE_NEED                                                                               \
+    ((size_t)MBEDTLS_SSL_IN_CONTENT_LEN + (size_t)MBEDTLS_SSL_OUT_CONTENT_LEN + TLS_HANDSHAKE_TRANSIENT + \
+     (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK)
+/* 最大的一块是接收缓冲（内容长度加上记录头与 MAC 的开销） */
+#define TLS_HANDSHAKE_BLOCK \
+    ((size_t)MBEDTLS_SSL_IN_CONTENT_LEN + 512 > (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK \
+         ? (size_t)MBEDTLS_SSL_IN_CONTENT_LEN + 512                                    \
+         : (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK)
+#endif
+
+static StaticSemaphore_t s_hs_lock_buf;
+static SemaphoreHandle_t s_hs_lock;
+
+/* 排到队并等到内存够用后返回 true（握手结束后调用 handshake_leave）；到 deadline 仍不行返回 false */
+static bool handshake_enter(uint64_t deadline, char *err, size_t errcap)
+{
+    uint64_t now;
+
+    if (!s_hs_lock) {
+        portENTER_CRITICAL(&s_init_lock);
+        if (!s_hs_lock) {
+            s_hs_lock = xSemaphoreCreateMutexStatic(&s_hs_lock_buf);
+        }
+        portEXIT_CRITICAL(&s_init_lock);
+    }
+    now = oih_pal_now_ms();
+    if (xSemaphoreTake(s_hs_lock, now >= deadline ? 0 : pdMS_TO_TICKS((uint32_t)(deadline - now))) != pdTRUE) {
+        if (err && errcap > 0) {
+            snprintf(err, errcap, "tls: timed out waiting for other handshakes");
+        }
+        return false;
+    }
+    now = oih_pal_now_ms();
+    if (!oih_esp_mem_wait(TLS_HANDSHAKE_NEED + (size_t)CONFIG_OIH_MEM_RESERVE, TLS_HANDSHAKE_BLOCK,
+                          now >= deadline ? 0 : (int)(deadline - now))) {
+        xSemaphoreGive(s_hs_lock);
+        if (err && errcap > 0) {
+            snprintf(err, errcap, "tls: not enough memory for a handshake");
+        }
+        return false;
+    }
+    return true;
+}
+
+static void handshake_leave(void)
+{
+    xSemaphoreGive(s_hs_lock);
+}
+
+#else /* 不设内存闸门：握手不排队 */
+
+static bool handshake_enter(uint64_t deadline, char *err, size_t errcap)
+{
+    (void)deadline;
+    (void)err;
+    (void)errcap;
+    return true;
+}
+
+static void handshake_leave(void)
+{
+}
+
+#endif
+
+/* 在 t（sock / fd / mx 已填好）上建立 ssl 上下文并完成握手。失败时原因写入 err，t 由调用者释放。 */
+static bool tls_setup_and_handshake(tls_stream_t *t, const mbedtls_ssl_config *conf, const char *host,
+                                    uint64_t deadline, char *err, size_t errcap)
+{
+    handshake_arg_t hs;
+    oih_thread_t *th;
+    int rc;
+
+    if (!handshake_enter(deadline, err, errcap)) {
+        return false;
+    }
+    rc = t->mx ? mbedtls_ssl_setup(&t->ssl, conf) : MBEDTLS_ERR_SSL_ALLOC_FAILED; /* 分配收发缓冲 */
+    if (rc == 0) {
+        /* 同时用作 SNI 与证书的主机名校验（IP 字面量按证书的 IP SAN 校验） */
+        rc = mbedtls_ssl_set_hostname(&t->ssl, host);
+    }
+    if (rc != 0) {
+        if (err && errcap > 0) {
+            snprintf(err, errcap, "tls: setup failed (-0x%04x)", (unsigned)-rc);
+        }
+        handshake_leave();
+        return false;
+    }
+    mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
+
+    memset(&hs, 0, sizeof(hs));
+    hs.t = t;
+    hs.deadline = deadline;
+    hs.err = err;
+    hs.errcap = errcap;
+    th = oih_thread_create(handshake_thread, &hs, CONFIG_OIH_TLS_HANDSHAKE_STACK);
+    if (!th) {
+        if (err && errcap > 0) {
+            snprintf(err, errcap, "tls: cannot start handshake thread (out of memory)");
+        }
+        handshake_leave();
+        return false;
+    }
+    oih_thread_join(th);
+    handshake_leave();
+    return hs.ok;
+}
+
 /* ---------------- 拨号 ---------------- */
 
 oih_stream_t *oih_tls_dial(const char *host, int port, int timeout_ms, char *err, size_t errcap)
 {
     oih_addr_t addrs[TLS_DIAL_MAX_ADDRS];
     oih_sock_t *sock = NULL;
-    oih_thread_t *th;
     tls_stream_t *t;
-    handshake_arg_t hs;
     uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000);
-    int n, i, rc;
+    int n, i;
 
     if (err && errcap > 0) {
         err[0] = '\0';
@@ -369,35 +499,7 @@ oih_stream_t *oih_tls_dial(const char *host, int port, int timeout_ms, char *err
     t->sock = sock;
     t->fd = (int)oih_sock_native(sock);
     t->mx = oih_mutex_new();
-    rc = t->mx ? mbedtls_ssl_setup(&t->ssl, &s_conf) : MBEDTLS_ERR_SSL_ALLOC_FAILED;
-    if (rc == 0) {
-        /* 同时用作 SNI 与证书的主机名校验（IP 字面量按证书的 IP SAN 校验） */
-        rc = mbedtls_ssl_set_hostname(&t->ssl, host);
-    }
-    if (rc != 0) {
-        if (err) {
-            snprintf(err, errcap, "tls: setup failed (-0x%04x)", (unsigned)-rc);
-        }
-        tls_free(t);
-        return NULL;
-    }
-    mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
-
-    memset(&hs, 0, sizeof(hs));
-    hs.t = t;
-    hs.deadline = deadline;
-    hs.err = err;
-    hs.errcap = errcap;
-    th = oih_thread_create(handshake_thread, &hs, CONFIG_OIH_TLS_HANDSHAKE_STACK);
-    if (!th) {
-        if (err) {
-            snprintf(err, errcap, "tls: cannot start handshake thread (out of memory)");
-        }
-        tls_free(t);
-        return NULL;
-    }
-    oih_thread_join(th);
-    if (!hs.ok) {
+    if (!tls_setup_and_handshake(t, &s_conf, host, deadline, err, errcap)) {
         tls_free(t);
         return NULL;
     }
@@ -414,12 +516,9 @@ oih_stream_t *oih_tls_client(oih_sock_t *sock, const char *host, const char *alp
                              size_t errcap)
 {
     static const char *alpn_h2[] = { "h2", NULL };
-    oih_thread_t *th;
     tls_stream_t *t;
-    handshake_arg_t hs;
     mbedtls_ssl_config *conf = NULL;
     uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 30000);
-    int rc;
 
     if (err && errcap > 0) {
         err[0] = '\0';
@@ -492,33 +591,7 @@ oih_stream_t *oih_tls_client(oih_sock_t *sock, const char *host, const char *alp
     t->fd = (int)oih_sock_native(sock);
     t->own_conf = conf;
     t->mx = oih_mutex_new();
-    rc = t->mx ? mbedtls_ssl_setup(&t->ssl, conf ? conf : &s_conf) : MBEDTLS_ERR_SSL_ALLOC_FAILED;
-    if (rc == 0) {
-        rc = mbedtls_ssl_set_hostname(&t->ssl, host);
-    }
-    if (rc != 0) {
-        if (err) {
-            snprintf(err, errcap, "tls: setup failed (-0x%04x)", (unsigned)-rc);
-        }
-        tls_free(t);
-        return NULL;
-    }
-    mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
-    memset(&hs, 0, sizeof(hs));
-    hs.t = t;
-    hs.deadline = deadline;
-    hs.err = err;
-    hs.errcap = errcap;
-    th = oih_thread_create(handshake_thread, &hs, CONFIG_OIH_TLS_HANDSHAKE_STACK);
-    if (!th) {
-        if (err) {
-            snprintf(err, errcap, "tls: cannot start handshake thread (out of memory)");
-        }
-        tls_free(t);
-        return NULL;
-    }
-    oih_thread_join(th);
-    if (!hs.ok) {
+    if (!tls_setup_and_handshake(t, conf ? conf : &s_conf, host, deadline, err, errcap)) {
         tls_free(t);
         return NULL;
     }

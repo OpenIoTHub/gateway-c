@@ -56,6 +56,47 @@ typedef struct {
 #define OIH_CAP_DESKTOP   (1u << 13) /* 扩展能力 desktop（§6.3）：报告本机的远程桌面端口 */
 #define OIH_CAP_COUNT     14
 
+/* 内存闸门：内存紧张的设备（ESP32）上，用少跑几条流、跑得慢一些，换不把内存用光。
+ *
+ * 每条新流在起处理线程之前先过闸门：available() 报告的空闲内存，扣掉已经放行但还没分配完的流的
+ * 预留之后，要不少于 stream_need + reserve。不够就让这条流等着（它的首条消息留在接收缓冲里），
+ * 别的流结束、内存还回来之后再开工。流到达后过了 wait_ms 还不够，或者它发来的数据占满了自己的
+ * 接收缓冲、让会话的读线程停在它上面超过 stall_ms，就关掉这条流（访问端读到 EOF 或复位）。
+ *
+ * 等待中的流也占内存（流对象和接收缓冲），正在转发的流的接收缓冲还会按需扩大。这两处分配同样
+ * 不许动到 reserve：不够时新来的流直接回 RST，已有的流不扩缓冲、用小缓冲慢慢收。
+ *
+ * 一条流开工之后，它的线程和缓冲已经分配，空闲内存的读数里看得到；看不到的是它的连接上在途的数据
+ * （协议栈的发送缓冲与接收窗口）：流空闲时这部分是零，一忙起来就涨到 flow_need。所以 flow_need
+ * 这一份在流（以及子会话、P2P 会话的承载连接）存活期间一直记在预留里，空闲的流不会让读数显得宽裕、
+ * 放进来过多的流，之后一起忙起来把内存用光。P2P 会话的 KCP 收发队列则跟着"还剩多少"收窄
+ * （oih_kcp_config_t 的 mem_room），预留里只记它保底的那几段。
+ * 这一份只挡新流开工和 KCP 队列的增长，不挡流的接收缓冲：等内存的新流照样能排上队。
+ *
+ * 正在转发的流不会因为闸门被打断。不设闸门时（available 为 NULL，桌面与路由器的缺省）
+ * 新流总是立即开工。 */
+typedef struct {
+    /* 当前可以分给新流的空闲内存（字节）。会在任意线程里调用：每条新流一次，有流在等时每 100 ms 一次，
+     * 以及每次给流分配或扩大接收缓冲之前。调用时核心可能持有内部的锁，回调里不要再调用 oih_gateway_*
+     * 与 oih_yamux_* 的函数。 */
+    size_t (*available)(void *user);
+    void *user;
+    size_t stream_need; /* 一条转发流占的内存：两个线程的栈、两个方向的泵缓冲、接收缓冲、目标连接（含 flow_need） */
+    size_t flow_need;   /* 其中一条连接上在途数据最多占的那部分；流存活期间一直预留着。0 表示不单独预留 */
+    size_t reserve;     /* 始终要剩下的余量，留给协议栈、TLS 握手和系统其余部分 */
+    int wait_ms;        /* 见 OIH_MEM_WAIT_MS */
+    int stall_ms;       /* 见 OIH_MEM_STALL_MS */
+} oih_mem_gate_t;
+
+/* 内存闸门的计数（oih_gateway_mem_stats） */
+typedef struct {
+    uint32_t waiting;     /* 此刻在等内存的流 */
+    uint32_t delayed;     /* 累计：等过之后开工的流 */
+    uint32_t refused;     /* 累计：没等到内存、被关掉的流 */
+    uint32_t max_wait_ms; /* 开工的流里，从到达到开工等得最久的一次 */
+    uint32_t denied;      /* 累计：会动到余量而没给的接收缓冲（新流被回 RST，或已有的流没扩缓冲） */
+} oih_mem_stats_t;
+
 typedef struct {
     /* GatewayLogin 上报的信息；os/arch 为 NULL 时取 PAL 的值 */
     const char *version;
@@ -81,6 +122,8 @@ typedef struct {
      * NULL 或空串表示不裁剪，不认识的 id 忽略。只在 oih_gateway_new 时读取（不保留指针）。
      * 被裁剪的能力不出现在 GetGatewayInfo 的清单里，收到对应的请求按"不认识"处理。 */
     const char *disabled_caps;
+
+    oih_mem_gate_t mem; /* 内存闸门；available 为 NULL 时不设 */
 
     /* 收到 DeleteGatewayJwt 时回调（在回 models.OK 之前）：应用应从持久化配置中删除
      * 该 RunId 的 token。返回 0 表示已删除。随后核心会停止该服务器会话。 */
@@ -145,6 +188,9 @@ int oih_gateway_access_log(oih_gateway_t *gw, oih_access_entry_t *out, int max);
 char *oih_gateway_access_log_json(oih_gateway_t *gw, int limit, size_t *len_out);
 /* 记一条（核心在流分发时自己调用；应用层有自己的入口时也可以用）。语义见 oih_access_log_record。 */
 void oih_gateway_access_record(oih_gateway_t *gw, const char *type, const char *target, bool ok, const char *error);
+
+/* 内存闸门的计数（没设闸门时全为 0）。可以在任意线程调用。 */
+void oih_gateway_mem_stats(oih_gateway_t *gw, oih_mem_stats_t *out);
 
 /* 停止全部会话并等待处理线程退出（最多 wait_ms 毫秒）。返回仍在运行的线程数。 */
 int oih_gateway_stop(oih_gateway_t *gw, int wait_ms);

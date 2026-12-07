@@ -272,6 +272,53 @@ static void test_kcp_echo_without_fec(void)
     run_echo(&cfg, 256u << 10, 2, false);
 }
 
+/* 内存紧张的设备（cfg.mem_room）：收发队列跟着"还能拿多少内存"走。
+ * 两端共用下面这个回调；它按调用次数在三档之间轮换，窗口因此不断地收窄、放宽。 */
+static oih_mutex_t *g_room_mx;
+static const size_t *g_room_steps; /* 三档 */
+static unsigned g_room_calls;
+
+static size_t mem_room_steps(void *user)
+{
+    size_t room;
+    (void)user;
+    oih_mutex_lock(g_room_mx);
+    room = g_room_steps[(g_room_calls++ / 16u) % 3u];
+    oih_mutex_unlock(g_room_mx);
+    return room;
+}
+
+static void run_echo_with_room(const size_t *steps, size_t size, int drop_percent)
+{
+    oih_kcp_config_t cfg;
+
+    g_room_mx = oih_mutex_new();
+    REQUIRE(g_room_mx != NULL);
+    g_room_steps = steps;
+    g_room_calls = 0;
+    oih_kcp_config_init(&cfg);
+    CHECK(cfg.mem_room == NULL); /* 缺省不限 */
+    cfg.mem_room = mem_room_steps;
+    run_echo(&cfg, size, drop_percent, true);
+    CHECK(g_room_calls > 0);
+    oih_mutex_free(g_room_mx);
+}
+
+/* 一点内存都不剩：两个方向各自只有保底的 OIH_KCP_TIGHT_SEGS 段。有丢包时缺的那一段总能补上
+ * （它落在收窄后的窗口里），转发变慢但数据一个字节不少 */
+static void test_kcp_memory_none(void)
+{
+    static const size_t steps[3] = { 0, 0, 0 };
+    run_echo_with_room(steps, 256u << 10, 2);
+}
+
+/* 内存时多时少：窗口在保底、十来段、整个窗口之间来回变，丢包照常由重传补上 */
+static void test_kcp_memory_varies(void)
+{
+    static const size_t steps[3] = { 0, 16u << 10, 4u << 20 };
+    run_echo_with_room(steps, 512u << 10, 2);
+}
+
 static void test_kcp_timeouts(void)
 {
     oih_kcp_config_t cfg;
@@ -328,6 +375,8 @@ int main(void)
     RUN(test_kcp_echo_lossy_fec);
     RUN(test_kcp_echo_lossy_no_recover);
     RUN(test_kcp_echo_without_fec);
+    RUN(test_kcp_memory_none);
+    RUN(test_kcp_memory_varies);
     RUN(test_kcp_timeouts);
     TEST_MAIN_END();
 }

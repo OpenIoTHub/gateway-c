@@ -1,5 +1,6 @@
 #include "app_gateway.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include "net.h"
 #include "oih/oih_pal.h"
 #include "oih/oih_util.h"
+#include "pal_esp.h"
 
 static const char *TAG = "gateway";
 
@@ -180,6 +182,85 @@ static void apply_psram_buffers(oih_gateway_config_t *cfg)
 #endif
 }
 
+#if CONFIG_OIH_MEM_GATE
+
+/* 线程控制块与一次堆分配的开销（栈之外，每个线程另占的片内内存） */
+#define MEM_PER_THREAD 512u
+/* 一条目标连接：套接字、PCB 与接收队列 */
+#define MEM_PER_SOCKET 1024u
+
+/* 这么大的块 malloc 之后落在片内还是外置 PSRAM */
+static size_t internal_part(size_t size, bool psram)
+{
+#if CONFIG_SPIRAM_USE_MALLOC
+    if (psram && size > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL) {
+        return 0;
+    }
+#else
+    (void)psram;
+#endif
+    return size;
+}
+
+/* 一条 TCP 连接上在途的数据最多占的片内内存：发送缓冲与接收窗口都满的时候。
+ * 流空闲时这部分是零，所以闸门在流存活期间一直替它留着（oih_mem_gate_t 的 flow_need）。
+ * 有外置 PSRAM 并让 lwIP 优先用它时不占片内内存。 */
+static size_t conn_flow_need(bool psram)
+{
+#if CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP
+    if (psram) {
+        return 0;
+    }
+#else
+    (void)psram;
+#endif
+    return (size_t)CONFIG_LWIP_TCP_SND_BUF_DEFAULT + (size_t)CONFIG_LWIP_TCP_WND_DEFAULT;
+}
+
+/* 一条转发流占的片内内存：闸门按这个数给新流留位置。
+ * 线程栈永远在片内。有外置 PSRAM 时放大了的泵缓冲与接收缓冲在外置内存里，lwIP 的收发数据也优先放那边。 */
+static size_t stream_internal_need(const oih_gateway_config_t *cfg, bool psram)
+{
+    /* 处理线程 + 反方向的泵线程 */
+    size_t need = 2u * (cfg->handler_stack + MEM_PER_THREAD);
+
+    need += 2u * internal_part(cfg->pump_buf, psram) + internal_part(cfg->mux.stream_buf_max, psram);
+    need += MEM_PER_SOCKET;
+    need += conn_flow_need(psram);
+    return need;
+}
+
+/* 闸门的回调：片内空闲内存；连一个线程栈都放不下的碎片状态算作没有 */
+static size_t mem_available(void *user)
+{
+    return oih_esp_mem_free((size_t)(uintptr_t)user);
+}
+
+static void apply_mem_gate(oih_gateway_config_t *cfg)
+{
+    bool psram = false;
+    size_t free_now;
+
+#if CONFIG_SPIRAM
+    psram = esp_psram_is_initialized() && esp_psram_get_size() >= 1024u * 1024u;
+#endif
+    cfg->mem.available = mem_available;
+    cfg->mem.user = (void *)(uintptr_t)(cfg->handler_stack + MEM_PER_THREAD);
+    cfg->mem.stream_need = stream_internal_need(cfg, psram);
+    cfg->mem.flow_need = conn_flow_need(psram);
+    cfg->mem.reserve = CONFIG_OIH_MEM_RESERVE;
+    cfg->mem.wait_ms = CONFIG_OIH_MEM_WAIT_MS;
+    free_now = oih_esp_mem_free(0);
+    ESP_LOGI(TAG, "内存闸门：一条流按 %u 字节算（其中在途数据 %u），余量 %u 字节，新流最多等 %d ms；现在片内空闲 %u 字节",
+             (unsigned)cfg->mem.stream_need, (unsigned)cfg->mem.flow_need, (unsigned)cfg->mem.reserve,
+             cfg->mem.wait_ms, (unsigned)free_now);
+    if (free_now < cfg->mem.stream_need + cfg->mem.reserve) {
+        ESP_LOGW(TAG, "片内空闲内存连一条流加余量都不够：转发会一直等不到内存，请调小 OIH_MEM_RESERVE 或线程栈");
+    }
+}
+
+#endif /* CONFIG_OIH_MEM_GATE */
+
 int app_gateway_start(void)
 {
     oih_gateway_config_t cfg;
@@ -213,6 +294,9 @@ int app_gateway_start(void)
     cfg.disabled_caps = CONFIG_OIH_DISABLED_CAPABILITIES; /* 固件没有 yaml 配置：编译期裁剪能力清单 */
 #endif
     cfg.on_delete_token = on_delete_token;
+#if CONFIG_OIH_MEM_GATE
+    apply_mem_gate(&cfg); /* 放在最后：用量按上面定下来的栈与缓冲算 */
+#endif
     s_gw = oih_gateway_new(&cfg);
     if (!s_gw) {
         return -1;

@@ -65,6 +65,14 @@ oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family);
  * buf_a2b / buf_b2a 为两个方向各自的缓冲大小。 */
 void oih_pump_join(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size);
 
+/* oih_pump_join 拆成两步，供需要知道"转发要的内存已经分配完"这个时刻的调用者使用（网关的内存闸门）。
+ * oih_pump_start 分配两个方向的缓冲并起好 b→a 方向的线程（它随即开始转发）；
+ * 内存不足时返回 NULL，a、b 都已 close。
+ * oih_pump_run 在当前线程转发 a→b，任一方向结束后关闭两侧、等另一方向退出并释放 p。 */
+typedef struct oih_pump oih_pump_t;
+oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size);
+void oih_pump_run(oih_pump_t *p);
+
 #ifdef __cplusplus
 }
 #endif

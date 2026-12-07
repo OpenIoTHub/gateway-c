@@ -617,6 +617,73 @@ static void test_small_buffers_coupled(void)
     pair_close(&p);
 }
 
+/* 没人读的流不能一直占着读线程（unread_stall_timeout_ms）：还在 accept 队列里、或取走了但一次也没读过的流，
+ * 数据占满接收缓冲超过这个时间就被复位，排在它后面的帧接着处理。已经有人在读的流不受这条约束。 */
+static void test_unread_stall(void)
+{
+    oih_stream_t *a, *b, *io;
+    oih_yamux_config_t cfg;
+    oih_yamux_t *server, *client;
+    oih_yamux_stream_t *cs, *ss;
+    uint8_t *out, *in;
+    uint64_t t0, took;
+
+    oih_yamux_config_init(&cfg);
+    CHECK(cfg.unread_stall_timeout_ms == 0); /* 缺省关闭 */
+    cfg.stream_buf_init = 256;
+    cfg.stream_buf_max = 1024;
+    cfg.keepalive_ms = 0;
+    test_tcp_pair(&a, &b);
+    cfg.unread_stall_timeout_ms = 300;
+    server = oih_yamux_create(b, &cfg);
+    cfg.unread_stall_timeout_ms = 0;
+    cfg.client = true;
+    client = oih_yamux_create(a, &cfg);
+    REQUIRE(server && client);
+    out = (uint8_t *)malloc(8192);
+    in = (uint8_t *)malloc(8192);
+    REQUIRE(out && in);
+    test_fill(out, 8192, 77);
+
+    /* 1. 服务端迟迟不 accept：8 KiB 塞不进 1 KiB 的缓冲，读线程停在这条流上，300 ms 后复位它 */
+    cs = oih_yamux_open(client);
+    REQUIRE(cs != NULL);
+    io = oih_yamux_stream_io(cs);
+    t0 = oih_pal_now_ms();
+    CHECK(io->write(io, out, 8192) == 8192);
+    CHECK(io->read(io, in, 1, 10000) == OIH_ERR);
+    took = oih_pal_now_ms() - t0;
+    CHECK(took >= 250 && took < 5000);
+    oih_stream_destroy(io);
+    /* 流还在 accept 队列里：取出来能看出它是为什么作废的 */
+    ss = oih_yamux_accept(server, 5000);
+    REQUIRE(ss != NULL);
+    CHECK(oih_yamux_stream_status(ss) == OIH_YAMUX_STREAM_STALLED);
+    CHECK(oih_yamux_stream_age_ms(ss) >= 250);
+    oih_stream_destroy(oih_yamux_stream_io(ss));
+
+    /* 2. 读线程已经放开：后面的流照常。应用读过一次之后再慢也不算"没人读"，数据一个字节不少 */
+    cs = oih_yamux_open(client);
+    REQUIRE(cs != NULL);
+    CHECK(oih_yamux_stream_io(cs)->write(oih_yamux_stream_io(cs), out, 8192) == 8192);
+    ss = oih_yamux_accept(server, 5000);
+    REQUIRE(ss != NULL);
+    io = oih_yamux_stream_io(ss);
+    CHECK(oih_yamux_stream_status(ss) == OIH_YAMUX_STREAM_OPEN);
+    CHECK(io->read(io, in, 1, 5000) == 1);
+    oih_pal_sleep_ms(700); /* 远超 300 ms：缓冲是满的，读线程在等这条流 */
+    CHECK(oih_yamux_stream_status(ss) == OIH_YAMUX_STREAM_OPEN);
+    CHECK(oih_stream_read_full(io, in + 1, 8191, 10000) == OIH_OK);
+    CHECK(memcmp(in, out, 8192) == 0);
+    oih_stream_destroy(io);
+    oih_stream_destroy(oih_yamux_stream_io(cs));
+
+    free(out);
+    free(in);
+    oih_yamux_destroy(client);
+    oih_yamux_destroy(server);
+}
+
 /* ---------------- 手工构造帧 ---------------- */
 
 #define T_DATA   0
@@ -937,6 +1004,7 @@ int main(void)
     RUN(test_small_buffers);
     RUN(test_small_buffers_credit);
     RUN(test_small_buffers_coupled);
+    RUN(test_unread_stall);
     RUN(test_raw_ping_and_stream);
     RUN(test_raw_protocol_errors);
     RUN(test_raw_backlog_and_limits);

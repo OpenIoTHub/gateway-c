@@ -33,6 +33,9 @@ static const char *TAG = "yamux";
 /* shutdown 时等待发送线程把 GoAway 写出去的上限 */
 #define YX_SHUTDOWN_FLUSH_MS 200
 
+/* 一条流除接收缓冲之外占的内存（流对象、互斥量、条件变量），问 mem_ok 时一并算上 */
+#define YX_STREAM_OVERHEAD 512
+
 /* 处理帧的返回值 */
 #define YX_FRAME_OK    0
 #define YX_FRAME_IOERR (-1) /* 底层连接断开 */
@@ -77,6 +80,10 @@ struct oih_yamux_stream {
     bool app_closed;    /* 应用已 destroy（等读线程脱手后释放） */
     bool jammed;        /* 曾因读写互相等待而放宽过接收缓冲上限 */
     bool in_reader;     /* 读线程正在操作本流（受会话锁保护） */
+    bool rd_started;    /* 应用读过本流（至少调用过一次 read）：有人在处理它了 */
+    bool unread_stall;  /* 因 unread_stall_timeout_ms 被本端复位 */
+
+    uint64_t created_ms; /* 建流时刻（收到 SYN / 本端 open） */
 };
 
 struct oih_yamux {
@@ -235,6 +242,7 @@ static int yx_stream_read(oih_stream_t *io, void *buf, size_t len, int timeout_m
     }
 
     oih_mutex_lock(st->mx);
+    st->rd_started = true;
     for (;;) {
         if (st->rd_closed) {
             ret = OIH_ERR;
@@ -444,6 +452,27 @@ uint32_t oih_yamux_stream_id(const oih_yamux_stream_t *st)
     return st->id;
 }
 
+int oih_yamux_stream_status(oih_yamux_stream_t *st)
+{
+    int status = OIH_YAMUX_STREAM_OPEN;
+
+    oih_mutex_lock(st->mx);
+    if (st->unread_stall) {
+        status = OIH_YAMUX_STREAM_STALLED;
+    } else if (st->reset || st->dead) {
+        status = OIH_YAMUX_STREAM_RESET;
+    }
+    oih_mutex_unlock(st->mx);
+    return status;
+}
+
+uint32_t oih_yamux_stream_age_ms(const oih_yamux_stream_t *st)
+{
+    uint64_t now = oih_pal_now_ms(); /* created_ms 建流后不变，不必加锁 */
+    uint64_t age = now > st->created_ms ? now - st->created_ms : 0;
+    return age > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)age;
+}
+
 /* ---------------- 流的创建与查找 ---------------- */
 
 /* 调用者持 s->mx */
@@ -479,6 +508,7 @@ static oih_yamux_stream_t *stream_new(oih_yamux_t *s, uint32_t sid)
     st->base.write_timeout_ms = 0;
     st->sess = s;
     st->id = sid;
+    st->created_ms = oih_pal_now_ms();
     st->recv_window = OIH_YAMUX_WINDOW;
     st->send_window = OIH_YAMUX_WINDOW;
     st->window_debt = OIH_YAMUX_WINDOW - s->cfg.stream_buf_max; /* 创建会话时已保证上限 ≤ 窗口 */
@@ -527,6 +557,9 @@ static oih_yamux_stream_t *handle_syn(oih_yamux_t *s, uint32_t sid, int *rc)
     } else if (s->closing || s->goaway_sent || s->n_streams >= s->cfg.max_streams ||
                s->acceptq_len >= s->cfg.accept_backlog) {
         OIH_LOGW(TAG, "reject stream %lu (busy or closing)", (unsigned long)sid);
+        overflow = !ctl_push_locked(s, YX_TYPE_WINDOW, YX_FLAG_RST, sid, 0);
+    } else if (s->cfg.mem_ok && !s->cfg.mem_ok(s->cfg.mem_user, (size_t)s->cfg.stream_buf_init + YX_STREAM_OVERHEAD)) {
+        OIH_LOGW(TAG, "reject stream %lu (memory is short)", (unsigned long)sid);
         overflow = !ctl_push_locked(s, YX_TYPE_WINDOW, YX_FLAG_RST, sid, 0);
     } else {
         st = stream_new(s, sid);
@@ -645,6 +678,10 @@ static uint32_t ring_space_locked(oih_yamux_stream_t *st, uint32_t want, uint32_
     if (nsize > limit) {
         nsize = limit;
     }
+    /* 内存紧张时不扩（与分配失败同样处理）：这条流就用现有的小缓冲慢慢收 */
+    if (st->sess->cfg.mem_ok && !st->sess->cfg.mem_ok(st->sess->cfg.mem_user, nsize)) {
+        return 0;
+    }
     n = (uint8_t *)malloc(nsize);
     if (!n) {
         return 0;
@@ -681,14 +718,17 @@ static void ring_commit_locked(oih_yamux_stream_t *st)
  * 死锁规避：如果应用不消费是因为它自己卡在本流的发送窗口上（请求与应答耦合的目标，例如回显），
  * 而对端的补窗帧恰好排在这些数据之后，双方就互相等待。检测到"读线程等缓冲空间、同一条流的
  * 写者等窗口"持续 deadlock_grace_ms 后，放宽该流的缓冲上限（至多到窗口大小）把数据读进来，
- * 直到读到后面的补窗帧；内存不足时退回到等待 + 超时 RST。 */
+ * 直到读到后面的补窗帧；内存不足时退回到等待 + 超时 RST。
+ *
+ * 没人读的流：应用一次也没读过本流（还在 accept 队列里，或取走了但还没开始处理，例如网关在等内存），
+ * 读线程等它就是白等，而且连累同一会话里正在转发的流。这种流只等 unread_stall_timeout_ms（非 0 时）。 */
 static int pump_body_into_stream(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_t len)
 {
     while (len > 0) {
         uint32_t space = 0, tail, contig, chunk;
         uint8_t *dst;
         bool drop = false, stalled = false;
-        uint64_t deadline = 0, jam_since = 0;
+        uint64_t deadline = 0, jam_since = 0, wait_since = 0;
         int n;
 
         oih_mutex_lock(st->mx);
@@ -736,6 +776,20 @@ static int pump_body_into_stream(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_
                 }
                 wait_ms = (uint32_t)(deadline - now);
             }
+            if (wait_since == 0) {
+                wait_since = now;
+            }
+            if (!st->rd_started && s->cfg.unread_stall_timeout_ms != 0) {
+                uint64_t waited = now - wait_since;
+                if (waited >= s->cfg.unread_stall_timeout_ms) {
+                    stalled = true;
+                    st->unread_stall = true;
+                    break;
+                }
+                if (wait_ms == 0 || wait_ms > s->cfg.unread_stall_timeout_ms - waited) {
+                    wait_ms = (uint32_t)(s->cfg.unread_stall_timeout_ms - waited);
+                }
+            }
             if (s->cfg.deadlock_grace_ms > 0 && (wait_ms == 0 || wait_ms > s->cfg.deadlock_grace_ms)) {
                 wait_ms = s->cfg.deadlock_grace_ms; /* 定期醒来检查写者是否也卡住了 */
             }
@@ -751,10 +805,12 @@ static int pump_body_into_stream(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_
             oih_cond_broadcast(st->cond);
         }
         if (drop || stalled) {
+            bool unread = st->unread_stall;
             st->ring_pending = 0;
             oih_mutex_unlock(st->mx);
             if (stalled) {
-                OIH_LOGW(TAG, "stream %lu: receive buffer full for too long, resetting", (unsigned long)st->id);
+                OIH_LOGW(TAG, "stream %lu: receive buffer full %s, resetting", (unsigned long)st->id,
+                         unread ? "and nobody has started reading it" : "for too long");
                 ctl_push(s, YX_TYPE_WINDOW, YX_FLAG_RST, st->id, 0);
             }
             return discard_body(s, len);
@@ -1074,6 +1130,7 @@ void oih_yamux_config_init(oih_yamux_config_t *cfg)
     cfg->ping_timeout_ms = OIH_YAMUX_PING_TIMEOUT_MS;
     cfg->conn_write_timeout_ms = OIH_YAMUX_CONN_WRITE_TIMEOUT_MS;
     cfg->reader_stall_timeout_ms = OIH_YAMUX_READER_STALL_TIMEOUT_MS;
+    cfg->unread_stall_timeout_ms = 0;
     cfg->deadlock_grace_ms = OIH_YAMUX_DEADLOCK_GRACE_MS;
     cfg->thread_stack = 0;
 }

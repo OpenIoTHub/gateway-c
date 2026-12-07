@@ -110,6 +110,17 @@
 #ifndef OIH_DESKTOP_PROBE_TIMEOUT_MS
 #define OIH_DESKTOP_PROBE_TIMEOUT_MS 300
 #endif
+/* 内存闸门（oih_gateway_config_t 的 mem；应用给了 available 回调才生效，缺省没有）：
+ * 内存不够开一条新流时，这条流最多等这么久，等别的流结束把内存还回来；到时还不够就关掉它。
+ * 应当小于 OIH_YAMUX_READER_STALL_TIMEOUT_MS。0 表示不等，内存不够立即关流。 */
+#ifndef OIH_MEM_WAIT_MS
+#define OIH_MEM_WAIT_MS 10000
+#endif
+/* 等内存的流如果把会话的读线程堵住了（对端发来的数据占满了它的接收缓冲，同一会话其他流的帧都排在后面），
+ * 堵到这么久就不再等：正在转发的流收不到数据就结束不了，也就没有内存可还。0 表示不看这一条。 */
+#ifndef OIH_MEM_STALL_MS
+#define OIH_MEM_STALL_MS 2000
+#endif
 /* mDNSFind 结果条数上限。                                        ESP32 建议 16 */
 #ifndef OIH_MDNS_MAX_RESULTS
 #define OIH_MDNS_MAX_RESULTS 256

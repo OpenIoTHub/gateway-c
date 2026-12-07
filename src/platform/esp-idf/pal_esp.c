@@ -19,6 +19,7 @@
 
 #include "sdkconfig.h"
 
+#include "esp_heap_caps.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -116,6 +117,7 @@ static oih_esp_stack_stat_t s_stack_stats[OIH_ESP_STACK_STAT_SLOTS];
 static uint32_t s_threads_alive;
 static uint32_t s_threads_peak;
 static uint32_t s_threads_failed;
+static uint32_t s_core_samples[OIH_ESP_MAX_CORES]; /* 线程开始、结束时所在的核 */
 
 static void reg_lock(void)
 {
@@ -200,6 +202,30 @@ void oih_esp_thread_counts(uint32_t *alive, uint32_t *peak, uint32_t *failed)
     reg_unlock();
 }
 
+/* 调用者持 s_reg_lock。线程不绑核，随后可能被调度到另一个核上，这里只是抽样 */
+static void core_sample_locked(void)
+{
+    int core = (int)xPortGetCoreID();
+    if (core >= 0 && core < OIH_ESP_MAX_CORES) {
+        s_core_samples[core]++;
+    }
+}
+
+int oih_esp_core_samples(uint32_t *out, int max)
+{
+    int i, n = portNUM_PROCESSORS < OIH_ESP_MAX_CORES ? portNUM_PROCESSORS : OIH_ESP_MAX_CORES;
+
+    if (n > max) {
+        n = max;
+    }
+    reg_lock();
+    for (i = 0; i < n; i++) {
+        out[i] = s_core_samples[i];
+    }
+    reg_unlock();
+    return n;
+}
+
 static void thread_trampoline(void *p)
 {
     oih_thread_t *t = (oih_thread_t *)p;
@@ -211,12 +237,14 @@ static void thread_trampoline(void *p)
     reg_lock();
     t->next_live = s_live;
     s_live = t;
+    core_sample_locked();
     reg_unlock();
 
     t->fn(t->arg);
 
     min_free = (uint32_t)uxTaskGetStackHighWaterMark(NULL) * (uint32_t)sizeof(StackType_t);
     reg_lock();
+    core_sample_locked();
     for (pp = &s_live; *pp; pp = &(*pp)->next_live) {
         if (*pp == t) {
             *pp = t->next_live;
@@ -299,6 +327,74 @@ void oih_thread_join(oih_thread_t *t)
 int oih_thread_detached(oih_thread_fn fn, void *arg, size_t stack_size)
 {
     return thread_spawn(fn, arg, stack_size, true) ? OIH_OK : OIH_ERR;
+}
+
+/* ---------------- 片内内存 ---------------- */
+
+/* 线程栈（portFREERTOS_HEAP_CAPS）与小块分配落在这类内存里；外置 PSRAM 不算 */
+#define PAL_MEM_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define PAL_MEM_POLL_MS 50
+
+/* 最大空闲块的读数留用这么久。找最大块要遍历整个堆，而 P2P 会话的 KCP 每收一批报文、每写一次
+ * 都来问一遍空闲内存，不能次次都遍历 */
+#define PAL_MEM_LARGEST_TTL_MS 100
+
+static portMUX_TYPE s_largest_lock = portMUX_INITIALIZER_UNLOCKED;
+static size_t s_largest;        /* 上一次读到的最大空闲块 */
+static uint32_t s_largest_at;   /* 读到它的时刻（毫秒，低 32 位） */
+static bool s_largest_valid;
+
+static size_t largest_free_block(void)
+{
+    uint32_t now = (uint32_t)oih_pal_now_ms();
+    size_t largest = 0;
+    bool fresh;
+
+    portENTER_CRITICAL(&s_largest_lock);
+    fresh = s_largest_valid && (uint32_t)(now - s_largest_at) < PAL_MEM_LARGEST_TTL_MS;
+    if (fresh) {
+        largest = s_largest;
+    }
+    portEXIT_CRITICAL(&s_largest_lock);
+    if (fresh) {
+        return largest;
+    }
+    largest = heap_caps_get_largest_free_block(PAL_MEM_CAPS); /* 不在临界区里遍历 */
+    portENTER_CRITICAL(&s_largest_lock);
+    s_largest = largest;
+    s_largest_at = now;
+    s_largest_valid = true;
+    portEXIT_CRITICAL(&s_largest_lock);
+    return largest;
+}
+
+size_t oih_esp_mem_free(size_t min_block)
+{
+    size_t free_now = heap_caps_get_free_size(PAL_MEM_CAPS);
+
+    /* 总量够但碎成了小块，同样起不了线程。只在总量够的时候才看最大块 */
+    if (min_block > 0 && (free_now < min_block || largest_free_block() < min_block)) {
+        return 0;
+    }
+    return free_now;
+}
+
+bool oih_esp_mem_wait(size_t need, size_t min_block, int timeout_ms)
+{
+    uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+
+    for (;;) {
+        uint64_t now;
+        if (oih_esp_mem_free(min_block) >= need) {
+            return true;
+        }
+        now = oih_pal_now_ms();
+        if (now >= deadline) {
+            return false;
+        }
+        /* 没有"内存释放了"的通知可等：已退出线程的栈由空闲任务回收，所以这里睡眠而不是忙等 */
+        oih_pal_sleep_ms(deadline - now < PAL_MEM_POLL_MS ? (uint32_t)(deadline - now) : PAL_MEM_POLL_MS);
+    }
 }
 
 /* ---------------- 互斥量 ---------------- */

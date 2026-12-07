@@ -565,13 +565,15 @@ static void mcast_destroy(oih_stream_t *s)
 }
 
 /* 成功时接管 io 并返回 true（流式服务，无应答消息）；失败时 *why 是一句原因 */
-static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char *config, const char **why)
+static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char *config, const char **why,
+                                 oih_mem_resv_t *resv)
 {
     char host[128];
     int port = 0;
     oih_addr_t group, bind_addr;
     oih_sock_t *sock;
     mcast_stream_t *ms;
+    oih_pump_t *pump;
 
     if (oih_split_host_port(config, host, sizeof(host), &port) != OIH_OK ||
         oih_addr_parse(host, (uint16_t)port, &group) != OIH_OK) {
@@ -608,7 +610,11 @@ static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char
     OIH_LOGI(TAG, "ListenMulticastUDP %s", config);
     /* 流式服务没有应答消息：监听建立即成功，在开始转发之前记访问日志 */
     oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "ListenMulticastUDP", true, "");
-    oih_pump_join(io, &ms->base, 2048, gw->cfg.udp_max_datagram, gw->cfg.handler_stack);
+    pump = oih_pump_start(io, &ms->base, 2048, gw->cfg.udp_max_datagram, gw->cfg.handler_stack);
+    oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need); /* 转发要的内存已经分配完：预留降到在途数据的那一份 */
+    if (pump) {
+        oih_pump_run(pump);
+    }
     oih_stream_destroy(&ms->base);
     oih_stream_destroy(io);
     return true;
@@ -648,11 +654,12 @@ static void tuntap_destroy(oih_stream_t *s)
 
 /* 创建虚拟网卡并与流对接（对应 tapTun_linux.go 的 NewTap；tun 请求同样创建 TAP 设备）。
  * 成功时接管 io 并返回 true（流式服务，无应答消息）；失败返回 false，由调用者关流。 */
-static bool svc_tuntap(oih_gateway_t *gw, oih_stream_t *io, const char *type)
+static bool svc_tuntap(oih_gateway_t *gw, oih_stream_t *io, const char *type, oih_mem_resv_t *resv)
 {
     char err[160];
     oih_tuntap_t *dev;
     tuntap_stream_t *ts;
+    oih_pump_t *pump;
 
     err[0] = '\0';
     dev = oih_tuntap_open(err, sizeof(err));
@@ -676,7 +683,11 @@ static bool svc_tuntap(oih_gateway_t *gw, oih_stream_t *io, const char *type)
     ts->dev = dev;
     OIH_LOGI(TAG, "%s: 虚拟网卡已创建，开始转发", type);
     /* 网卡→流方向的缓冲要装得下一个完整的帧 */
-    oih_pump_join(io, &ts->base, gw->cfg.pump_buf, gw->cfg.udp_max_datagram, gw->cfg.handler_stack);
+    pump = oih_pump_start(io, &ts->base, gw->cfg.pump_buf, gw->cfg.udp_max_datagram, gw->cfg.handler_stack);
+    oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
+    if (pump) {
+        oih_pump_run(pump);
+    }
     oih_stream_destroy(&ts->base);
     oih_stream_destroy(io);
     OIH_LOGI(TAG, "%s: 转发结束，虚拟网卡已销毁", type);
@@ -820,7 +831,7 @@ static uint32_t service_capability(const char *type)
     return 0;
 }
 
-void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv)
 {
     char type[64];
     char *config;
@@ -856,14 +867,14 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     } else if (strcmp(type, "GetIPv6Addr") == 0) {
         svc_get_ipv6_addr(gw, io, config);
     } else if (strcmp(type, "ListenMulticastUDP") == 0) {
-        if (svc_listen_multicast(gw, io, config, &why)) {
+        if (svc_listen_multicast(gw, io, config, &why, resv)) {
             free(config);
             return; /* io 已释放 */
         }
         oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, why);
 #if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
     } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {
-        if (svc_tuntap(gw, io, type)) {
+        if (svc_tuntap(gw, io, type, resv)) {
             free(config);
             return; /* io 已释放 */
         }

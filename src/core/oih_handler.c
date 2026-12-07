@@ -85,16 +85,23 @@ static void log_disabled(oih_gateway_t *gw, const oih_msg_t *m)
 
 /* ---------------- 转发 ---------------- */
 
-/* 把流与目标连接对接，结束后释放两者 */
+/* 把流与目标连接对接，结束后释放两者。
+ * 目标已经连上，oih_pump_start 再把缓冲和线程分配好，这条转发要的内存就都到位了：闸门里的预留
+ * 降到在途数据的那一份，转发结束、处理线程退出时全部归还 */
 static void join_and_destroy(oih_gateway_t *gw, oih_stream_t *io, oih_stream_t *target, size_t buf_to_target,
-                             size_t buf_from_target)
+                             size_t buf_from_target, oih_mem_resv_t *resv)
 {
-    oih_pump_join(io, target, buf_to_target, buf_from_target, gw->cfg.handler_stack);
+    oih_pump_t *pump = oih_pump_start(io, target, buf_to_target, buf_from_target, gw->cfg.handler_stack);
+
+    oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
+    if (pump) {
+        oih_pump_run(pump);
+    }
     oih_stream_destroy(target);
     oih_stream_destroy(io);
 }
 
-static void do_connect_tcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+static void do_connect_tcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv)
 {
     char host[256], err[160];
     int port = oih_msg_int(m, "TargetPort", 0);
@@ -111,10 +118,10 @@ static void do_connect_tcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
         oih_stream_destroy(io); /* 拨号失败必须关流，让访问端立即得到 EOF */
         return;
     }
-    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
+    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf, resv);
 }
 
-static void do_connect_stcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+static void do_connect_stcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv)
 {
     char host[256], err[200];
     int port = oih_msg_int(m, "TargetPort", 0);
@@ -131,10 +138,10 @@ static void do_connect_stcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
         oih_stream_destroy(io);
         return;
     }
-    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
+    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf, resv);
 }
 
-static void do_connect_udp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+static void do_connect_udp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv)
 {
     char host[256];
     int port = oih_msg_int(m, "TargetPort", 0);
@@ -151,10 +158,10 @@ static void do_connect_udp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
         return;
     }
     /* 流→UDP：每次读到的数据块作为一个报文；UDP→流：每个报文原样写入 */
-    join_and_destroy(gw, io, t, gw->cfg.udp_max_datagram, gw->cfg.udp_max_datagram);
+    join_and_destroy(gw, io, t, gw->cfg.udp_max_datagram, gw->cfg.udp_max_datagram, resv);
 }
 
-static void do_connect_ws(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, bool secure)
+static void do_connect_ws(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, bool secure, oih_mem_resv_t *resv)
 {
     char url[1024], proto[128], origin[512], err[200];
     oih_stream_t *t;
@@ -172,7 +179,7 @@ static void do_connect_ws(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, boo
         oih_stream_destroy(io);
         return;
     }
-    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
+    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf, resv);
 }
 
 /* ---------------- SSH（可选后端，OIH_ENABLE_SSH） ---------------- */
@@ -180,7 +187,7 @@ static void do_connect_ws(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, boo
 #if defined(OIH_ENABLE_SSH) && OIH_ENABLE_SSH
 /* 对应 conn/ssh.go 的 JoinSSH：密码登录目标、申请 pty、启动 shell，随后流与 shell 的输入输出对接。
  * 与 Go 版的差异：拨号或认证失败时关流（Go 版不关）；shell 结束后关流。 */
-static void do_connect_ssh(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+static void do_connect_ssh(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv)
 {
     char host[256], user[128], err[200];
     const char *pw = oih_msg_str(m, "PassWord", "");
@@ -212,7 +219,7 @@ static void do_connect_ssh(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
         oih_stream_destroy(io);
         return;
     }
-    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf);
+    join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf, resv);
     OIH_LOGI(TAG, "SSH会话结束: %s@%s:%d", user, host, port);
 }
 #endif
@@ -253,7 +260,7 @@ static unsigned msg_uint(const oih_msg_t *m, const char *key)
     return v > 0 ? (unsigned)v : 0u;
 }
 
-static void do_connect_serial(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
+static void do_connect_serial(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv)
 {
     oih_serial_opts_t opts;
     char name[256], err[160];
@@ -294,12 +301,12 @@ static void do_connect_serial(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
     ss->base.close = serial_close;
     ss->base.destroy = serial_destroy;
     ss->port = port;
-    join_and_destroy(gw, io, &ss->base, gw->cfg.pump_buf, gw->cfg.pump_buf);
+    join_and_destroy(gw, io, &ss->base, gw->cfg.pump_buf, gw->cfg.pump_buf, resv);
 }
 
 /* ---------------- 会话 / 控制类 ---------------- */
 
-static void do_sub_session(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth)
+static void do_sub_session(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth, oih_mem_resv_t *resv)
 {
     oih_yamux_t *sub;
 
@@ -310,6 +317,8 @@ static void do_sub_session(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *i
     }
     OIH_LOGI(TAG, "创建新的子会话");
     sub = oih_yamux_create(io, &gw->cfg.mux);
+    /* 会话的两个线程与缓冲已经分配，其上的流各自再过闸门；承载它的连接上在途的数据留到会话结束 */
+    oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
     if (!sub) {
         OIH_LOGW(TAG, "创建yamux会话失败");
         oih_stream_destroy(io);
@@ -404,7 +413,7 @@ static uint32_t msg_capability(const oih_msg_t *m)
     return 0;
 }
 
-void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth)
+void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth, oih_mem_resv_t *resv)
 {
     int hops = 0;
 
@@ -445,35 +454,35 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
             log_disabled(gw, &m);
             oih_stream_destroy(io);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_TCP)) {
-            do_connect_tcp(gw, io, &m);
+            do_connect_tcp(gw, io, &m, resv);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_STCP)) {
-            do_connect_stcp(gw, io, &m);
+            do_connect_stcp(gw, io, &m, resv);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_UDP)) {
-            do_connect_udp(gw, io, &m);
+            do_connect_udp(gw, io, &m, resv);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_WS)) {
-            do_connect_ws(gw, io, &m, false);
+            do_connect_ws(gw, io, &m, false, resv);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_WSS)) {
-            do_connect_ws(gw, io, &m, true);
+            do_connect_ws(gw, io, &m, true, resv);
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_SERIAL)) {
-            do_connect_serial(gw, io, &m);
+            do_connect_serial(gw, io, &m, resv);
 #if defined(OIH_ENABLE_SSH) && OIH_ENABLE_SSH
         } else if (oih_msg_is(&m, OIH_MT_CONNECT_SSH)) {
-            do_connect_ssh(gw, io, &m);
+            do_connect_ssh(gw, io, &m, resv);
 #endif
         } else if (oih_msg_is(&m, OIH_MT_NEW_SERVICE)) {
-            oih_service_handle(gw, io, &m);
+            oih_service_handle(gw, io, &m, resv);
         } else if (oih_msg_is(&m, OIH_MT_NEW_SUB_SESSION)) {
             oih_msg_free(&m);
-            do_sub_session(gw, srv, io, depth);
+            do_sub_session(gw, srv, io, depth, resv);
         } else if (oih_msg_is(&m, OIH_MT_PING)) {
             if (oih_msg_write(io, OIH_MT_PONG, NULL) != 0) {
                 OIH_LOGW(TAG, "发送Pong失败");
             }
             oih_stream_destroy(io);
         } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_SERVER)) {
-            oih_p2p_handle(gw, srv, io, &m, true, depth);
+            oih_p2p_handle(gw, srv, io, &m, true, depth, resv);
         } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_CLIENT)) {
-            oih_p2p_handle(gw, srv, io, &m, false, depth);
+            oih_p2p_handle(gw, srv, io, &m, false, depth, resv);
         } else if (oih_msg_is(&m, OIH_MT_CHECK_STATUS_REQUEST)) {
             oih_check_status_handle(gw, io, &m);
         } else if (oih_msg_is(&m, OIH_MT_DELETE_GATEWAY_JWT)) {
@@ -494,19 +503,22 @@ typedef struct {
     oih_server_t *srv;
     oih_stream_t *io;
     int depth;
+    oih_mem_resv_t resv; /* 内存闸门里为这条流记下的预留 */
 } handler_arg_t;
 
 static void handler_thread(void *arg)
 {
     handler_arg_t a = *(handler_arg_t *)arg;
     free(arg);
-    oih_handle_stream(a.gw, a.srv, a.io, a.depth);
+    oih_handle_stream(a.gw, a.srv, a.io, a.depth, &a.resv);
+    oih_gw_mem_settle(a.gw, &a.resv); /* 流处理完了（转发、会话结束，或 Ping、子服务、拨号失败……）：全部归还 */
 }
 
-int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth)
+int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth, oih_mem_resv_t resv)
 {
     handler_arg_t *a = (handler_arg_t *)malloc(sizeof(*a));
     if (!a) {
+        oih_gw_mem_settle(gw, &resv);
         oih_stream_destroy(io);
         return OIH_ERR;
     }
@@ -514,11 +526,18 @@ int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, in
     a->srv = srv;
     a->io = io;
     a->depth = depth;
+    /* 线程起来之后它的栈就已经分配了：这部分预留当场归还，其余的由处理线程带着 */
+    a->resv = resv;
+    a->resv.bytes = resv.bytes > gw->cfg.handler_stack ? resv.bytes - gw->cfg.handler_stack : 0;
+    resv.bytes -= a->resv.bytes;
     if (oih_gw_spawn(gw, handler_thread, a, gw->cfg.handler_stack) != OIH_OK) {
         OIH_LOGE(TAG, "无法创建处理线程，关闭该流");
+        resv.bytes += a->resv.bytes;
         free(a);
+        oih_gw_mem_settle(gw, &resv);
         oih_stream_destroy(io);
         return OIH_ERR;
     }
+    oih_gw_mem_settle(gw, &resv);
     return OIH_OK;
 }

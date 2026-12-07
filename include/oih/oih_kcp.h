@@ -79,7 +79,22 @@ typedef struct {
     int parity_shards;
     bool fec_recover;  /* 接收端是否用校验分片恢复丢包 */
     size_t thread_stack;
+    /* 内存紧张的设备：收发队列能涨多大跟着空闲内存走。回调返回"还能再拿多少字节"
+     * （调用者要留的余量已经扣掉）：
+     *   接收窗口收窄到这个数能装下的段数（不低于 OIH_KCP_TIGHT_SEGS），对端按通告的窗口放慢；
+     *   发送队列里已有 OIH_KCP_TIGHT_SEGS 段在等确认、而这次要写的数据比这个数大时，写的一方等确认。
+     * 内存越紧转发越慢，队列占的内存不会涨到整个窗口（窗口 × 约 1.3 KiB）。
+     * 在会话的锁里调用，回调里不得调用本会话的函数。NULL 表示不限。网关设了内存闸门时由它填写。 */
+    size_t (*mem_room)(void *user);
+    void *mem_user;
 } oih_kcp_config_t;
+
+/* 设了 mem_room 而内存一点不剩时，收、发两个方向各自仍然保底的段数（会话不至于停死） */
+#define OIH_KCP_TIGHT_SEGS 4
+
+/* 设了 mem_room 的会话在内存一点不剩时收发队列仍可能占的内存（两个方向保底的段）。
+ * 调用者把这个数记在自己的预留里，mem_room 报告的就是在它之外还剩多少。 */
+size_t oih_kcp_tight_mem(const oih_kcp_config_t *cfg);
 
 /* 默认值即 SetYamuxConn 的参数：流模式、NoDelay(0,100,1,1)、窗口 128/256、MTU 1350、
  * ACK 不延迟、FEC 10+3。 */

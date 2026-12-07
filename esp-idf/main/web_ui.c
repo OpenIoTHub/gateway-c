@@ -206,6 +206,7 @@ static esp_err_t status_get(httpd_req_t *req)
 {
     app_server_info_t servers[CONFIG_OIH_MAX_SERVERS + 1];
     oih_esp_stack_stat_t stacks[OIH_ESP_STACK_STAT_SLOTS];
+    uint32_t cores[OIH_ESP_MAX_CORES];
     uint32_t alive = 0, peak = 0, failed = 0;
     const esp_partition_t *running = esp_ota_get_running_partition();
     cJSON *root = cJSON_CreateObject(), *arr, *o;
@@ -240,6 +241,7 @@ static esp_err_t status_get(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "uptime", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddNumberToObject(root, "heap_free", (double)esp_get_free_heap_size());
     cJSON_AddNumberToObject(root, "heap_min", (double)esp_get_minimum_free_heap_size());
+    cJSON_AddNumberToObject(root, "heap_internal_free", (double)oih_esp_mem_free(0));
 #if CONFIG_SPIRAM
     cJSON_AddNumberToObject(root, "psram",
                             esp_psram_is_initialized() ? (double)esp_psram_get_size() : 0);
@@ -287,6 +289,25 @@ static esp_err_t status_get(httpd_req_t *req)
     cJSON_AddNumberToObject(o, "alive", alive);
     cJSON_AddNumberToObject(o, "peak", peak);
     cJSON_AddNumberToObject(o, "create_failed", failed);
+    /* 双核芯片上线程不绑核：开始和结束时所在的核各记一次，两个数都在涨说明两个核都在用 */
+    arr = cJSON_AddArrayToObject(o, "core_samples");
+    n = oih_esp_core_samples(cores, OIH_ESP_MAX_CORES);
+    for (i = 0; i < n; i++) {
+        cJSON_AddItemToArray(arr, cJSON_CreateNumber(cores[i]));
+    }
+#if CONFIG_OIH_MEM_GATE
+    {
+        /* 内存闸门：内存不够时新流等过几次、有几条没等到、有几次没给接收缓冲 */
+        oih_mem_stats_t gate;
+        oih_gateway_mem_stats(app_gateway(), &gate);
+        o = cJSON_AddObjectToObject(root, "mem_gate");
+        cJSON_AddNumberToObject(o, "waiting", gate.waiting);
+        cJSON_AddNumberToObject(o, "delayed", gate.delayed);
+        cJSON_AddNumberToObject(o, "refused", gate.refused);
+        cJSON_AddNumberToObject(o, "max_wait_ms", gate.max_wait_ms);
+        cJSON_AddNumberToObject(o, "denied", gate.denied);
+    }
+#endif
     arr = cJSON_AddArrayToObject(root, "stacks");
     n = oih_esp_stack_stats(stacks, OIH_ESP_STACK_STAT_SLOTS);
     for (i = 0; i < n; i++) {
