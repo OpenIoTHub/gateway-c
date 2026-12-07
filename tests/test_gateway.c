@@ -1674,7 +1674,11 @@ static void test_mem_gate(void)
      *    已经在转发的 a 不受影响 */
     set_mem_avail(1267);
     t0 = oih_pal_now_ms();
-    c = request(mux, OIH_MT_PING, NULL);
+    st = oih_yamux_open(mux);
+    REQUIRE(st != NULL);
+    c = oih_yamux_stream_io(st);
+    /* 网关的 RST 可能比这里的首条消息先到，那样写就失败：两种先后都算数，看的是随后读到复位 */
+    (void)oih_msg_write(c, OIH_MT_PING, NULL);
     CHECK(c->read(c, buf, sizeof(buf), 15000) == OIH_ERR);
     CHECK(oih_pal_now_ms() - t0 < 2000);
     oih_stream_destroy(c);

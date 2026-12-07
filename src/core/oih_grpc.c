@@ -21,6 +21,12 @@ static const char *TAG = "grpc";
 
 #define GRPC_FRAME_HEADER 5 /* 压缩标志（1 字节）+ 消息长度（4 字节大端） */
 #define GRPC_CONTENT_TYPE "application/grpc"
+/* 服务端连接槽位占满时，新连接最多等这么久，等正在收尾的连接让出槽位；到时仍没有才拒绝 */
+#define GRPC_SLOT_WAIT_MS 500
+#define GRPC_SLOT_POLL_MS 5
+/* 服务端连接槽位占满时，新连接最多等这么久，等正在收尾的连接让出槽位；到时仍没有才拒绝 */
+#define GRPC_SLOT_WAIT_MS 500
+#define GRPC_SLOT_POLL_MS 5
 
 /* ---------------- protobuf ---------------- */
 
@@ -457,6 +463,21 @@ static void grpc_accept_thread(void *arg)
             continue;
         }
         slot = reap_and_pick(s);
+        if (!slot) {
+            /* 槽位占满时，其中往往有对端已经关闭、线程正在收尾的连接（客户端每次调用一条连接、
+             * 关了马上再连时尤其如此）：等它们一小会儿，而不是把紧跟着来的新连接拒掉 */
+            uint64_t deadline = oih_pal_now_ms() + GRPC_SLOT_WAIT_MS;
+            while (!slot && oih_pal_now_ms() < deadline) {
+                oih_mutex_lock(s->mx);
+                stopping = s->stopping;
+                oih_mutex_unlock(s->mx);
+                if (stopping) {
+                    break;
+                }
+                oih_pal_sleep_ms(GRPC_SLOT_POLL_MS);
+                slot = reap_and_pick(s);
+            }
+        }
         io = slot ? oih_stream_from_sock(sock, 0) : NULL;
         if (!io) {
             if (!slot) {
