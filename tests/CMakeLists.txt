@@ -21,6 +21,8 @@ oih_add_test(test_ws)       # WebSocket 客户端
 oih_add_test(test_mdns)     # mDNS 浏览器的报文生成与解析
 oih_add_test(test_datagram) # datagram 帧往返与 matter 发现请求
 target_include_directories(test_datagram PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
+oih_add_test(test_serial_list) # serialList：应答形状、能力参数 list、裁剪
+target_include_directories(test_serial_list PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
 oih_add_test(test_gateway pty_helper.c)  # 网关核心端到端（进程内假服务器）
 oih_add_test(test_access_log)  # 访问日志：环形缓冲、target 整理、JSON 转义、/api/access-log
 

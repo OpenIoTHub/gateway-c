@@ -95,7 +95,7 @@ CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESP
 
 | 能力 id | 何时提供 |
 | --- | --- |
-| `udp` `serial` `mdns` `portscan` `sysstatus` `multicast` `p2p` `ws` | 始终（ESP-IDF 固件按 Kconfig） |
+| `udp` `serial` `mdns` `portscan` `sysstatus` `multicast` `p2p` `ws` | 始终（ESP-IDF 固件按 Kconfig）。`serial` 带参数 `list: true`：支持 `serialList`（见下） |
 | `stcp` | 有 TLS 后端（`OIH_WITH_TLS`） |
 | `ssh` | 有 libssh2（`OIH_WITH_SSH`） |
 | `ipv6` | 系统有 IPv6 协议栈 |
@@ -107,6 +107,17 @@ CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESP
 
 本机（darwin arm64，OpenSSL + libssh2）的默认清单是
 `stcp udp ws ssh serial mdns portscan sysstatus ipv6 multicast p2p desktop datagram matter`，启动日志里有一行「提供的能力」。
+
+`NewService{serialList}`（[PROTOCOL §6.7](../../docs/PROTOCOL.md)）列出网关主机上的串口和 USB 标识，访问端据此认出
+Zigbee / Z-Wave 协调器，再用 `ConnectSerialPort` 打开。只列不开，不改变串口的状态；`serial` 被关掉时它也按「不认识」处理。
+
+| 平台 | 列出的口 | USB 标识 |
+| --- | --- | --- |
+| Linux（含 Android） | `/sys/class/tty` 里有 `device` 的 `ttyS` `ttyUSB` `ttyXRUSB` `ttyACM` `ttyAMA` `rfcomm` `ttyAP` `ttyGS`，名字是 `/dev/…`。与 pyserial 一样不列 `platform` 总线上的口（多是 8250 驱动预留、并不存在的 `ttyS`） | `ttyUSB` 往上两级、`ttyACM` 往上一级是 USB 设备，读它的 `idVendor` `idProduct` `product` `manufacturer` `serial` |
+| macOS | `/dev/cu.*` | 留空 |
+| 其他 BSD | `/dev` 下的 `cuaU` `cuau` `cua0` `dtyU` `dty0`（名字带点的控制设备不算） | 留空 |
+| Windows | SetupAPI 的 Ports 与 Modem 两类里 `PortName` 为 `COM…` 的设备 | 实例 ID 里的 `VID_` `PID_` 与序列号；产品名取总线报告的设备描述，厂商取驱动的 `Mfg` |
+| ESP32 | Kconfig 里开放的 UART（不含日志控制台），名字是 `uart1` 这样 | 留空 |
 
 配置文件里可以再关掉几项（[PROTOCOL §13](../../docs/PROTOCOL.md)）：
 
@@ -180,6 +191,7 @@ ESP-IDF 固件由 Kconfig 给出，缺省 32 条、128 / 64 字节（约 7 KiB�
 | `ConnectWs` / `ConnectWss` | ✅ | `wss` 需要 OpenSSL 后端 |
 | `ConnectSSH` | ✅ | `OIH_WITH_SSH`。密码认证、不校验主机密钥、`xterm` 80×25 伪终端 + shell |
 | `ConnectSerialPort` | ✅ | POSIX 用伪终端做过往返测试。Windows 为 CreateFile + DCB + 重叠 I/O，MinGW 交叉编译通过，**未在 Windows 上运行验证**。RS485 相关选项未实现 |
+| `NewService{serialList}` | ✅ | 见「网关信息与能力清单」。2026-12-08 编译通过（本机、MinGW、Android NDK、ESP-IDF），**未运行验证** |
 | `NewSubSession`、`Ping`、`CheckStatusRequest` | ✅ | |
 | P2P（`ReqNewP2PCtrlAsServer` / `AsClient`） | ✅ | KCP + FEC(10,3)，Reed-Solomon 编码与恢复均为自实现 |
 | `mDNSFind` | ✅ | 真实网络浏览，并入本机注册的服务 |

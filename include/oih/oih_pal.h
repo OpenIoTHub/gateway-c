@@ -196,6 +196,22 @@ int oih_serial_write(oih_serial_t *s, const void *buf, size_t len);
 void oih_serial_shutdown(oih_serial_t *s); /* 唤醒阻塞的读写（幂等） */
 void oih_serial_close(oih_serial_t *s);
 
+/* 串口列表（NewService{serialList}，PROTOCOL §6.7）里的一项。取不到的字段为空串，字符串都是 UTF-8。 */
+typedef struct {
+    char name[64];            /* 原样交给 oih_serial_open 的 port_name 就能打开的名字 */
+    char description[192];    /* USB 描述符里的字符串（产品名、厂商、序列号） */
+    char manufacturer[192];
+    char serial_number[192];
+    char vid[5];              /* 4 位大写十六进制；不是 USB 设备或拿不到时为空串 */
+    char pid[5];
+} oih_serial_port_t;
+
+typedef void (*oih_serial_port_fn)(const oih_serial_port_t *port, void *user);
+
+/* 列出本机的串口：每找到一个就在调用者的线程里调用一次 fn，顺序不限。不打开串口，也不改变它的状态。
+ * 返回找到的个数（可以是 0）；平台列不出来时返回 OIH_ERR。每个平台都要实现。 */
+int oih_serial_list(oih_serial_port_fn fn, void *user);
+
 /* ---------------- 网络接口（可选：仅 mDNS 响应器 oih_mdns_responder.c 使用） ---------------- */
 /* 不编译 mDNS 响应器（OIH_ENABLE_MDNS_RESPONDER 未定义为 1）的平台不需要实现本节的函数。 */
 

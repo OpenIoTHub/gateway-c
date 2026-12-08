@@ -102,7 +102,7 @@ if(WIN32)
         src/platform/win32/serial_win32.c
         src/platform/win32/netif_win32.c
     )
-    set(OIH_PLATFORM_LIBS ws2_32 iphlpapi advapi32)
+    set(OIH_PLATFORM_LIBS ws2_32 iphlpapi advapi32 setupapi)
 else()
     set(OIH_PLATFORM_SOURCES
         src/platform/posix/pal_posix.c

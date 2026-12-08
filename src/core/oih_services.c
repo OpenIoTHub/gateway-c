@@ -237,7 +237,9 @@ static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
         }
         c = cJSON_CreateObject();
         cJSON_AddStringToObject(c, "id", oih_gateway_capability_id(i));
-        if ((1u << i) == OIH_CAP_DESKTOP) {
+        if ((1u << i) == OIH_CAP_SERIAL) {
+            cJSON_AddBoolToObject(c, "list", 1); /* 每个平台都实现了 oih_serial_list（§6.7） */
+        } else if ((1u << i) == OIH_CAP_DESKTOP) {
             add_desktop_endpoints(c);
         } else if ((1u << i) == OIH_CAP_DATAGRAM) {
             cJSON_AddBoolToObject(c, "broadcast", 1);
@@ -253,6 +255,79 @@ static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
         free(text);
     } else {
         svc_reply(gw, io, "GetGatewayInfo", 1, "Failed", "out of memory");
+    }
+}
+
+/* ---------------- serialList（PROTOCOL §6.7） ---------------- */
+
+/* 字符串来自设备的 USB 描述符。平台按缓冲长度截断时可能切在多字节字符中间：退到字符边界；
+ * 仍不是合法 UTF-8 就按拿不到处理 */
+static void add_port_string(cJSON *o, const char *key, const char *s)
+{
+    char buf[sizeof(((oih_serial_port_t *)0)->description)];
+    size_t n = strlen(s), cut;
+
+    if (n >= sizeof(buf)) {
+        n = sizeof(buf) - 1;
+    }
+    for (cut = 0; cut < 4 && cut <= n; cut++) {
+        if (oih_utf8_valid((const uint8_t *)s, n - cut)) {
+            memcpy(buf, s, n - cut);
+            buf[n - cut] = '\0';
+            cJSON_AddStringToObject(o, key, buf);
+            return;
+        }
+    }
+    cJSON_AddStringToObject(o, key, "");
+}
+
+static void serial_list_add(const oih_serial_port_t *p, void *user)
+{
+    cJSON *o;
+
+    if (!p->name[0]) {
+        return;
+    }
+    o = cJSON_CreateObject();
+    if (!o) {
+        return;
+    }
+    add_port_string(o, "name", p->name);
+    add_port_string(o, "description", p->description);
+    add_port_string(o, "manufacturer", p->manufacturer);
+    add_port_string(o, "serialNumber", p->serial_number);
+    add_port_string(o, "vid", p->vid);
+    add_port_string(o, "pid", p->pid);
+    cJSON_AddItemToArray((cJSON *)user, o);
+}
+
+/* Config 忽略（目前没有定义字段） */
+static void svc_serial_list(oih_gateway_t *gw, oih_stream_t *io)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *ports = root ? cJSON_AddArrayToObject(root, "ports") : NULL;
+    char *text;
+    int n;
+
+    if (!ports) {
+        cJSON_Delete(root);
+        svc_reply(gw, io, "serialList", 1, "Failed", "out of memory");
+        return;
+    }
+    n = oih_serial_list(serial_list_add, ports);
+    if (n < 0) {
+        cJSON_Delete(root);
+        svc_reply(gw, io, "serialList", 1, "Failed", "cannot list serial ports on this platform");
+        return;
+    }
+    OIH_LOGI(TAG, "serialList: %d 个串口", cJSON_GetArraySize(ports));
+    text = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (text) {
+        svc_reply(gw, io, "serialList", 0, "Success", text);
+        free(text);
+    } else {
+        svc_reply(gw, io, "serialList", 1, "Failed", "out of memory");
     }
 }
 
@@ -824,6 +899,7 @@ static uint32_t service_capability(const char *type)
                 { "GetSystemStatus", OIH_CAP_SYSSTATUS }, { "GetIPv6Addr", OIH_CAP_IPV6 },
                 { "ListenMulticastUDP", OIH_CAP_MULTICAST }, { "tap", OIH_CAP_TAP },
                 { "tun", OIH_CAP_TUN }, { "datagram", OIH_CAP_DATAGRAM },
+                { "serialList", OIH_CAP_SERIAL },
 #if !defined(OIH_DISABLE_MATTER)
                 { "matter", OIH_CAP_MATTER },
 #endif
@@ -867,6 +943,8 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_m
         svc_gateway_info(gw, io); /* Config 忽略 */
     } else if (strcmp(type, "GetSystemStatus") == 0) {
         svc_system_status(gw, io);
+    } else if (strcmp(type, "serialList") == 0) {
+        svc_serial_list(gw, io);
     } else if (strcmp(type, "scanPort") == 0) {
         svc_scan_port(gw, io, config);
     } else if (strcmp(type, "mDNSFind") == 0) {

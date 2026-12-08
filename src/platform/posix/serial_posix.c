@@ -1,6 +1,9 @@
 /*
  * 串口（termios）：ConnectSerialPort 的 POSIX 实现。
  * 参数含义对齐 jacobsa/go-serial 的 OpenOptions；RS485 相关选项未实现。
+ *
+ * 串口列表（serialList）：Linux 读 /sys/class/tty，USB 串口往上找 USB 设备的描述符；
+ * macOS 列 /dev/cu.*；其他 BSD 列 /dev 下的 callout 设备。都不打开串口。
  */
 #if !defined(_GNU_SOURCE) && defined(__linux__)
 #define _GNU_SOURCE
@@ -11,12 +14,16 @@
 
 #include "oih/oih_pal.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -272,3 +279,186 @@ void oih_serial_close(oih_serial_t *s)
         free(s);
     }
 }
+
+/* ---------------- 串口列表（PROTOCOL §6.7） ---------------- */
+
+static bool has_prefix(const char *s, const char *prefix)
+{
+    return strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+#if defined(__linux__)
+
+/* 与 pyserial 的 list_ports_linux 相同的设备名前缀（Home Assistant 用它列串口） */
+static const char *const k_tty_prefixes[] = { "ttyS", "ttyUSB", "ttyXRUSB", "ttyACM", "ttyAMA", "rfcomm", "ttyAP", "ttyGS" };
+
+/* sysfs 里一个属性文件的第一行（去掉行尾）；读不到时为空串 */
+static void sysfs_read(const char *dir, const char *attr, char *out, size_t cap)
+{
+    char path[PATH_MAX + 32];
+    FILE *f;
+    size_t n;
+
+    out[0] = '\0';
+    snprintf(path, sizeof(path), "%s/%s", dir, attr);
+    f = fopen(path, "r");
+    if (!f) {
+        return;
+    }
+    if (!fgets(out, (int)cap, f)) {
+        out[0] = '\0';
+    }
+    fclose(f);
+    n = strlen(out);
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) {
+        out[--n] = '\0';
+    }
+}
+
+/* 符号链接最终指向的目录名，例如 .../subsystem → "usb-serial" */
+static void link_basename(const char *link, char *out, size_t cap)
+{
+    char real[PATH_MAX];
+    const char *b;
+
+    out[0] = '\0';
+    if (!realpath(link, real)) {
+        return;
+    }
+    b = strrchr(real, '/');
+    snprintf(out, cap, "%s", b ? b + 1 : real);
+}
+
+static void parent_dir(char *path)
+{
+    char *slash = strrchr(path, '/');
+    if (slash && slash != path) {
+        *slash = '\0';
+    }
+}
+
+/* sysfs 的 idVendor 是小写十六进制 */
+static void hex4_upper(const char *in, char out[5])
+{
+    size_t i;
+
+    out[0] = '\0';
+    if (strlen(in) != 4) {
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        if (!isxdigit((unsigned char)in[i])) {
+            out[0] = '\0';
+            return;
+        }
+        out[i] = (char)toupper((unsigned char)in[i]);
+    }
+    out[4] = '\0';
+}
+
+int oih_serial_list(oih_serial_port_fn fn, void *user)
+{
+    DIR *d = opendir("/sys/class/tty");
+    struct dirent *e;
+    int count = 0;
+
+    if (!d) {
+        return OIH_ERR;
+    }
+    while ((e = readdir(d)) != NULL) {
+        char link[PATH_MAX + 32], dev[PATH_MAX], usb[PATH_MAX], subsystem[64], hex[16];
+        oih_serial_port_t port;
+        struct stat st;
+        bool known = false;
+        size_t i;
+
+        for (i = 0; i < sizeof(k_tty_prefixes) / sizeof(k_tty_prefixes[0]) && !known; i++) {
+            known = has_prefix(e->d_name, k_tty_prefixes[i]);
+        }
+        if (!known) {
+            continue;
+        }
+        memset(&port, 0, sizeof(port));
+        snprintf(port.name, sizeof(port.name), "/dev/%s", e->d_name);
+        if (stat(port.name, &st) != 0 || !S_ISCHR(st.st_mode)) {
+            continue;
+        }
+        snprintf(link, sizeof(link), "/sys/class/tty/%s/device", e->d_name);
+        if (!realpath(link, dev)) {
+            continue; /* 没有 device 的是虚拟终端 */
+        }
+        snprintf(link, sizeof(link), "%s/subsystem", dev);
+        link_basename(link, subsystem, sizeof(subsystem));
+        /* 与 pyserial 一样不列 platform 总线上的口：多数是 8250 驱动预留、并不存在的 ttyS。
+         * 要确认它们在不在得打开设备读 TIOCGSERIAL，列表不打开串口 */
+        if (strcmp(subsystem, "platform") == 0) {
+            continue;
+        }
+        usb[0] = '\0';
+        if (strcmp(subsystem, "usb-serial") == 0) {
+            snprintf(usb, sizeof(usb), "%s", dev); /* ttyUSB：device 是接口下面的端口 */
+            parent_dir(usb);
+        } else if (strcmp(subsystem, "usb") == 0) {
+            snprintf(usb, sizeof(usb), "%s", dev); /* ttyACM：device 就是接口 */
+        }
+        if (usb[0]) {
+            parent_dir(usb); /* 接口的上一级是 USB 设备，描述符在那里 */
+            sysfs_read(usb, "idVendor", hex, sizeof(hex));
+            hex4_upper(hex, port.vid);
+            sysfs_read(usb, "idProduct", hex, sizeof(hex));
+            hex4_upper(hex, port.pid);
+            sysfs_read(usb, "product", port.description, sizeof(port.description));
+            sysfs_read(usb, "manufacturer", port.manufacturer, sizeof(port.manufacturer));
+            sysfs_read(usb, "serial", port.serial_number, sizeof(port.serial_number));
+        }
+        fn(&port, user);
+        count++;
+    }
+    closedir(d);
+    return count;
+}
+
+#else /* !__linux__ */
+
+#if defined(__APPLE__)
+/* callout 设备：打开时不等 DCD */
+static const char *const k_dev_prefixes[] = { "cu." };
+#define DEV_SKIP_DOTTED false
+#else
+/* FreeBSD 的 cuaU / cuau，OpenBSD 的 cuaU / cua0，NetBSD 的 dtyU / dty0。
+ * FreeBSD 另有 cuau0.init、cuau0.lock 这样的控制设备，名字里带点的不算 */
+static const char *const k_dev_prefixes[] = { "cuaU", "cuau", "cua0", "dtyU", "dty0" };
+#define DEV_SKIP_DOTTED true
+#endif
+
+/* 拿不到 USB 标识：除名字以外的字段留空 */
+int oih_serial_list(oih_serial_port_fn fn, void *user)
+{
+    DIR *d = opendir("/dev");
+    struct dirent *e;
+    int count = 0;
+
+    if (!d) {
+        return OIH_ERR;
+    }
+    while ((e = readdir(d)) != NULL) {
+        oih_serial_port_t port;
+        bool known = false;
+        size_t i;
+
+        for (i = 0; i < sizeof(k_dev_prefixes) / sizeof(k_dev_prefixes[0]) && !known; i++) {
+            known = has_prefix(e->d_name, k_dev_prefixes[i]);
+        }
+        if (!known || (DEV_SKIP_DOTTED && strchr(e->d_name, '.') != NULL)) {
+            continue;
+        }
+        memset(&port, 0, sizeof(port));
+        snprintf(port.name, sizeof(port.name), "/dev/%s", e->d_name);
+        fn(&port, user);
+        count++;
+    }
+    closedir(d);
+    return count;
+}
+
+#endif /* __linux__ */

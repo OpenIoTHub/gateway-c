@@ -142,6 +142,7 @@ QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention
 
 - 默认配置：`stcp udp ws mdns portscan sysstatus ipv6 multicast p2p datagram matter`。`matter` 跟着 mDNS 浏览器走，浏览代码被裁掉时不列出。
 - `stcp`、`ws`、`mdns`、`p2p`、`serial` 跟着 Kconfig 的 `OIH_TLS`、`OIH_WS`、`OIH_MDNS_FIND`（或 `OIH_MDNS_RESPONDER`）、`OIH_P2P`、`OIH_SERIAL` 走；`ipv6` 要求 lwIP 开了 IPv6。
+- `serial` 带参数 `list: true`。`NewService{serialList}`（PROTOCOL §6.7）列出 Kconfig 里开放、又不是日志控制台的 UART，名字是 `uart1` 这样（`ConnectSerialPort` 认末尾的数字），USB 字段留空。正被占用的口照样列出。
 - `ssh`、`tap`、`tun`、`desktop`、`files` 固件不提供。
 - 没有 yaml 配置文件，要在不改代码的前提下再关掉几项，用 Kconfig 的 `OIH_DISABLED_CAPABILITIES`（逗号分隔的 id）。
 

@@ -13,20 +13,27 @@
  * 所以用重叠 I/O（FILE_FLAG_OVERLAPPED），读与写各用一个事件；等待按分片进行，
  * 以便 oih_serial_shutdown 能唤醒阻塞者。
  *
+ * 串口列表（serialList）用 SetupAPI 枚举 Ports 与 Modem 两个设备安装类，端口名取设备注册表里的 PortName，
+ * VID / PID / 序列号从设备实例 ID 解析，产品名取总线报告的设备描述。
+ *
  * 状态：已做 MinGW（x86_64 / i686）交叉编译验证，未在 Windows 真机 / 真实串口上运行验证。
  */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600 /* CancelIoEx */
+#define _WIN32_WINNT 0x0600 /* CancelIoEx、SetupDiGetDevicePropertyW */
 #endif
 
 #include <windows.h>
 
+#include <setupapi.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
+#include <wctype.h>
 
 #include "oih/oih_pal.h"
 
@@ -296,4 +303,174 @@ void oih_serial_close(oih_serial_t *s)
         CloseHandle(s->wev);
         free(s);
     }
+}
+
+/* ---------------- 串口列表（PROTOCOL §6.7） ---------------- */
+
+/* 设备安装类：Ports（COM 与 LPT），Modem（一部分 USB CDC 设备装在这一类下） */
+static const GUID k_class_ports = { 0x4d36e978, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+static const GUID k_class_modem = { 0x4d36e96d, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+/* DEVPKEY_Device_BusReportedDeviceDesc：USB 设备描述符里的产品名（SPDRP_DEVICEDESC 是驱动 INF 里的名字） */
+static const DEVPROPKEY k_bus_reported_desc = {
+    { 0x540b947e, 0x8b40, 0x45bc, { 0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2 } }, 4 };
+
+#define LIST_WCHARS 512
+
+static void wide_to_utf8(const wchar_t *w, char *out, size_t cap)
+{
+    char tmp[LIST_WCHARS * 3];
+    size_t len;
+
+    out[0] = '\0';
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, tmp, (int)sizeof(tmp), NULL, NULL) <= 0) {
+        return;
+    }
+    /* 截断切在多字节字符中间时由核心退到字符边界 */
+    len = strlen(tmp);
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(out, tmp, len);
+    out[len] = '\0';
+}
+
+/* 设备注册表属性（REG_SZ；REG_MULTI_SZ 取第一个）。取不到时为空串 */
+static void reg_prop(HDEVINFO set, SP_DEVINFO_DATA *info, DWORD prop, wchar_t *out)
+{
+    memset(out, 0, LIST_WCHARS * sizeof(wchar_t));
+    if (!SetupDiGetDeviceRegistryPropertyW(set, info, prop, NULL, (PBYTE)out, (LIST_WCHARS - 2) * sizeof(wchar_t),
+                                           NULL)) {
+        out[0] = 0;
+    }
+}
+
+static bool is_hex(wchar_t c)
+{
+    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+}
+
+/* 在实例 ID 里找 key（"VID_" / "PID_"，大小写不限）后面的 4 位十六进制，返回其后的位置 */
+static const wchar_t *find_hex4(const wchar_t *s, const wchar_t *key, char out[5])
+{
+    out[0] = '\0';
+    for (; *s; s++) {
+        int i;
+        if (_wcsnicmp(s, key, 4) != 0) {
+            continue;
+        }
+        for (i = 0; i < 4; i++) {
+            if (!is_hex(s[4 + i])) {
+                out[0] = '\0';
+                return NULL;
+            }
+            out[i] = (char)towupper(s[4 + i]);
+        }
+        out[4] = '\0';
+        return s + 8;
+    }
+    return NULL;
+}
+
+/* 实例 ID 里的序列号：
+ *   USB\VID_10C4&PID_EA60\0001                 最后一段，不含 '&'（含 '&' 的是系统生成的）
+ *   FTDIBUS\VID_0403+PID_6001+A50285BIA\0000   PID 之后 '+' 到下一个 '+' 或 '\' */
+static void instance_serial(const wchar_t *id, const wchar_t *after_pid, char *out, size_t cap)
+{
+    wchar_t sn[LIST_WCHARS];
+    size_t n = 0;
+
+    out[0] = '\0';
+    if (after_pid && *after_pid == L'+') {
+        for (after_pid++; *after_pid && *after_pid != L'+' && *after_pid != L'\\' && n + 1 < LIST_WCHARS; after_pid++) {
+            sn[n++] = *after_pid;
+        }
+    } else if (_wcsnicmp(id, L"USB\\", 4) == 0) {
+        const wchar_t *last = wcsrchr(id, L'\\');
+        if (last && !wcschr(last, L'&')) {
+            for (last++; *last && n + 1 < LIST_WCHARS; last++) {
+                sn[n++] = *last;
+            }
+        }
+    }
+    sn[n] = 0;
+    wide_to_utf8(sn, out, cap);
+}
+
+static int list_class(const GUID *cls, oih_serial_port_fn fn, void *user)
+{
+    HDEVINFO set = SetupDiGetClassDevsW(cls, NULL, NULL, DIGCF_PRESENT);
+    SP_DEVINFO_DATA info;
+    DWORD i;
+    int count = 0;
+
+    if (set == INVALID_HANDLE_VALUE) {
+        return OIH_ERR;
+    }
+    for (i = 0;; i++) {
+        wchar_t name[LIST_WCHARS], id[LIST_WCHARS], text[LIST_WCHARS];
+        const wchar_t *after_pid = NULL;
+        oih_serial_port_t port;
+        DEVPROPTYPE ptype = 0;
+        DWORD size = sizeof(name) - sizeof(wchar_t), type = 0;
+        HKEY key;
+
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (!SetupDiEnumDeviceInfo(set, i, &info)) {
+            break;
+        }
+        key = SetupDiOpenDevRegKey(set, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (key == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        memset(name, 0, sizeof(name));
+        if (RegQueryValueExW(key, L"PortName", NULL, &type, (LPBYTE)name, &size) != ERROR_SUCCESS || type != REG_SZ) {
+            name[0] = 0;
+        }
+        RegCloseKey(key);
+        if (_wcsnicmp(name, L"COM", 3) != 0) {
+            continue; /* LPT 口也在 Ports 类里 */
+        }
+        memset(&port, 0, sizeof(port));
+        wide_to_utf8(name, port.name, sizeof(port.name));
+
+        memset(id, 0, sizeof(id));
+        if (SetupDiGetDeviceInstanceIdW(set, &info, id, LIST_WCHARS - 1, NULL)) {
+            if (find_hex4(id, L"VID_", port.vid)) {
+                after_pid = find_hex4(id, L"PID_", port.pid);
+            }
+            if (!port.pid[0]) {
+                port.vid[0] = '\0';
+            }
+        }
+        if (port.vid[0]) {
+            instance_serial(id, after_pid, port.serial_number, sizeof(port.serial_number));
+            memset(text, 0, sizeof(text));
+            if (SetupDiGetDevicePropertyW(set, &info, &k_bus_reported_desc, &ptype, (PBYTE)text,
+                                          sizeof(text) - sizeof(wchar_t), NULL, 0) &&
+                ptype == DEVPROP_TYPE_STRING) {
+                wide_to_utf8(text, port.description, sizeof(port.description));
+            } else {
+                reg_prop(set, &info, SPDRP_DEVICEDESC, text);
+                wide_to_utf8(text, port.description, sizeof(port.description));
+            }
+            reg_prop(set, &info, SPDRP_MFG, text);
+            wide_to_utf8(text, port.manufacturer, sizeof(port.manufacturer));
+        }
+        fn(&port, user);
+        count++;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return count;
+}
+
+int oih_serial_list(oih_serial_port_fn fn, void *user)
+{
+    int ports = list_class(&k_class_ports, fn, user);
+    int modems = list_class(&k_class_modem, fn, user);
+
+    if (ports < 0 && modems < 0) {
+        return OIH_ERR;
+    }
+    return (ports > 0 ? ports : 0) + (modems > 0 ? modems : 0);
 }

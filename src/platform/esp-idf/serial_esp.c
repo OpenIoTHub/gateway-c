@@ -290,6 +290,31 @@ void oih_serial_close(oih_serial_t *s)
     }
 }
 
+/* serialList（PROTOCOL §6.7）：配置里开放、又不是日志控制台的 UART，名字是 "uart1" 这样。
+ * 不是 USB 设备，除名字以外的字段留空。正被 ConnectSerialPort 占着的口照样列出 */
+int oih_serial_list(oih_serial_port_fn fn, void *user)
+{
+    oih_serial_port_t port;
+    uart_pins_t pins;
+    int i, count = 0;
+
+    for (i = 0; i < SOC_UART_HP_NUM; i++) {
+#if CONFIG_ESP_CONSOLE_UART
+        if (i == CONFIG_ESP_CONSOLE_UART_NUM) {
+            continue;
+        }
+#endif
+        if (!pins_for_port(i, &pins)) {
+            continue;
+        }
+        memset(&port, 0, sizeof(port));
+        snprintf(port.name, sizeof(port.name), "uart%d", i);
+        fn(&port, user);
+        count++;
+    }
+    return count;
+}
+
 #else /* !CONFIG_OIH_SERIAL */
 
 struct oih_serial {
@@ -330,6 +355,14 @@ void oih_serial_shutdown(oih_serial_t *s)
 void oih_serial_close(oih_serial_t *s)
 {
     (void)s;
+}
+
+/* 这时能力清单里没有 serial，serialList 回 Unknown service type，不会走到这里 */
+int oih_serial_list(oih_serial_port_fn fn, void *user)
+{
+    (void)fn;
+    (void)user;
+    return 0;
 }
 
 #endif /* CONFIG_OIH_SERIAL */
