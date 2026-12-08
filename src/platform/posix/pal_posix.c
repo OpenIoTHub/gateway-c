@@ -618,12 +618,19 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
     if (flags & OIH_UDP_REUSEADDR) {
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #ifdef SO_REUSEPORT
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+        /* SO_REUSEPORT 在 macOS 上让组播只交给一个套接字。浏览 5353 时不要设它，
+         * 绑不上就改走临时端口。 */
+        if (!(flags & OIH_UDP_NOREUSEPORT)) {
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+        }
 #endif
     }
     if ((flags & OIH_UDP_V6ONLY) && any.family == OIH_AF_INET6) {
         int v6only = 1;
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    }
+    if (flags & OIH_UDP_BROADCAST) {
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
     }
     slen = to_sockaddr(&any, &ss);
     if (bind(fd, (struct sockaddr *)&ss, slen) != 0) {

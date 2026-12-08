@@ -886,6 +886,7 @@ void oih_mdns_append_matter(const oih_mdns_t *m, cJSON *devices, const char *kin
         cJSON_AddStringToObject(obj, "host", host);
         cJSON_AddNumberToObject(obj, "port", srv->port);
         if (h) {
+            int n_ll = 0, n_routed = 0;
             for (a = 0; a < h->n4; a++) {
                 oih_addr_t addr;
                 memset(&addr, 0, sizeof(addr));
@@ -893,8 +894,21 @@ void oih_mdns_append_matter(const oih_mdns_t *m, cJSON *devices, const char *kin
                 memcpy(addr.ip, h->v4[a], 4);
                 matter_add_addr(addrs, oih_addr_ip_str(&addr, ip, sizeof(ip)));
             }
+            /* 访问端最多向 8 个地址各发一份握手。临时 IPv6 经常有十几个，会把 IPv4
+             * 和链路本地挤掉；ESP32 没有全局 IPv6 时那些临时地址发不出去。 */
             for (a = 0; a < h->n6; a++) {
+                int link_local = h->v6[a][0] == 0xfe && (h->v6[a][1] & 0xc0) == 0x80;
                 oih_addr_t addr;
+                if (link_local) {
+                    if (n_ll >= 4) {
+                        continue;
+                    }
+                    n_ll++;
+                } else if (n_routed >= 2) {
+                    continue;
+                } else {
+                    n_routed++;
+                }
                 memset(&addr, 0, sizeof(addr));
                 addr.family = OIH_AF_INET6;
                 memcpy(addr.ip, h->v6[a], 16);
@@ -948,6 +962,21 @@ static void send_mdns(oih_sock_t *sock, const oih_addr_t *group, const uint8_t *
         if (oih_sock_sendto(sock, pkt, len, group) > 0) {
             sent++;
         }
+        /* 有的 Wi-Fi 不转发 224.0.0.251。同一网段的定向广播，mDNS 应答器也会答。 */
+        if (!ifs[i].loopback && ifs[i].prefix_len > 0 && ifs[i].prefix_len < 32) {
+            uint32_t host = ((uint32_t)ifs[i].addr.ip[0] << 24) | ((uint32_t)ifs[i].addr.ip[1] << 16) |
+                            ((uint32_t)ifs[i].addr.ip[2] << 8) | ifs[i].addr.ip[3];
+            uint32_t bcast = host | (0xffffffffu >> ifs[i].prefix_len);
+            oih_addr_t dest;
+            memset(&dest, 0, sizeof(dest));
+            dest.family = OIH_AF_INET;
+            dest.port = MDNS_PORT;
+            dest.ip[0] = (uint8_t)(bcast >> 24);
+            dest.ip[1] = (uint8_t)(bcast >> 16);
+            dest.ip[2] = (uint8_t)(bcast >> 8);
+            dest.ip[3] = (uint8_t)bcast;
+            oih_sock_sendto(sock, pkt, len, &dest);
+        }
     }
     if (sent == 0) {
         oih_sock_sendto(sock, pkt, len, group);
@@ -975,9 +1004,72 @@ static void join_mdns(oih_sock_t *sock, const oih_addr_t *group)
 
 /* ---------------- 浏览 ---------------- */
 
+/* Matter 设备经常只在 IPv6 链路本地组播（ff02::fb）上应答。 */
+static void send_mdns_v6(oih_sock_t *sock, const uint8_t *pkt, size_t len)
+{
+    oih_netif_addr_t ifs[16];
+    oih_addr_t group;
+    uint32_t seen[16];
+    int n, i, nseen = 0;
+
+    if (!sock || oih_addr_parse("ff02::fb", MDNS_PORT, &group) != OIH_OK) {
+        return;
+    }
+    n = oih_pal_netif_addrs(ifs, 16);
+    for (i = 0; i < n && nseen < 16; i++) {
+        uint32_t scope;
+        int k;
+        if (ifs[i].loopback || ifs[i].addr.family != OIH_AF_INET6) {
+            continue;
+        }
+        if (!(ifs[i].addr.ip[0] == 0xfe && (ifs[i].addr.ip[1] & 0xc0) == 0x80)) {
+            continue;
+        }
+        scope = ifs[i].addr.scope_id ? ifs[i].addr.scope_id : ifs[i].index;
+        if (scope == 0) {
+            continue;
+        }
+        for (k = 0; k < nseen; k++) {
+            if (seen[k] == scope) {
+                break;
+            }
+        }
+        if (k != nseen) {
+            continue;
+        }
+        seen[nseen++] = scope;
+        group.scope_id = scope;
+        oih_sock_udp_join_group(sock, &group);
+        oih_sock_sendto(sock, pkt, len, &group);
+    }
+}
+
+static void take_mdns(oih_sock_t **sock, uint8_t *buf, oih_mdns_t **browsers, int n, int wait_ms)
+{
+    int got, i;
+
+    if (!*sock) {
+        return;
+    }
+    got = oih_sock_recvfrom(*sock, buf, MDNS_MAX_PKT, NULL, wait_ms);
+    if (got == OIH_ERR) {
+        oih_sock_shutdown(*sock);
+        oih_sock_close(*sock);
+        *sock = NULL;
+        return;
+    }
+    if (got > 0) {
+        for (i = 0; i < n; i++) {
+            if (browsers[i]) {
+                oih_mdns_input(browsers[i], buf, (size_t)got);
+            }
+        }
+    }
+}
+
 int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
 {
-    oih_sock_t *sock;
+    oih_sock_t *v4, *v6 = NULL;
     oih_addr_t group;
     uint8_t *buf;
     uint8_t query[512];
@@ -996,15 +1088,31 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
         free(buf);
         return 0;
     }
-    /* 从临时端口查询，并置 QU 位。本机的 mDNS 响应器已经占着 5353：即便 SO_REUSEPORT
-     * 让第二次绑定成功，组播和发往 5353 的单播也只会交给其中一个套接字，浏览收不到。
-     * 来源不是 5353 时，应答方必须单播回来（RFC 6762 §6.7）。 */
-    sock = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
-    legacy = true;
-    if (sock) {
-        join_mdns(sock, &group);
+    /* 优先绑 5353 并加入组播组：很多应答（包括 macOS 的 mDNSResponder）只组播回 5353，
+     * 不按 QU 位单播。不设 SO_REUSEPORT，避免 macOS 把组播只交给已有的那个套接字；
+     * 绑不上时再从临时端口查询，请对方单播回来。lwIP 开了 SO_REUSE_RXTOALL，
+     * 和本机响应器共享 5353 时两边都收得到组播。 */
+    {
+        oih_addr_t bind5353;
+        memset(&bind5353, 0, sizeof(bind5353));
+        bind5353.family = OIH_AF_INET;
+        bind5353.port = MDNS_PORT;
+        v4 = oih_sock_udp_open(OIH_AF_INET, &bind5353, OIH_UDP_REUSEADDR | OIH_UDP_NOREUSEPORT | OIH_UDP_BROADCAST);
+        legacy = false;
     }
-    if (!sock) {
+    if (v4 && oih_sock_udp_join_group(v4, &group) != OIH_OK) {
+        oih_sock_close(v4);
+        v4 = NULL;
+    }
+    if (!v4) {
+        v4 = oih_sock_udp_open(OIH_AF_INET, NULL, OIH_UDP_BROADCAST);
+        legacy = true;
+    }
+    if (v4) {
+        join_mdns(v4, &group);
+    }
+    v6 = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
+    if (!v4 && !v6) {
         OIH_LOGW(TAG, "无法创建 mDNS 套接字");
         free(buf);
         return 0;
@@ -1014,10 +1122,10 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
     next_followup = oih_pal_now_ms() + 100;
     for (;;) {
         uint64_t now = oih_pal_now_ms();
-        int got, wait;
+        int wait, half;
         size_t qlen;
 
-        if (now >= deadline) {
+        if (now >= deadline || (!v4 && !v6)) {
             break;
         }
         if (now >= next_query) {
@@ -1026,9 +1134,13 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
                     continue;
                 }
                 qlen = oih_mdns_build_query(browsers[i], legacy, query, sizeof(query));
-                if (qlen > 0) {
-                    send_mdns(sock, &group, query, qlen);
+                if (qlen == 0) {
+                    continue;
                 }
+                if (v4) {
+                    send_mdns(v4, &group, query, qlen);
+                }
+                send_mdns_v6(v6, query, qlen);
             }
             next_query = now + 1000; /* 每秒重发一次，弥补组播丢包 */
         }
@@ -1038,30 +1150,44 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
                     continue;
                 }
                 qlen = oih_mdns_build_followup(browsers[i], legacy, query, sizeof(query));
-                if (qlen > 0) {
-                    send_mdns(sock, &group, query, qlen);
+                if (qlen == 0) {
+                    continue;
                 }
+                if (v4) {
+                    send_mdns(v4, &group, query, qlen);
+                }
+                send_mdns_v6(v6, query, qlen);
             }
             next_followup = now + 100;
         }
-        wait = (int)(deadline - now);
+        wait = (int)(deadline - oih_pal_now_ms());
+        if (wait < 0) {
+            break;
+        }
         if (wait > 50) {
             wait = 50;
         }
-        got = oih_sock_recvfrom(sock, buf, MDNS_MAX_PKT, NULL, wait);
-        if (got == OIH_ERR) {
-            break;
-        }
-        if (got > 0) {
-            for (i = 0; i < n; i++) {
-                if (browsers[i]) {
-                    oih_mdns_input(browsers[i], buf, (size_t)got);
-                }
+        half = v6 ? wait / 2 : wait;
+        take_mdns(&v4, buf, browsers, n, half);
+        if (v6) {
+            int left = (int)(deadline - oih_pal_now_ms());
+            if (left < 0) {
+                break;
             }
+            if (left > 50) {
+                left = 50;
+            }
+            take_mdns(&v6, buf, browsers, n, left);
         }
     }
-    oih_sock_shutdown(sock);
-    oih_sock_close(sock);
+    if (v4) {
+        oih_sock_shutdown(v4);
+        oih_sock_close(v4);
+    }
+    if (v6) {
+        oih_sock_shutdown(v6);
+        oih_sock_close(v6);
+    }
     free(buf);
     return 1;
 }

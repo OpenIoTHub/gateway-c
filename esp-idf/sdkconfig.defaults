@@ -19,3 +19,6 @@ CONFIG_LWIP_MAX_SOCKETS=16
 
 # ---- 稳定性 ----
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
+
+# Matter 设备的地址经常是全局 IPv6。不开自动配置时本机只有链路本地地址，那些地址发不出去。
+CONFIG_LWIP_IPV6_AUTOCONFIG=y

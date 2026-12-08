@@ -942,6 +942,9 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
         setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
     }
 #endif
+    if (flags & OIH_UDP_BROADCAST) {
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    }
     if (bind(fd, (struct sockaddr *)&ss, slen) != 0) {
         closesocket(fd);
         return NULL;
