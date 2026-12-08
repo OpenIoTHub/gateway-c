@@ -395,7 +395,8 @@ bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config,
     }
     d->io = io;
     d->mx = oih_mutex_new();
-    d->v4 = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
+    /* 能力参数 broadcast、multicast（§6.4）：IPv4 套接字能发往广播与组播地址 */
+    d->v4 = oih_sock_udp_open(OIH_AF_INET, NULL, OIH_UDP_BROADCAST | OIH_UDP_MCAST_TTL1);
     d->v6 = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
     if (!d->mx || !alloc_bufs(d) || (!d->v4 && !d->v6)) {
         why = (!d->v4 && !d->v6) ? "cannot open a UDP socket" : "out of memory";

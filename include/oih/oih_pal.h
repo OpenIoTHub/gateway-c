@@ -97,6 +97,7 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *listener, int timeout_ms, oih_addr_t
 #define OIH_UDP_V6ONLY    0x2 /* IPv6 套接字只收发 IPv6，不接收 IPv4 映射地址 */
 #define OIH_UDP_BROADCAST 0x4 /* 允许向广播地址发送（mDNS 的定向广播查询） */
 #define OIH_UDP_NOREUSEPORT 0x8 /* 只设 SO_REUSEADDR，不设 SO_REUSEPORT（浏览 5353 时用） */
+#define OIH_UDP_MCAST_TTL1 0x10 /* IPv4 组播 TTL 设为 1（lwIP 默认是 UDP_TTL，会发出本网段） */
 /* 打开 UDP 套接字并绑定。bind 为 NULL 时绑定 family 的任意地址与随机端口。 */
 oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind, int flags);
 /* connect 到固定对端（之后 send/recv 即可）。 */

@@ -618,8 +618,10 @@ static void check_capability_list(const cJSON *info, uint32_t caps)
         CHECK(bit != 0);          /* 只会出现 §6.1 的 id；files 不在其中 */
         CHECK((seen & bit) == 0); /* 不重复 */
         seen |= bit;
-        if (bit != OIH_CAP_DESKTOP) {
-            CHECK(cJSON_GetArraySize(it) == 1); /* 除 desktop 外没有参数 */
+        if (bit == OIH_CAP_DATAGRAM) {
+            CHECK(cJSON_GetArraySize(it) == 3); /* id、broadcast、multicast */
+        } else if (bit != OIH_CAP_DESKTOP) {
+            CHECK(cJSON_GetArraySize(it) == 1); /* 除 desktop、datagram 外没有参数 */
         }
     }
     CHECK(seen == caps);
@@ -700,6 +702,16 @@ static void test_gateway_info(oih_gateway_t *gw, oih_yamux_t *mux, uint64_t crea
         fprintf(stderr, " %s", oih_json_str(it, "id", "?"));
     }
     fprintf(stderr, "\n");
+
+    /* datagram：声明能发往广播与组播地址（§6.4） */
+    {
+        const cJSON *datagram = find_capability(j, "datagram");
+        CHECK((datagram != NULL) == ((caps & OIH_CAP_DATAGRAM) != 0));
+        if (datagram) {
+            CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(datagram, "broadcast")));
+            CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(datagram, "multicast")));
+        }
+    }
 
     /* desktop：endpoints 必为数组（可以为空），元素是本机回环上的 rdp:3389 / vnc:5900 */
     desktop = find_capability(j, "desktop");

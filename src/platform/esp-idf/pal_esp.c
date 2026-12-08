@@ -945,6 +945,10 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
     if (flags & OIH_UDP_BROADCAST) {
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
     }
+    if ((flags & OIH_UDP_MCAST_TTL1) && any.family == OIH_AF_INET) {
+        u8_t ttl = 1; /* 需要 LWIP_MULTICAST_TX_OPTIONS（ESP-IDF 默认开启） */
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    }
     if (bind(fd, (struct sockaddr *)&ss, slen) != 0) {
         closesocket(fd);
         return NULL;

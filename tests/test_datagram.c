@@ -8,6 +8,11 @@
 #include "oih_internal.h"
 #include "test_common.h"
 
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
 typedef struct {
     oih_gateway_t *gw;
     oih_stream_t *io;
@@ -156,6 +161,28 @@ static void test_echo_and_framing(void)
     oih_gateway_free(gw);
 }
 
+/* datagram 的 IPv4 套接字用的标志：开了 SO_BROADCAST，组播 TTL 为 1。
+ * 读回选项而不是真的发：macOS 的本地网络权限会让未签名的进程发往广播 / 组播时得到 EHOSTUNREACH */
+static void test_broadcast_and_multicast_options(void)
+{
+    oih_sock_t *s = oih_sock_udp_open(OIH_AF_INET, NULL, OIH_UDP_BROADCAST | OIH_UDP_MCAST_TTL1);
+
+    REQUIRE(s != NULL);
+#ifndef _WIN32
+    {
+        int fd = (int)oih_sock_native(s), on = 0;
+        unsigned char ttl = 0;
+        socklen_t len = sizeof(on);
+        CHECK(getsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, &len) == 0);
+        CHECK(on != 0);
+        len = sizeof(ttl);
+        CHECK(getsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, &len) == 0);
+        CHECK(ttl == 1);
+    }
+#endif
+    oih_sock_close(s);
+}
+
 static void test_bad_datagram_config(void)
 {
     oih_gateway_t *gw = oih_gateway_new(NULL);
@@ -267,6 +294,7 @@ int main(void)
 {
     test_init();
     RUN(test_echo_and_framing);
+    RUN(test_broadcast_and_multicast_options);
     RUN(test_bad_datagram_config);
     RUN(test_matter_request);
     RUN(test_disabled);

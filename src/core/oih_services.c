@@ -239,6 +239,9 @@ static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
         cJSON_AddStringToObject(c, "id", oih_gateway_capability_id(i));
         if ((1u << i) == OIH_CAP_DESKTOP) {
             add_desktop_endpoints(c);
+        } else if ((1u << i) == OIH_CAP_DATAGRAM) {
+            cJSON_AddBoolToObject(c, "broadcast", 1);
+            cJSON_AddBoolToObject(c, "multicast", 1);
         }
         cJSON_AddItemToArray(caps, c);
     }
