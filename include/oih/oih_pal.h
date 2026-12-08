@@ -94,6 +94,7 @@ oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind, uint16_t port, int backl
 oih_sock_t *oih_sock_tcp_accept(oih_sock_t *listener, int timeout_ms, oih_addr_t *peer);
 
 #define OIH_UDP_REUSEADDR 0x1
+#define OIH_UDP_V6ONLY    0x2 /* IPv6 套接字只收发 IPv6，不接收 IPv4 映射地址 */
 /* 打开 UDP 套接字并绑定。bind 为 NULL 时绑定 family 的任意地址与随机端口。 */
 oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind, int flags);
 /* connect 到固定对端（之后 send/recv 即可）。 */

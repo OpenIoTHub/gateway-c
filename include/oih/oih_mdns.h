@@ -36,10 +36,16 @@ size_t oih_mdns_build_followup(oih_mdns_t *m, bool unicast_response, uint8_t *ou
 void oih_mdns_input(oih_mdns_t *m, const uint8_t *pkt, size_t len);
 /* 把目前收集到的结果以 models.MDNSResult 的形式追加到 JSON 数组；返回追加的条数。 */
 int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array);
+/* 把已解析出端口的实例按 PROTOCOL §6.5 追加到 devices。kind 为 commissionable 或 operational。
+ * 实例名、主机名与 TXT 用原文（不做 DNS 转义）；同一个 kind + 实例只保留一条，地址合并。 */
+void oih_mdns_append_matter(const oih_mdns_t *m, cJSON *devices, const char *kind);
 
 /* 完整的浏览流程：打开套接字、发查询、收集 duration_ms、把结果追加到 array。
  * 返回追加的条数；套接字打不开时返回 0。 */
 int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJSON *array);
+/* 用同一次浏览同时收集多个已创建的浏览器（一套套接字、一段时长）。browsers 里的空指针跳过。
+ * 套接字打开并跑完返回 1；打不开返回 0（调用者决定要不要把剩下的时间等完）。 */
+int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms);
 
 /* ---------------- 域名线格式工具（浏览器与响应器 oih_mdns_responder.h 共用） ---------------- */
 

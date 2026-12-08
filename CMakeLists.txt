@@ -52,6 +52,8 @@ set(OIH_CORE_SOURCES
     src/core/oih_handler.c
     src/core/oih_services.c
     src/core/oih_access_log.c
+    src/core/oih_datagram.c
+    src/core/oih_matter.c
     src/core/oih_ws.c
     src/core/oih_mdns.c
     src/core/oih_rs.c
@@ -98,6 +100,7 @@ if(WIN32)
         src/platform/win32/pal_win32.c
         src/platform/win32/sysinfo_win32.c
         src/platform/win32/serial_win32.c
+        src/platform/win32/netif_win32.c
     )
     set(OIH_PLATFORM_LIBS ws2_32 iphlpapi advapi32)
 else()
@@ -105,6 +108,7 @@ else()
         src/platform/posix/pal_posix.c
         src/platform/posix/sysinfo_posix.c
         src/platform/posix/serial_posix.c
+        src/platform/posix/netif_posix.c
     )
     set(THREADS_PREFER_PTHREAD_FLAG ON)
     find_package(Threads REQUIRED)
@@ -112,13 +116,7 @@ else()
 endif()
 
 # ---- 可裁剪能力的平台部分 ----
-if(OIH_WITH_MDNS_RESPONDER)
-    if(WIN32)
-        list(APPEND OIH_PLATFORM_SOURCES src/platform/win32/netif_win32.c)
-    else()
-        list(APPEND OIH_PLATFORM_SOURCES src/platform/posix/netif_posix.c)
-    endif()
-endif()
+# 网络接口枚举（netif_*.c）datagram 的链路本地发送和 mDNS 响应器都要用，始终编入。
 # tap / tun 子服务：目前只有 Linux / Android（/dev/net/tun）的实现；其他平台不提供这两项能力
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
     list(APPEND OIH_PLATFORM_SOURCES src/platform/posix/tuntap_posix.c)

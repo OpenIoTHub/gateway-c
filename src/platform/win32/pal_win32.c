@@ -554,6 +554,10 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
     if (flags & OIH_UDP_REUSEADDR) {
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
     }
+    if ((flags & OIH_UDP_V6ONLY) && any.family == OIH_AF_INET6) {
+        DWORD v6only = 1;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&v6only, sizeof(v6only));
+    }
     /* 关闭"收到 ICMP 端口不可达后 recvfrom 报 WSAECONNRESET"的行为 */
     WSAIoctl(fd, SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0, &ret, NULL, NULL);
     slen = to_sockaddr(&any, &ss);

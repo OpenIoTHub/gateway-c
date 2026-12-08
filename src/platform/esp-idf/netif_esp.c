@@ -1,6 +1,6 @@
 /*
  * oih_pal.h"网络接口"一节的 ESP-IDF 实现：接口地址枚举、硬件地址、按接口收发组播。
- * 仅在固件启用核心的 mDNS 响应器（CONFIG_OIH_MDNS_RESPONDER）时编译。
+ * datagram 的链路本地发送和 mDNS 响应器都要用，固件始终编译本文件。
  */
 #include "oih/oih_pal.h"
 

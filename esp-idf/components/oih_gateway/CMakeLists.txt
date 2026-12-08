@@ -18,12 +18,14 @@ set(srcs
     "${GWC_CORE}/oih_handler.c"
     "${GWC_CORE}/oih_services.c"
     "${GWC_CORE}/oih_access_log.c"
+    "${GWC_CORE}/oih_datagram.c"
     "${GWC_PLAT}/pal_esp.c"
     "${GWC_PLAT}/sysinfo_esp.c"
     "${GWC_PLAT}/serial_esp.c"
     "${GWC_PLAT}/store_core.c"
     "${GWC_PLAT}/store_nvs.c"
     "${GWC_PLAT}/feature_stubs.c"
+    "${GWC_PLAT}/netif_esp.c"
     "${GWC_TP}/cjson/cJSON.c"
     "${GWC_TP}/qrcodegen/qrcodegen.c"
 )
@@ -47,12 +49,12 @@ if(CONFIG_OIH_P2P)
     list(APPEND third_party_srcs "${GWC_TP}/ikcp/ikcp.c")
 endif()
 if(CONFIG_OIH_MDNS_FIND OR CONFIG_OIH_MDNS_RESPONDER)
-    list(APPEND srcs "${GWC_CORE}/oih_mdns.c")
+    list(APPEND srcs
+        "${GWC_CORE}/oih_mdns.c"
+        "${GWC_CORE}/oih_matter.c")
 endif()
 if(CONFIG_OIH_MDNS_RESPONDER)
-    list(APPEND srcs
-        "${GWC_CORE}/oih_mdns_responder.c"
-        "${GWC_PLAT}/netif_esp.c")
+    list(APPEND srcs "${GWC_CORE}/oih_mdns_responder.c")
 endif()
 if(CONFIG_OIH_TLS)
     list(APPEND srcs "${GWC_PLAT}/tls_mbedtls.c")
@@ -146,7 +148,7 @@ if(NOT CONFIG_OIH_P2P)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_DISABLE_P2P=1)
 endif()
 if(NOT CONFIG_OIH_MDNS_FIND AND NOT CONFIG_OIH_MDNS_RESPONDER)
-    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_DISABLE_MDNS=1)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_DISABLE_MDNS=1 OIH_DISABLE_MATTER=1)
 endif()
 if(NOT CONFIG_OIH_SERIAL)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_DISABLE_SERIAL=1)

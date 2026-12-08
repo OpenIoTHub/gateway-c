@@ -645,7 +645,7 @@ static void test_gateway_info(oih_gateway_t *gw, oih_yamux_t *mux, uint64_t crea
     static const char *const num_keys[] = { "schema", "startTime", "uptime", "bootTime", "systemUptime" };
     uint32_t caps = oih_gateway_capabilities(gw);
     uint32_t expect = OIH_CAP_UDP | OIH_CAP_WS | OIH_CAP_SERIAL | OIH_CAP_MDNS | OIH_CAP_PORTSCAN | OIH_CAP_SYSSTATUS |
-                      OIH_CAP_MULTICAST | OIH_CAP_P2P;
+                      OIH_CAP_MULTICAST | OIH_CAP_P2P | OIH_CAP_DATAGRAM | OIH_CAP_MATTER;
     cJSON *j = gateway_info(mux);
     const cJSON *desktop, *it;
     double now = (double)oih_pal_unix_time();
@@ -847,7 +847,8 @@ static void test_disabled_capabilities(uint32_t all_caps)
     oih_gateway_free(gw);
 
     /* 全部关掉：清单为空数组，信息照常应答 */
-    gw = start_trimmed_gateway("stcp,udp,ws,ssh,serial,mdns,portscan,sysstatus,ipv6,multicast,tap,tun,p2p,desktop",
+    gw = start_trimmed_gateway(
+        "stcp,udp,ws,ssh,serial,mdns,portscan,sysstatus,ipv6,multicast,tap,tun,p2p,desktop,datagram,matter",
                                &mux);
     CHECK(oih_gateway_capabilities(gw) == 0);
     j = gateway_info(mux);

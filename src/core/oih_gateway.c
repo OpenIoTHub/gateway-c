@@ -56,8 +56,9 @@ void oih_gateway_config_init(oih_gateway_config_t *cfg)
 /* ---------------- 能力（PROTOCOL §6.1） ---------------- */
 
 /* 下标即 OIH_CAP_* 的位序，也是清单里的输出顺序 */
-static const char *const k_cap_ids[OIH_CAP_COUNT] = { "stcp", "udp",       "ws",  "ssh", "serial", "mdns", "portscan",
-                                                      "sysstatus", "ipv6", "multicast", "tap", "tun", "p2p", "desktop" };
+static const char *const k_cap_ids[OIH_CAP_COUNT] = {
+    "stcp", "udp", "ws", "ssh", "serial", "mdns", "portscan", "sysstatus",
+    "ipv6", "multicast", "tap", "tun", "p2p", "desktop", "datagram", "matter" };
 
 const char *oih_gateway_capability_id(int index)
 {
@@ -123,6 +124,10 @@ static uint32_t builtin_caps(const oih_gateway_config_t *cfg)
 #endif
 #if defined(OIH_ENABLE_DESKTOP) && OIH_ENABLE_DESKTOP
     caps |= OIH_CAP_DESKTOP;
+#endif
+    caps |= OIH_CAP_DATAGRAM;
+#if !defined(OIH_DISABLE_MATTER)
+    caps |= OIH_CAP_MATTER; /* 浏览要用 mDNS 浏览器；固件裁掉 oih_mdns.c 时不提供 */
 #endif
     /* GetIPv6Addr：系统带 IPv6 协议栈才提供 */
     s = oih_sock_udp_open(OIH_AF_INET6, NULL, 0);

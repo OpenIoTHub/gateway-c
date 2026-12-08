@@ -195,6 +195,27 @@ static void test_full_response(void)
     CHECK(cJSON_GetArraySize(text) == 1 && strcmp(cJSON_GetArrayItem(text, 0)->valuestring, "192.168.1.5") == 0);
     text = cJSON_GetObjectItemCaseSensitive(it, "addripv6");
     CHECK(cJSON_GetArraySize(text) == 1 && strcmp(cJSON_GetArrayItem(text, 0)->valuestring, "fe80::1") == 0);
+    /* Matter：实例名与 TXT 不转义，主机名去掉末尾的点；非法 UTF-8 的 TXT 不进 JSON */
+    {
+        cJSON *devs = cJSON_CreateArray();
+        const cJSON *dev, *txt, *addrs;
+        REQUIRE(devs != NULL);
+        oih_mdns_append_matter(m, devs, "commissionable");
+        oih_mdns_append_matter(m, devs, "commissionable"); /* 同一实例再并一次，不重复 */
+        CHECK(cJSON_GetArraySize(devs) == 1);
+        dev = cJSON_GetArrayItem(devs, 0);
+        CHECK(strcmp(oih_json_str_or(dev, "kind"), "commissionable") == 0);
+        CHECK(strcmp(oih_json_str_or(dev, "instance"), "My Web.Site") == 0);
+        CHECK(strcmp(oih_json_str_or(dev, "host"), "host-1.local") == 0);
+        CHECK(cJSON_GetObjectItemCaseSensitive(dev, "port")->valuedouble == 8080);
+        txt = cJSON_GetObjectItemCaseSensitive(dev, "txt");
+        CHECK(cJSON_IsObject(txt));
+        CHECK(strcmp(oih_json_str_or(txt, "path"), "/") == 0);
+        CHECK(cJSON_GetObjectItemCaseSensitive(txt, "k") == NULL); /* 值含 0xE4，不是合法 UTF-8 */
+        addrs = cJSON_GetObjectItemCaseSensitive(dev, "addresses");
+        CHECK(cJSON_GetArraySize(addrs) == 2);
+        cJSON_Delete(devs);
+    }
     cJSON_Delete(arr);
     oih_mdns_free(m);
 }

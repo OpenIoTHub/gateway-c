@@ -101,11 +101,12 @@ CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESP
 | `ipv6` | 系统有 IPv6 协议栈 |
 | `tap` `tun` | 仅 Linux / Android |
 | `desktop` | POSIX 与 Windows（`OIH_WITH_DESKTOP`）。每次应答时探测 `127.0.0.1` 的 3389（RDP）与 5900（VNC），连接超时 300 ms；一个都没有时 `endpoints` 为空数组 |
+| `matter` | 发现局域网里的 Matter 设备（PROTOCOL §6.5）。浏览 `_matterc._udp` 与 `_matter._tcp`，实例名和 TXT 用原文。固件裁掉 mDNS 浏览器时不提供 |
 | `files` | **不提供**。gateway-c 面向路由器与单片机，裁掉了共享目录；`NewService{files}` 回 `Unknown service type` |
-| `datagram` `matter` | **还没有实现**（PROTOCOL §6.4、§6.5）。清单里不列出，`NewService{datagram}` / `NewService{matter}` 回 `Unknown service type`；访问端因此不在这台网关上提供 Matter 入口 |
+| `datagram` | 按报文收发 UDP（PROTOCOL §6.4）。每个地址族一个套接字；IPv6 链路本地地址按收到过的网卡发送，否则在每块有链路本地地址的网卡上各发一份 |
 
 本机（darwin arm64，OpenSSL + libssh2）的默认清单是
-`stcp udp ws ssh serial mdns portscan sysstatus ipv6 multicast p2p desktop`，启动日志里有一行「提供的能力」。
+`stcp udp ws ssh serial mdns portscan sysstatus ipv6 multicast p2p desktop datagram matter`，启动日志里有一行「提供的能力」。
 
 配置文件里可以再关掉几项（[PROTOCOL §13](../../docs/PROTOCOL.md)）：
 
@@ -191,7 +192,7 @@ ESP-IDF 固件由 Kconfig 给出，缺省 32 条、128 / 64 字节（约 7 KiB�
 | `GetGatewayInfo`（网关信息与能力清单） | ✅ | 见「网关信息与能力清单」 |
 | 扩展能力 `desktop` | ✅ | 只报告本机已在监听的 RDP / VNC 端口，数据仍走 `ConnectTCP`。ESP-IDF 固件不提供 |
 | 扩展能力 `files` | ❌ | 有意不实现 |
-| 扩展能力 `datagram` / `matter` | ❌ | 还没有实现：要给三套平台层（POSIX、Windows、ESP-IDF）各加上不连接的 UDP 收发与按网卡发送链路本地报文，mDNS 浏览器也要能给出不转义的原文 |
+| 扩展能力 `datagram` / `matter` | ✅ | 访问端据此判断能不能在这台网关上添加 Matter 设备。配网和控制仍在访问端 |
 | `DeleteGatewayJwt` | ✅ | 删除本地凭据、应答 `OK`、断开该服务器（Go 版为空实现） |
 | 终端二维码、内置 HTTP 页面（默认 34323） | ✅ | `/` 为页面，`/DisplayQrHandler` 返回 SVG。页面跟随浏览器语言（英、简体中文、繁体中文、日、韩），对不上显示英文 |
 | 运行状态 `/api/status[?qr=1]` | ✅ | gateway-c 特有，供管理界面（LuCI）用，见「运行状态接口」 |

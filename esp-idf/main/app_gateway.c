@@ -301,6 +301,20 @@ int app_gateway_start(void)
     if (!s_gw) {
         return -1;
     }
+    {
+        char line[160];
+        size_t len = 0;
+        uint32_t caps = oih_gateway_capabilities(s_gw);
+        int b;
+        line[0] = '\0';
+        for (b = 0; b < OIH_CAP_COUNT && len + 16 < sizeof(line); b++) {
+            if (caps & (1u << b)) {
+                len += (size_t)snprintf(line + len, sizeof(line) - len, "%s%s", len ? " " : "",
+                                        oih_gateway_capability_id(b));
+            }
+        }
+        ESP_LOGI(TAG, "capabilities: %s", line);
+    }
     register_http_service();
 
     token = (char *)malloc(OIH_STORE_TOKEN_CAP);

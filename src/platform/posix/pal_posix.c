@@ -621,6 +621,10 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 #endif
     }
+    if ((flags & OIH_UDP_V6ONLY) && any.family == OIH_AF_INET6) {
+        int v6only = 1;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    }
     slen = to_sockaddr(&any, &ss);
     if (bind(fd, (struct sockaddr *)&ss, slen) != 0) {
         close(fd);

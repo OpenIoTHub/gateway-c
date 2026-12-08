@@ -121,6 +121,12 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
 
 /* ---- 子服务与探测（oih_services.c） ---- */
 void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv);
+/* datagram（oih_datagram.c）：成功时接管并释放 io，返回 true；失败时已写应答，io 仍由调用者释放。 */
+bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config, oih_mem_resv_t *resv);
+/* matter（oih_matter.c）：写完应答即返回，不释放 io。未编入时不提供这个符号。 */
+#if !defined(OIH_DISABLE_MATTER)
+void oih_matter_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config);
+#endif
 void oih_check_status_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m);
 
 /* ---- P2P（oih_p2p.c） ---- */

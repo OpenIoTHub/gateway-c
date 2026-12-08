@@ -820,7 +820,11 @@ static uint32_t service_capability(const char *type)
     } map[] = { { "mDNSFind", OIH_CAP_MDNS },         { "scanPort", OIH_CAP_PORTSCAN },
                 { "GetSystemStatus", OIH_CAP_SYSSTATUS }, { "GetIPv6Addr", OIH_CAP_IPV6 },
                 { "ListenMulticastUDP", OIH_CAP_MULTICAST }, { "tap", OIH_CAP_TAP },
-                { "tun", OIH_CAP_TUN } };
+                { "tun", OIH_CAP_TUN }, { "datagram", OIH_CAP_DATAGRAM },
+#if !defined(OIH_DISABLE_MATTER)
+                { "matter", OIH_CAP_MATTER },
+#endif
+    };
     size_t i;
 
     for (i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
@@ -872,6 +876,15 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_m
             return; /* io 已释放 */
         }
         oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, why);
+    } else if (strcmp(type, "datagram") == 0) {
+        if (oih_datagram_serve(gw, io, config, resv)) {
+            free(config);
+            return; /* io 已释放 */
+        }
+#if !defined(OIH_DISABLE_MATTER)
+    } else if (strcmp(type, "matter") == 0) {
+        oih_matter_serve(gw, io, config);
+#endif
 #if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
     } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {
         if (svc_tuntap(gw, io, type, resv)) {
