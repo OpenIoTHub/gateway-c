@@ -1,7 +1,8 @@
 /*
  * 扩展能力 datagram（PROTOCOL §6.4）：在网关上开 UDP 套接字，访问端经一条流按报文收发。
  *
- * 每个地址族一个套接字，绑定通配地址和系统分配的端口，与这条流同生共死。
+ * 每个地址族一个套接字，绑定通配地址和系统分配的端口（Config 给了 port 就绑这个端口，
+ * 不设 SO_REUSEADDR，不和别的套接字共用），与这条流同生共死。
  * IPv6 链路本地地址在帧里不带区域：收到过该地址就用那一次的网卡，否则在每块
  * 有链路本地地址的网卡上各发一份。
  */
@@ -64,25 +65,45 @@ static void dg_stop(dg_t *d)
     }
 }
 
-static bool config_ok(const char *config, const char **why)
+/* 解析 Config。*port 是要绑定的本地端口（没给为 0）；port 不合规时 *bad_port 为 true（原因要写进 Msg） */
+static bool config_parse(const char *config, uint16_t *port, bool *bad_port, const char **why)
 {
+    const cJSON *p;
     cJSON *j;
 
+    *port = 0;
+    *bad_port = false;
     if (!config || !config[0]) {
         return true; /* 空串 */
     }
     j = cJSON_Parse(config);
-    if (!j) {
-        *why = "config is not valid JSON";
-        return false;
-    }
-    if (!cJSON_IsObject(j)) {
+    if (!j || !cJSON_IsObject(j)) {
+        /* 不是 JSON 对象：和其他网关一样忽略，用系统分配的端口（§6.4） */
         cJSON_Delete(j);
-        *why = "config is not a JSON object";
-        return false;
+        return true;
+    }
+    /* §6.4 绑定本地端口：1–65535 的整数 */
+    p = cJSON_GetObjectItemCaseSensitive(j, "port");
+    if (p) {
+        double v = cJSON_IsNumber(p) ? p->valuedouble : 0.0;
+        if (!(v >= 1.0 && v <= 65535.0) || v != (double)(int)v) {
+            cJSON_Delete(j);
+            *bad_port = true;
+            *why = "port must be an integer from 1 to 65535";
+            return false;
+        }
+        *port = (uint16_t)v;
     }
     cJSON_Delete(j);
     return true;
+}
+
+/* 应答失败并记访问日志，返回 false（调用者随后关流）。why_in_msg 为 false 时 Msg 是 "Failed"，原因只在 Result */
+static bool dg_fail(oih_gateway_t *gw, oih_stream_t *io, const char *why, bool why_in_msg)
+{
+    oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "datagram", false, why);
+    oih_msg_write_json_response(io, 1, why_in_msg ? why : "Failed", why);
+    return false;
 }
 
 static void free_bufs(dg_t *d)
@@ -377,47 +398,65 @@ static void dg_free(dg_t *d)
 
 bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config, oih_mem_resv_t *resv)
 {
-    const char *why = "cannot open a UDP socket";
+    const char *why = "";
+    char err[96], msg[160], result[24] = "{}";
+    oih_addr_t b4, b6, local;
+    uint16_t port;
+    bool bad_port;
     dg_t *d;
     oih_thread_t *th;
 
-    if (!config_ok(config, &why)) {
-        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "datagram", false, why);
-        oih_msg_write_json_response(io, 1, "Failed", why);
-        return false;
+    if (!config_parse(config, &port, &bad_port, &why)) {
+        return dg_fail(gw, io, why, bad_port);
     }
     d = (dg_t *)calloc(1, sizeof(*d));
     if (!d) {
-        why = "out of memory";
-        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "datagram", false, why);
-        oih_msg_write_json_response(io, 1, "Failed", why);
-        return false;
+        return dg_fail(gw, io, "out of memory", false);
     }
     d->io = io;
     d->mx = oih_mutex_new();
-    /* 能力参数 broadcast、multicast（§6.4）：IPv4 套接字能发往广播与组播地址 */
-    d->v4 = oih_sock_udp_open(OIH_AF_INET, NULL, OIH_UDP_BROADCAST | OIH_UDP_MCAST_TTL1);
-    d->v6 = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
-    if (!d->mx || !alloc_bufs(d) || (!d->v4 && !d->v6)) {
-        why = (!d->v4 && !d->v6) ? "cannot open a UDP socket" : "out of memory";
+    if (!d->mx || !alloc_bufs(d)) {
         dg_free(d);
-        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "datagram", false, why);
-        oih_msg_write_json_response(io, 1, "Failed", why);
-        return false;
+        return dg_fail(gw, io, "out of memory", false);
+    }
+    /* port 为 0 时就是通配地址加系统分配的端口 */
+    memset(&b4, 0, sizeof(b4));
+    b4.family = OIH_AF_INET;
+    b4.port = port;
+    b6 = b4;
+    b6.family = OIH_AF_INET6;
+    /* 能力参数 broadcast、multicast（§6.4）：IPv4 套接字能发往广播与组播地址 */
+    err[0] = '\0';
+    d->v4 = oih_sock_udp_open_err(OIH_AF_INET, &b4, OIH_UDP_BROADCAST | OIH_UDP_MCAST_TTL1, err, sizeof(err));
+    if (!d->v4 && port) {
+        /* 指定了端口：IPv4 绑不上就整条流失败（§6.4） */
+        snprintf(msg, sizeof(msg), "cannot bind IPv4 UDP port %u: %s", (unsigned)port, err[0] ? err : "failed");
+        dg_free(d);
+        return dg_fail(gw, io, msg, true);
+    }
+    /* IPV6_V6ONLY：不和 IPv4 的同一端口冲突；绑不上就是 IPv6 不可用 */
+    d->v6 = oih_sock_udp_open(OIH_AF_INET6, &b6, OIH_UDP_V6ONLY);
+    if (!d->v6 && port) {
+        OIH_LOGI(TAG, "IPv6 绑不上 UDP 端口 %u，这条流只用 IPv4", (unsigned)port);
+    }
+    if (!d->v4 && !d->v6) {
+        dg_free(d);
+        return dg_fail(gw, io, "cannot open a UDP socket", false);
     }
     th = oih_thread_create(dg_recv_thread, d, gw->cfg.handler_stack);
     if (!th) {
         dg_free(d);
-        why = "out of memory";
-        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "datagram", false, why);
-        oih_msg_write_json_response(io, 1, "Failed", why);
-        return false;
+        return dg_fail(gw, io, "out of memory", false);
     }
     if (resv) {
         oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
     }
+    /* 能力参数 bind（§6.4）：Result 总带 IPv4 套接字实际的端口；没有 IPv4 套接字时只能是 {} */
+    if (d->v4 && oih_sock_local_addr(d->v4, &local) == OIH_OK) {
+        snprintf(result, sizeof(result), "{\"port\":%u}", (unsigned)local.port);
+    }
     oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "datagram", true, "");
-    if (oih_msg_write_json_response(io, 0, "Success", "{}") != OIH_OK) {
+    if (oih_msg_write_json_response(io, 0, "Success", result) != OIH_OK) {
         dg_stop(d);
         oih_thread_join(th);
         dg_free(d);

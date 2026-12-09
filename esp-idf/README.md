@@ -164,6 +164,7 @@ QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention
 
 - 默认配置：`stcp udp ws mdns portscan sysstatus ipv6 multicast p2p datagram matter`，带蓝牙的构建再加 `ble`（NimBLE 初始化失败时不列）。`matter` 跟着 mDNS 浏览器走，浏览代码被裁掉时不列出。
 - `stcp`、`ws`、`mdns`、`p2p`、`serial` 跟着 Kconfig 的 `OIH_TLS`、`OIH_WS`、`OIH_MDNS_FIND`（或 `OIH_MDNS_RESPONDER`）、`OIH_P2P`、`OIH_SERIAL` 走；`ipv6` 要求 lwIP 开了 IPv6。
+- `datagram` 带参数 `broadcast`、`multicast`、`bind`（PROTOCOL §6.4）。`bind` 靠 lwIP 的规则：没设 `SO_REUSEADDR` 时别的 PCB（网关自己的 mDNS 套接字，或另一条 datagram 流）占着的端口绑不上，应答 `Code:1`，`Msg` 里是 `bind: Address already in use`；设了 `IPV6_V6ONLY` 的 IPv6 套接字只按 IPv6 登记，和 IPv4 的同一端口不冲突。关掉 lwIP IPv6（`CONFIG_LWIP_IPV6=n`）的固件根本没有 IPv6 套接字，指定端口时只绑 IPv4。lwIP 不区分特权端口，1024 以下也能绑。
 - `serial` 带参数 `list: true`。`NewService{serialList}`（PROTOCOL §6.7）列出 Kconfig 里开放、又不是日志控制台的 UART，名字是 `uart1` 这样（`ConnectSerialPort` 认末尾的数字），USB 字段留空。正被占用的口照样列出。
 - `ssh`、`tap`、`tun`、`desktop`、`files` 固件不提供。
 - 没有 yaml 配置文件，要在不改代码的前提下再关掉几项，用 Kconfig 的 `OIH_DISABLED_CAPABILITIES`（逗号分隔的 id）。

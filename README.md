@@ -103,7 +103,7 @@ CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESP
 | `desktop` | POSIX 与 Windows（`OIH_WITH_DESKTOP`）。每次应答时探测 `127.0.0.1` 的 3389（RDP）与 5900（VNC），连接超时 300 ms；一个都没有时 `endpoints` 为空数组 |
 | `matter` | 发现局域网里的 Matter 设备（PROTOCOL §6.5）。浏览 `_matterc._udp` 与 `_matter._tcp`，实例名和 TXT 用原文。固件裁掉 mDNS 浏览器时不提供 |
 | `files` | **不提供**。gateway-c 面向路由器与单片机，裁掉了共享目录；`NewService{files}` 回 `Unknown service type` |
-| `datagram` | 按报文收发 UDP（PROTOCOL §6.4）。每个地址族一个套接字；IPv6 链路本地地址按收到过的网卡发送，否则在每块有链路本地地址的网卡上各发一份 |
+| `datagram` | 按报文收发 UDP（PROTOCOL §6.4）。每个地址族一个套接字；IPv6 链路本地地址按收到过的网卡发送，否则在每块有链路本地地址的网卡上各发一份。声明 `bind`：`Config` 给了 `{"port":N}` 就把两个套接字绑在这个端口上（IPv6 设 `IPV6_V6ONLY`，绑不上只是没有 IPv6；不设 `SO_REUSEADDR`，端口被占用时回 `Code:1`，原因在 `Msg`）。有 `port` 但它不是 1–65535 的整数（包括 `null`；`4002.0` 按 4002）同样回 `Code:1`。空串、不是 JSON 对象或没有 `port` 时用系统分配的端口。成功应答的 `Result` 总带 IPv4 套接字实际的端口 |
 | `ble` | 蓝牙扫描与 GATT（PROTOCOL §6.6），参数 `connections`、`active`、`raw`（NimBLE 给的是原始广播字节，为 `true`）。只有平台层实现了蓝牙接口、并且控制器打开成功时才列出：目前只有 ESP-IDF 固件（NimBLE，Kconfig 的 `OIH_BLE`，见 [esp-idf/README.md](esp-idf/README.md)）。桌面版（POSIX、Windows）不提供 |
 
 本机（darwin arm64，OpenSSL + libssh2）的默认清单是

@@ -583,6 +583,10 @@ static void test_session(void)
                  39, "busy");
     expect_error(client, "{\"id\":40,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:09\",\"addressType\":\"other\"}",
                  40, "bad_request");
+    /* 省略 addressType、又没见过这个地址的广播：failed，不去连 */
+    expect_error(client, "{\"id\":41,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:0A\",\"timeout\":1234}", 41,
+                 "failed");
+    CHECK(g_fake.last_connect_timeout != 1234);
     expect_error(client,
                  "{\"id\":17,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:02\",\"addressType\":\"public\","
                  "\"timeout\":500}",

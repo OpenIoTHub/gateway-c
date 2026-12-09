@@ -910,11 +910,12 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
     }
 }
 
-oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags)
+oih_sock_t *oih_sock_udp_open_err(int family, const oih_addr_t *bind_addr, int flags, char *err, size_t errcap)
 {
     struct sockaddr_storage ss;
     socklen_t slen;
     oih_addr_t any;
+    oih_sock_t *s;
     int fd, one = 1;
 
     if (bind_addr) {
@@ -925,10 +926,12 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
     }
     slen = to_sockaddr(&any, &ss);
     if (slen == 0) {
-        return NULL; /* 未启用 IPv6 的固件上请求了 IPv6 套接字 */
+        set_err(err, errcap, "IPv6 is not enabled in this firmware", 0); /* CONFIG_LWIP_IPV6=n */
+        return NULL;
     }
     fd = socket(ss.ss_family, SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {
+        set_err(err, errcap, "socket", errno);
         return NULL;
     }
     set_nonblocking(fd);
@@ -949,11 +952,23 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
         u8_t ttl = 1; /* 需要 LWIP_MULTICAST_TX_OPTIONS（ESP-IDF 默认开启） */
         setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
     }
+    /* 没设 SO_REUSEADDR 时，lwIP 拒绝绑定别的 PCB 已经占着的端口（EADDRINUSE）；
+     * 设了 IPV6_V6ONLY 的 IPv6 套接字只按 IPv6 登记，不和 IPv4 的同一端口冲突 */
     if (bind(fd, (struct sockaddr *)&ss, slen) != 0) {
+        set_err(err, errcap, "bind", errno);
         closesocket(fd);
         return NULL;
     }
-    return sock_wrap(fd, 1, PAL_SLICE_MS);
+    s = sock_wrap(fd, 1, PAL_SLICE_MS);
+    if (!s) {
+        set_err(err, errcap, "out of memory", 0);
+    }
+    return s;
+}
+
+oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags)
+{
+    return oih_sock_udp_open_err(family, bind_addr, flags, NULL, 0);
 }
 
 int oih_sock_udp_connect(oih_sock_t *s, const oih_addr_t *peer)

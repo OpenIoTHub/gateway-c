@@ -843,7 +843,7 @@ static void cmd_connect(ble_client_t *c, const cJSON *j, const cJSON *id)
     oih_ble_err_t e;
     ble_conn_t *k = NULL;
     const char *busy = NULL;
-    bool dead = false;
+    bool dead = false, type_known = true;
     cJSON *o;
     int rc, conn_id = 0;
 
@@ -860,10 +860,7 @@ static void cmd_connect(ble_client_t *c, const cJSON *j, const cJSON *id)
         reply_err(c, id, "bad_request", "addressType must be public or random", -1);
         return;
     } else {
-        /* 省略（或类型不对，按省略处理）：用最近一次广播里这个地址的类型，没见过就按公共地址 */
-        oih_mutex_lock(hub->mx);
-        cache_type_locked(hub, addr, &type);
-        oih_mutex_unlock(hub->mx);
+        type_known = false; /* 省略（或类型不对，按省略处理）：下面在锁里查最近一次广播 */
     }
     /* 小于等于 0、省略或类型不对按 10000，大于 30000 按 30000 */
     if (cJSON_IsNumber(timeout_j) && timeout_j->valuedouble >= 1.0) {
@@ -890,6 +887,12 @@ static void cmd_connect(ble_client_t *c, const cJSON *j, const cJSON *id)
     if (busy) {
         oih_mutex_unlock(hub->mx);
         reply_err(c, id, "busy", busy, -1);
+        return;
+    }
+    /* PAL 连接时必须给出地址类型：没见过这个地址的广播就不猜（§6.6） */
+    if (!type_known && !cache_type_locked(hub, addr, &type)) {
+        oih_mutex_unlock(hub->mx);
+        reply_err(c, id, "failed", "address type unknown: scan for the device first or give addressType", -1);
         return;
     }
     hub->n_conns++; /* 先占一个名额，免得几条流同时连接时超出 */

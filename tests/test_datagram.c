@@ -1,5 +1,5 @@
 /*
- * datagram 与 matter：帧往返、协议错误关流、发现请求的解析。
+ * datagram 与 matter：帧往返、协议错误关流、绑定本地端口、发现请求的解析。
  * 不依赖局域网里真的有 Matter 设备。
  */
 #include "oih/oih_gateway.h"
@@ -85,6 +85,46 @@ static int read_frame(oih_stream_t *io, uint8_t *buf, size_t cap, int timeout_ms
     return (int)n;
 }
 
+/* 成功应答 Result 里的 port（§6.4 绑定本地端口）；没有时 -1 */
+static int result_port(oih_msg_t *resp)
+{
+    cJSON *r = cJSON_Parse(oih_msg_str(resp, "Result", ""));
+    const cJSON *p = cJSON_GetObjectItemCaseSensitive(r, "port");
+    int port = cJSON_IsNumber(p) ? (int)p->valuedouble : -1;
+    cJSON_Delete(r);
+    return port;
+}
+
+/* 开一条 datagram 流并读应答。服务线程在 *th：失败时很快结束，成功时要等访问端关流 */
+static void start_datagram(oih_gateway_t *gw, job_t *job, const char *config, oih_stream_t **client, oih_thread_t **th,
+                           oih_msg_t *resp)
+{
+    oih_stream_t *server;
+
+    test_tcp_pair(client, &server);
+    memset(job, 0, sizeof(*job));
+    job->gw = gw;
+    job->io = server;
+    job->config = config;
+    job->kind = 0;
+    *th = oih_thread_create(job_thread, job, 0);
+    REQUIRE(*th != NULL);
+    REQUIRE(oih_msg_read(*client, resp, 5000) == OIH_OK);
+    CHECK(oih_msg_is(resp, OIH_MT_JSON_RESPONSE));
+}
+
+/* 此刻没人用的一个 UDP 端口（拿到就关掉，接下来被别人占上的机会很小） */
+static uint16_t free_udp_port(void)
+{
+    oih_sock_t *s = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
+    oih_addr_t a;
+
+    REQUIRE(s != NULL);
+    REQUIRE(oih_sock_local_addr(s, &a) == OIH_OK);
+    oih_sock_close(s);
+    return a.port;
+}
+
 static void udp_echo(void *p)
 {
     oih_sock_t *s = (oih_sock_t *)p;
@@ -133,7 +173,9 @@ static void test_echo_and_framing(void)
         REQUIRE(oih_msg_read(client, &resp, 5000) == OIH_OK);
         CHECK(oih_msg_is(&resp, OIH_MT_JSON_RESPONSE));
         CHECK(oih_msg_int(&resp, "Code", -1) == 0);
-        CHECK(strcmp(oih_msg_str(&resp, "Result", ""), "{}") == 0);
+        /* 没给 port 也带上系统分配的端口 */
+        n = result_port(&resp);
+        CHECK(n >= 1 && n <= 65535);
         oih_msg_free(&resp);
 
         test_fill(payload, sizeof(payload), 1);
@@ -183,27 +225,162 @@ static void test_broadcast_and_multicast_options(void)
     oih_sock_close(s);
 }
 
+/* 不是 JSON 对象的 Config 忽略，用系统分配的端口（§6.4，和其他网关一致） */
 static void test_bad_datagram_config(void)
 {
+    static const char *const ignored[] = { "[]", "not json", "4002" };
     oih_gateway_t *gw = oih_gateway_new(NULL);
-    oih_stream_t *client, *server;
+    oih_stream_t *client;
+    oih_thread_t *th;
     job_t job;
     oih_msg_t resp;
+    size_t i;
+    int port;
 
     REQUIRE(gw != NULL);
-    test_tcp_pair(&client, &server);
-    memset(&job, 0, sizeof(job));
-    job.gw = gw;
-    job.io = server;
-    job.config = "[]";
-    run_job(&job);
-    REQUIRE(oih_msg_read(client, &resp, 5000) == OIH_OK);
+    for (i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
+        start_datagram(gw, &job, ignored[i], &client, &th, &resp);
+        CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+        port = result_port(&resp);
+        CHECK(port >= 1 && port <= 65535);
+        oih_msg_free(&resp);
+        oih_stream_destroy(client);
+        oih_thread_join(th);
+    }
+    oih_gateway_free(gw);
+}
+
+/* Config 的 port：绑在这个端口上，Result 带回它；同一端口的第二条流、被别的套接字占着的端口都得到 Code 1 */
+static void test_bind_port(void)
+{
+    oih_gateway_t *gw = oih_gateway_new(NULL);
+    oih_stream_t *c1, *c2;
+    oih_thread_t *th1, *th2;
+    job_t j1, j2;
+    oih_msg_t resp;
+    oih_sock_t *peer, *peer6, *taken;
+    oih_addr_t lo, lo6, to, taken_addr;
+    char config[48], config2[48];
+    uint8_t body[64];
+    uint16_t port;
+    int n;
+
+    REQUIRE(gw != NULL);
+    port = free_udp_port();
+    snprintf(config, sizeof(config), "{\"port\":%u}", (unsigned)port);
+    start_datagram(gw, &j1, config, &c1, &th1, &resp);
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    CHECK(result_port(&resp) == port);
+    oih_msg_free(&resp);
+
+    /* 发往这个端口的报文从流里出来，帧里是来源地址和端口 */
+    REQUIRE(oih_addr_parse("127.0.0.1", 0, &lo) == OIH_OK);
+    peer = oih_sock_udp_open(OIH_AF_INET, &lo, 0);
+    REQUIRE(peer != NULL);
+    REQUIRE(oih_sock_local_addr(peer, &lo) == OIH_OK);
+    REQUIRE(oih_addr_parse("127.0.0.1", port, &to) == OIH_OK);
+    CHECK(oih_sock_sendto(peer, "ping", 4, &to) == 4);
+    n = read_frame(c1, body, sizeof(body), 5000);
+    CHECK(n == 7 + 4);
+    CHECK(body[0] == 4 && body[1] == 127 && body[4] == 1);
+    CHECK((((unsigned)body[5] << 8) | body[6]) == lo.port);
+    CHECK(memcmp(body + 7, "ping", 4) == 0);
+
+    /* IPv6 套接字也在这个端口上（设了 IPV6_V6ONLY，不和 IPv4 冲突）。本机没有 IPv6 回环就跳过 */
+    peer6 = NULL;
+    if (oih_addr_parse("::1", 0, &lo6) == OIH_OK) {
+        peer6 = oih_sock_udp_open(OIH_AF_INET6, &lo6, 0);
+    }
+    if (peer6) {
+        to = lo6;
+        to.port = port;
+        CHECK(oih_sock_sendto(peer6, "ping6", 5, &to) == 5);
+        n = read_frame(c1, body, sizeof(body), 5000);
+        CHECK(n == 19 + 5);
+        CHECK(body[0] == 6 && body[16] == 1);
+        CHECK(memcmp(body + 19, "ping6", 5) == 0);
+        oih_sock_close(peer6);
+    } else {
+        fprintf(stderr, "        (no IPv6 loopback, IPv6 bind check skipped)\n");
+    }
+
+    /* 同一端口的第二条流：Code 1，原因在 Msg，然后关流 */
+    start_datagram(gw, &j2, config, &c2, &th2, &resp);
     CHECK(oih_msg_int(&resp, "Code", 0) == 1);
-    CHECK(strcmp(oih_msg_str(&resp, "Msg", ""), "Failed") == 0);
-    CHECK(strcmp(oih_msg_str(&resp, "Result", ""), "Unknown service type") != 0);
-    CHECK(oih_msg_str(&resp, "Result", "")[0] != '\0');
+    CHECK(oih_msg_str(&resp, "Msg", "")[0] != '\0');
+    CHECK(strcmp(oih_msg_str(&resp, "Msg", ""), "Failed") != 0);
+    oih_msg_free(&resp);
+    CHECK(oih_stream_read_full(c2, body, 1, 5000) != OIH_OK);
+    oih_thread_join(th2);
+    CHECK(!j2.owned);
+    oih_stream_destroy(c2);
+
+    /* 第一条流关掉，端口随之空出来 */
+    oih_stream_destroy(c1);
+    oih_thread_join(th1);
+    CHECK(j1.owned);
+    start_datagram(gw, &j1, config, &c1, &th1, &resp);
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    CHECK(result_port(&resp) == port);
+    oih_msg_free(&resp);
+    oih_stream_destroy(c1);
+    oih_thread_join(th1);
+
+    /* 别的套接字占着（通配地址，没设 SO_REUSEADDR）：Code 1 */
+    taken = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
+    REQUIRE(taken != NULL);
+    REQUIRE(oih_sock_local_addr(taken, &taken_addr) == OIH_OK);
+    snprintf(config2, sizeof(config2), "{\"port\":%u}", (unsigned)taken_addr.port);
+    start_datagram(gw, &j2, config2, &c2, &th2, &resp);
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    CHECK(strstr(oih_msg_str(&resp, "Msg", ""), "bind") != NULL);
+    oih_msg_free(&resp);
+    oih_thread_join(th2);
+    oih_stream_destroy(c2);
+
+    oih_sock_close(taken);
+    oih_sock_close(peer);
+    oih_gateway_free(gw);
+}
+
+/* port 不是 1–65535 的整数：Code 1，原因在 Msg；空 Config 照旧 */
+static void test_bad_bind_port(void)
+{
+    static const char *const bad[] = {
+        "{\"port\":0}",   "{\"port\":65536}",    "{\"port\":-1}",   "{\"port\":1.5}",
+        "{\"port\":1e9}", "{\"port\":\"4002\"}", "{\"port\":null}", "{\"port\":true}",
+    };
+    oih_gateway_t *gw = oih_gateway_new(NULL);
+    oih_stream_t *client, *server;
+    oih_thread_t *th;
+    job_t job;
+    oih_msg_t resp;
+    size_t i;
+    int port;
+
+    REQUIRE(gw != NULL);
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        test_tcp_pair(&client, &server);
+        memset(&job, 0, sizeof(job));
+        job.gw = gw;
+        job.io = server;
+        job.config = bad[i];
+        run_job(&job);
+        REQUIRE(oih_msg_read(client, &resp, 5000) == OIH_OK);
+        CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+        CHECK(strstr(oih_msg_str(&resp, "Msg", ""), "port") != NULL);
+        CHECK(!job.owned);
+        oih_msg_free(&resp);
+        oih_stream_destroy(client);
+    }
+
+    start_datagram(gw, &job, "", &client, &th, &resp);
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    port = result_port(&resp);
+    CHECK(port >= 1 && port <= 65535);
     oih_msg_free(&resp);
     oih_stream_destroy(client);
+    oih_thread_join(th);
     oih_gateway_free(gw);
 }
 
@@ -296,6 +473,8 @@ int main(void)
     RUN(test_echo_and_framing);
     RUN(test_broadcast_and_multicast_options);
     RUN(test_bad_datagram_config);
+    RUN(test_bind_port);
+    RUN(test_bad_bind_port);
     RUN(test_matter_request);
     RUN(test_disabled);
     TEST_MAIN_END();

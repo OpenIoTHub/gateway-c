@@ -100,6 +100,8 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *listener, int timeout_ms, oih_addr_t
 #define OIH_UDP_MCAST_TTL1 0x10 /* IPv4 组播 TTL 设为 1（lwIP 默认是 UDP_TTL，会发出本网段） */
 /* 打开 UDP 套接字并绑定。bind 为 NULL 时绑定 family 的任意地址与随机端口。 */
 oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind, int flags);
+/* 同上，失败时把原因（端口被占用、没有权限等）写入 err（可为 NULL）。 */
+oih_sock_t *oih_sock_udp_open_err(int family, const oih_addr_t *bind, int flags, char *err, size_t errcap);
 /* connect 到固定对端（之后 send/recv 即可）。 */
 int oih_sock_udp_connect(oih_sock_t *s, const oih_addr_t *peer);
 /* 加入组播组（默认接口）。 */

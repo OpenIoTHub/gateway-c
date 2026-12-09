@@ -312,6 +312,8 @@ static void set_err(char *err, size_t cap, const char *what, int code)
         case WSAETIMEDOUT: snprintf(err, cap, "%s: i/o timeout", what); break;
         case WSAENETUNREACH: snprintf(err, cap, "%s: network is unreachable", what); break;
         case WSAEHOSTUNREACH: snprintf(err, cap, "%s: no route to host", what); break;
+        case WSAEADDRINUSE: snprintf(err, cap, "%s: address already in use", what); break;
+        case WSAEACCES: snprintf(err, cap, "%s: permission denied", what); break;
         default: snprintf(err, cap, "%s: winsock error %d", what, code); break;
         }
     }
@@ -532,11 +534,12 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
     }
 }
 
-oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags)
+oih_sock_t *oih_sock_udp_open_err(int family, const oih_addr_t *bind_addr, int flags, char *err, size_t errcap)
 {
     struct sockaddr_storage ss;
     int slen;
     oih_addr_t any;
+    oih_sock_t *s;
     SOCKET fd;
     BOOL one = TRUE, off = FALSE;
     DWORD ret = 0;
@@ -549,6 +552,7 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
     }
     fd = socket(any.family == OIH_AF_INET6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd == INVALID_SOCKET) {
+        set_err(err, errcap, "socket", WSAGetLastError());
         return NULL;
     }
     if (flags & OIH_UDP_REUSEADDR) {
@@ -569,10 +573,20 @@ oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags
     WSAIoctl(fd, SIO_UDP_CONNRESET, &off, sizeof(off), NULL, 0, &ret, NULL, NULL);
     slen = to_sockaddr(&any, &ss);
     if (bind(fd, (struct sockaddr *)&ss, slen) != 0) {
+        set_err(err, errcap, "bind", WSAGetLastError());
         closesocket(fd);
         return NULL;
     }
-    return sock_wrap(fd, 1);
+    s = sock_wrap(fd, 1);
+    if (!s && err && errcap > 0) {
+        snprintf(err, errcap, "out of memory");
+    }
+    return s;
+}
+
+oih_sock_t *oih_sock_udp_open(int family, const oih_addr_t *bind_addr, int flags)
+{
+    return oih_sock_udp_open_err(family, bind_addr, flags, NULL, 0);
 }
 
 int oih_sock_udp_connect(oih_sock_t *s, const oih_addr_t *peer)

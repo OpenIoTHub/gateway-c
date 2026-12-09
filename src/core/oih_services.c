@@ -244,6 +244,7 @@ static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
         } else if ((1u << i) == OIH_CAP_DATAGRAM) {
             cJSON_AddBoolToObject(c, "broadcast", 1);
             cJSON_AddBoolToObject(c, "multicast", 1);
+            cJSON_AddBoolToObject(c, "bind", 1);
 #if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE
         } else if ((1u << i) == OIH_CAP_BLE) {
             oih_ble_add_capability(gw->ble, c);
