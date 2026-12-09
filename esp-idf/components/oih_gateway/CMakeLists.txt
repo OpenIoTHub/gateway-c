@@ -56,6 +56,12 @@ endif()
 if(CONFIG_OIH_MDNS_RESPONDER)
     list(APPEND srcs "${GWC_CORE}/oih_mdns_responder.c")
 endif()
+# 扩展能力 ble：核心的 oih_ble.c + NimBLE 实现的平台层
+if(CONFIG_OIH_BLE)
+    list(APPEND srcs
+        "${GWC_CORE}/oih_ble.c"
+        "${GWC_PLAT}/ble_nimble.c")
+endif()
 if(CONFIG_OIH_TLS)
     list(APPEND srcs "${GWC_PLAT}/tls_mbedtls.c")
 else()
@@ -81,10 +87,11 @@ idf_component_register(
         "${GWC_CORE}"
         "${GWC_TP}/ikcp"
         "${GWC_ROOT}/src/app"
+    # bt 始终列上（与 main 相同）：BT_ENABLED=n 时它几乎是空的，打开 OIH_BLE 时要它的 NimBLE 头文件
     PRIV_REQUIRES
         lwip esp_netif esp_timer esp_hw_support esp_system heap
         mbedtls nvs_flash app_update bootloader_support esp_partition
-        esp_driver_uart soc
+        esp_driver_uart soc bt
 )
 
 # 第三方代码保持原样，不套用工程的告警级别
@@ -137,6 +144,13 @@ else()
 endif()
 if(CONFIG_OIH_MDNS_RESPONDER)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC OIH_ENABLE_MDNS_RESPONDER=1)
+endif()
+if(CONFIG_OIH_BLE)
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC
+        OIH_ENABLE_BLE=1
+        OIH_BLE_ADV_QUEUE_MAX=${CONFIG_OIH_BLE_ADV_QUEUE_MAX}
+        OIH_BLE_QUEUE_MAX=${CONFIG_OIH_BLE_QUEUE_MAX}
+        OIH_BLE_ADV_CACHE=${CONFIG_OIH_BLE_ADV_CACHE})
 endif()
 # 被 Kconfig 裁掉、由替身顶替的能力：告诉核心不要把它们列进 GetGatewayInfo 的能力清单（PROTOCOL §6.1），
 # 对应的请求按"不认识"处理。固件不定义 OIH_ENABLE_SSH / OIH_ENABLE_TUNTAP / OIH_ENABLE_DESKTOP，

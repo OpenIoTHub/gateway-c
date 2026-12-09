@@ -132,6 +132,57 @@ menu "OpenIoTHub gateway (gateway-c core)"
 
         endif # OIH_SERIAL
 
+        config OIH_BLE
+            bool "Bluetooth proxy: NewService{ble} (BLE scan and GATT over NimBLE)"
+            depends on BT_NIMBLE_ENABLED && BT_NIMBLE_ROLE_CENTRAL && BT_NIMBLE_ROLE_OBSERVER
+            default y
+            help
+                扩展能力 ble（docs/PROTOCOL.md §6.6）：访问端经网关扫描蓝牙广播、连接设备、读写特征、收通知，
+                形状同 Home Assistant 的蓝牙代理。网关不认识设备，不配对、不保存密钥。
+                能力参数 connections 取 BT_NIMBLE_MAX_CONNECTIONS。
+
+                与蓝牙配网的关系：配网模式不启动网关，所以配网期间不提供 ble；正常联网时网关在创建时
+                初始化 NimBLE（中心设备 + 观察者），不再释放 BLE 控制器的内存（esp_bt_mem_release），
+                Wi-Fi 也要打开调制解调器休眠（ESP-IDF 对 Wi-Fi 与蓝牙共存的要求）。
+                关掉这一项则和以前一样：蓝牙只在配网时用，联网后把控制器内存还给网关。
+
+        if OIH_BLE
+
+            config OIH_BLE_SCAN_INTERVAL_MS
+                int "Scan interval (ms)"
+                range 3 10240
+                default 320
+
+            config OIH_BLE_SCAN_WINDOW_MS
+                int "Scan window (ms, not more than the interval)"
+                range 3 10240
+                default 30
+                help
+                    窗口与间隔之比是扫描时射频花在蓝牙上的时间。Wi-Fi 和蓝牙共用一个射频，
+                    缺省约 10%（与 ESPHome 蓝牙代理的缺省相同），转发基本不受影响；调大能收到更多广播。
+
+            config OIH_BLE_ADV_QUEUE_MAX
+                int "Per stream: queued advertisements before new ones are dropped (bytes)"
+                range 1024 65536
+                default 4096
+
+            config OIH_BLE_QUEUE_MAX
+                int "Per stream: queued replies and notifications before the stream is closed (bytes)"
+                range 4096 262144
+                default 16384
+                help
+                    应答、notify、disconnected 不得丢弃（§6.6）：访问端读不动、积压到这么多字节时关流。
+
+            config OIH_BLE_ADV_CACHE
+                int "Advertisers remembered for merging scan responses and dropping repeats"
+                range 4 256
+                default 32
+                help
+                    每项约 90 字节。扫描应答单独报上来时并进同一地址最近的广播；同一地址、
+                    内容相同的广播 1 秒内只转发一次。
+
+        endif # OIH_BLE
+
         config OIH_DISABLED_CAPABILITIES
             string "Capabilities not to provide (comma separated ids)"
             default ""
@@ -139,7 +190,8 @@ menu "OpenIoTHub gateway (gateway-c core)"
                 不提供的能力 id（docs/PROTOCOL.md §6.1），用逗号分隔，例如 "portscan,multicast"。
                 相当于桌面版配置文件里的 capabilities.disabled：这些能力不出现在 GetGatewayInfo
                 的能力清单里，收到对应的请求按"不认识"处理。代码仍然编入固件；要省 Flash 请关掉上面的开关。
-                可用的 id：stcp udp ws serial mdns portscan sysstatus ipv6 multicast p2p。
+                可用的 id：stcp udp ws serial mdns portscan sysstatus ipv6 multicast p2p datagram matter ble。
+                关掉 ble 时网关不初始化 NimBLE（控制器内存仍不还给网关，要还请关掉上面的 OIH_BLE）。
 
     endmenu
 

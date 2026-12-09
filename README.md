@@ -104,6 +104,7 @@ CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESP
 | `matter` | 发现局域网里的 Matter 设备（PROTOCOL §6.5）。浏览 `_matterc._udp` 与 `_matter._tcp`，实例名和 TXT 用原文。固件裁掉 mDNS 浏览器时不提供 |
 | `files` | **不提供**。gateway-c 面向路由器与单片机，裁掉了共享目录；`NewService{files}` 回 `Unknown service type` |
 | `datagram` | 按报文收发 UDP（PROTOCOL §6.4）。每个地址族一个套接字；IPv6 链路本地地址按收到过的网卡发送，否则在每块有链路本地地址的网卡上各发一份 |
+| `ble` | 蓝牙扫描与 GATT（PROTOCOL §6.6），参数 `connections`、`active`。只有平台层实现了蓝牙接口、并且控制器打开成功时才列出：目前只有 ESP-IDF 固件（NimBLE，Kconfig 的 `OIH_BLE`，见 [esp-idf/README.md](esp-idf/README.md)）。桌面版（POSIX、Windows）不提供 |
 
 本机（darwin arm64，OpenSSL + libssh2）的默认清单是
 `stcp udp ws ssh serial mdns portscan sysstatus ipv6 multicast p2p desktop datagram matter`，启动日志里有一行「提供的能力」。
@@ -205,6 +206,7 @@ ESP-IDF 固件由 Kconfig 给出，缺省 32 条、128 / 64 字节（约 7 KiB�
 | 扩展能力 `desktop` | ✅ | 只报告本机已在监听的 RDP / VNC 端口，数据仍走 `ConnectTCP`。ESP-IDF 固件不提供 |
 | 扩展能力 `files` | ❌ | 有意不实现 |
 | 扩展能力 `datagram` / `matter` | ✅ | 访问端据此判断能不能在这台网关上添加 Matter 设备。配网和控制仍在访问端 |
+| 扩展能力 `ble` | ⚠️ | 只在 ESP-IDF 固件里（NimBLE）。核心在 `src/core/oih_ble.c`，平台接口在 `oih_pal.h`「蓝牙低功耗」一节。2026-12-08 编译通过，单元测试 `test_ble`（假的平台层）已写、**未运行**，没有上真机 |
 | `DeleteGatewayJwt` | ✅ | 删除本地凭据、应答 `OK`、断开该服务器（Go 版为空实现） |
 | 终端二维码、内置 HTTP 页面（默认 34323） | ✅ | `/` 为页面，`/DisplayQrHandler` 返回 SVG。页面跟随浏览器语言（英、简体中文、繁体中文、日、韩），对不上显示英文 |
 | 运行状态 `/api/status[?qr=1]` | ✅ | gateway-c 特有，供管理界面（LuCI）用，见「运行状态接口」 |
@@ -278,6 +280,10 @@ ESP32：核心与平台抽象层的划分就是为这个目标准备的。上面
 （不要定义对应的 `OIH_ENABLE_*`，`oih_ipv6.c` 则整文件不加入工程）。
 `esp-idf/` 固件与 `src/platform/esp-idf/` 平台层另行维护。
 `reference/espgateway` 是一个已在真机验证过的独立移植，可以参考它的平台层写法。
+
+扩展能力 `ble` 要平台层实现 `oih_pal.h` 里「蓝牙低功耗」一节，并在构建时定义 `OIH_ENABLE_BLE=1`
+（ESP-IDF 固件的实现是 `src/platform/esp-idf/ble_nimble.c`）。平台层只提供扫描、连接、三种发现和读写这几样阻塞的原语，
+帧、连接号、服务树、找 CCCD 订阅、广播的合并与去重、多条流共用控制器都在核心里，换一个蓝牙协议栈不用重写这些。
 
 若固件要打开 mDNS 通告，平台层需要实现 `oih_pal.h` 里「网络接口」一节
 （`oih_pal_netif_addrs`、`oih_pal_mac_address`、`oih_sock_udp_join_group_on`、`oih_sock_udp_set_multicast_if`）。

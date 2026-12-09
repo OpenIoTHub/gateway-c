@@ -5,3 +5,6 @@
 # 同时建议：
 #   CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y
 #   CONFIG_BTDM_CTRL_BLE_MAX_CONN=1
+# 网关的 ble 能力（OIH_BLE，蓝牙代理）另要 NimBLE 的中心与观察者角色，连接数建议 3
+# （CONFIG_BTDM_CTRL_BLE_MAX_CONN=3、CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3）。
+# 控制器会占掉 DRAM 区的五十多 KiB，代价见 README「蓝牙代理」。

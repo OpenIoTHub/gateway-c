@@ -17,6 +17,26 @@ static const char *TAG = "prov";
 #if CONFIG_BT_ENABLED
 
 #include "esp_bt.h"
+#include "soc/soc_caps.h"
+
+#if CONFIG_OIH_BLE
+
+/* 网关的扩展能力 ble（components/oih_gateway 的 ble_nimble.c）随后要用 BLE 控制器：
+ * 只还掉用不到的经典蓝牙那一块（只有初代 ESP32 有），必须在控制器初始化之前 */
+void prov_ble_release_unused(void)
+{
+#if SOC_BT_CLASSIC_SUPPORTED
+    esp_err_t err = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "已释放经典蓝牙的内存，BLE 留给网关的 ble 能力");
+    } else if (err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "释放经典蓝牙内存失败：%s", esp_err_to_name(err));
+    }
+#endif
+}
+
+#else
 
 void prov_ble_release_unused(void)
 {
@@ -28,6 +48,8 @@ void prov_ble_release_unused(void)
         ESP_LOGW(TAG, "释放蓝牙内存失败：%s", esp_err_to_name(err));
     }
 }
+
+#endif /* CONFIG_OIH_BLE */
 
 #else
 

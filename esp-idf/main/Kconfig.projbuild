@@ -64,13 +64,17 @@ menu "OpenIoTHub gateway firmware"
             help
                 芯片带 NimBLE 时，用和热点相同的名字广播蓝牙。手机向约定特征写入
                 {"ssid":"...","pass":"...","token":"..."}，token 可省略。
-                正常联网运行时释放蓝牙占用的内存，不留给网关转发。
+                正常联网运行时释放蓝牙占用的内存，不留给网关转发；打开网关的 ble 能力
+                （OpenIoTHub gateway → Features → OIH_BLE）时 BLE 控制器留给它。
                 初代 ESP32 缺省不打开蓝牙（DRAM 较紧），见 sdkconfig.defaults.esp32。
                 其余在发布列表里的芯片由 sdkconfig.defaults.ble 打开 NimBLE。
 
         config OIH_APP_WIFI_PS_NONE
             bool "Disable Wi-Fi modem sleep (lower latency, higher power draw)"
+            depends on !OIH_BLE
             default y
+            help
+                打开网关的 ble 能力时不可用：ESP-IDF 要求 Wi-Fi 与蓝牙共存时打开调制解调器休眠。
 
         config OIH_APP_SNTP
             bool "Sync wall clock with SNTP after getting an address"

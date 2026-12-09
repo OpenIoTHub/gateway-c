@@ -1,14 +1,19 @@
-# 有 BLE、DRAM 比初代 ESP32 宽裕的芯片在配网阶段打开 NimBLE。
-# scripts/release/build-esp32.sh 只给 esp32s3 / esp32c3 / esp32c6 / esp32c5 附上本文件。
-# 正常联网后固件会 esp_bt_mem_release()，控制器占用的内存还给网关。
+# 有 BLE、DRAM 比初代 ESP32 宽裕的芯片打开 NimBLE。scripts/release/build-esp32.sh 只给
+# esp32s3 / esp32c3 / esp32c6 / esp32c5 附上本文件。同一份 NimBLE 两种用法，同一次开机里只有一种：
+#   配网模式：外围设备，蓝牙配网（main/prov_ble.c）。配网模式不启动网关，收下凭据就重启。
+#   正常联网：中心设备 + 观察者，网关的扩展能力 ble（蓝牙代理，PROTOCOL §6.6；Kconfig 的 OIH_BLE，缺省开）。
+# 关掉 OIH_BLE 时和以前一样：正常联网后固件 esp_bt_mem_release()，控制器占用的内存还给网关。
 # QEMU 构建在本文件之后用 sdkconfig.defaults.qemu 关掉蓝牙。
 
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 # CONFIG_BT_BLUEDROID_ENABLED is not set
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
-# CONFIG_BT_NIMBLE_ROLE_CENTRAL is not set
-# CONFIG_BT_NIMBLE_ROLE_OBSERVER is not set
+# ble 能力同时保持的 GATT 连接数（与 ESPHome 蓝牙代理的缺省相同）；配网只用 1 个
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 # CONFIG_BT_NIMBLE_ROLE_BROADCASTER is not set
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 # CONFIG_BT_NIMBLE_NVS_PERSIST is not set
+# 主机任务里的回调要格式化广播与通知（newlib 的格式化输出要两千多字节栈），缺省的 4096 偏紧
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120

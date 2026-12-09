@@ -36,7 +36,7 @@ ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，连上路由器后
 
 按键缺省是开发板的 BOOT。按住 2 秒松开进入配网，已保存的 Wi-Fi 和 token 都还在，断电再开机会继续连原来的网络。按住 5 秒恢复出厂。连不上已保存的 Wi-Fi 时会自己进入配网，缺省 300 秒内没人提交就重启再试。
 
-蓝牙只在配网阶段初始化。进入正常联网之前调用 `esp_bt_mem_release()`，把控制器占用的内存还给网关。配网用的静态缓冲仍然留在固件里，大约三四千字节；分片重组和 token 的缓冲在堆上。
+蓝牙配网只在配网模式里初始化 NimBLE（外围设备）。配网模式不启动网关核心，收下凭据就重启，所以配网和网关的 `ble` 能力不会在同一次开机里同时用 NimBLE。正常联网时：打开 `OIH_BLE`（带蓝牙的构建缺省打开）时 BLE 控制器留给网关，由网关在创建时初始化 NimBLE（中心设备 + 观察者），见下文「蓝牙代理」；关掉它则和以前一样，进入正常联网之前调用 `esp_bt_mem_release()`，把控制器占用的内存还给网关。配网用的静态缓冲仍然留在固件里，大约三四千字节；分片重组和 token 的缓冲在堆上。
 
 ### 蓝牙配网的约定
 
@@ -57,15 +57,37 @@ ESP32、S2、S3、C5、C61、P4 的构建会打开外置 PSRAM（`sdkconfig.defa
 
 | 构建 | 镜像 (.bin) | Flash 代码 | Flash 只读数据 | 静态 DRAM | DRAM 总量 | 分区剩余 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| esp32c3，Wi-Fi + NimBLE（配网 + `ble`），2026-12-08 | 1,454,208 | 1,025,436 | 319,668 | 133,910 (42%) | 321,296 | 26% |
+| esp32s3，Wi-Fi + NimBLE（配网 + `ble`），2026-12-08 | 1,358,624 | 913,704 | 316,556 | 135,263 (40%) | 341,760 | 31% |
+| esp32，Wi-Fi（无蓝牙），2026-12-08 | 1,177,504 | 768,680 | 288,240 | 39,296 (22%) | 180,736 | 40% |
+| esp32 + NimBLE（`ble`，不是缺省），2026-12-08 | 1,400,368 | 955,236 | 313,672 | 51,440 (41%) | 124,580 | 29% |
 | esp32c3，Wi-Fi + NimBLE | 1,321,664 | 962,164 | 250,252 | 131,808 (41%) | 321,296 | 33% |
 | esp32，Wi-Fi（无蓝牙） | 1,053,152 | 727,344 | 217,272 | 38,880 (22%) | 180,736 | 46% |
 | esp32c3，QEMU 以太网 | 704,608 | 462,766 | 187,848 | 63,208 (20%) | 321,296 | 64% |
 
-C3 的静态 DRAM 把配网用的 NimBLE 算了进去。正常联网前 `esp_bt_mem_release()` 会把控制器那一块还回堆，网关转发时不再占着。初代 esp32 的静态 DRAM 几乎没变。esp32 的引导程序是 26,240 字节，引导分区只剩约 8%。同一套配网代码在 esp32s3、esp32c6、esp32c5 上也能编过（另加 `sdkconfig.defaults.ble`）：镜像大约 1.23 MB、1.51 MB、1.54 MB，OTA 分区分别剩 38%、23%、22%。
+2026-12-08 那几行是加入 `serialList` 与 `ble` 之后量的；同一天只加 `serialList`、还没编进 NimBLE 中心角色时，esp32c3 是 1,419,952 / 995,520 / 315,332 / 133,068，esp32s3 是 1,329,856 / 889,012 / 312,484 / 134,399。也就是说 `ble`（NimBLE 的中心与观察者角色、GATT 客户端、核心的 `oih_ble.c` 和平台层）让 C3 的镜像大了 34,256 字节、静态 DRAM 多 842 字节，S3 大了 28,768 字节、多 864 字节。更早的几行是此前的记录，留作对照。
+
+C3 的静态 DRAM 把 NimBLE 算了进去。关掉 `OIH_BLE` 时，正常联网前 `esp_bt_mem_release()` 会把控制器那一块还回堆，网关转发时不再占着；打开时它一直留着（见「蓝牙代理」）。初代 esp32 的静态 DRAM 几乎没变。esp32 的引导程序是 26,240 字节，引导分区只剩约 8%。同一套配网代码在 esp32s3、esp32c6、esp32c5 上也能编过（另加 `sdkconfig.defaults.ble`）：镜像大约 1.23 MB、1.51 MB、1.54 MB，OTA 分区分别剩 38%、23%、22%。
 
 QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention + 10 KiB + 7 KiB RTC。初始化结束时空闲约 159 KiB。一次成功的 8 MiB 回显期间历史最低约 85 KiB，结束后空闲约 140 KiB。
 
 线程栈（Kconfig 缺省，单位是字节）：普通线程 4096，流转发与登录 8192，yamux 读写 3584，TLS 握手 10240（用完即退出）。每个 yamux 会话最多 8 条流。没有外置 PSRAM 时，每条流的接收缓冲上限 4 KiB，每个方向的转发缓冲 1428 字节。16 条流同时各传 256 KiB 超出这个预算。
+
+## 蓝牙代理（扩展能力 ble）
+
+访问端经网关扫描蓝牙广播、连接设备、读写特征、订阅通知（[PROTOCOL §6.6](../../../docs/PROTOCOL.md)），形状同 Home Assistant 的蓝牙代理。网关不认识设备，不配对、不绑定、不保存密钥。核心在 `src/core/oih_ble.c`（与桌面版同一份），NimBLE 实现的平台层在 `src/platform/esp-idf/ble_nimble.c`。
+
+- **开关**：Kconfig 的 `OIH_BLE`（Component config → OpenIoTHub gateway → Features），依赖 NimBLE 的中心与观察者角色，缺省打开。`sdkconfig.defaults.ble` 打开 NimBLE 与这两个角色，所以 esp32s3、esp32c3、esp32c6、esp32c5 的发布构建带 `ble`；初代 esp32 缺省不带蓝牙（见下面的内存）。运行期不想提供可以把 `ble` 写进 `OIH_DISABLED_CAPABILITIES`（这时不初始化 NimBLE，但控制器内存也不还，要还就关掉 `OIH_BLE`）。
+- **与蓝牙配网共存**：配网期间不提供 `ble`。配网模式不启动网关核心，收下凭据就重启；正常联网时才由网关在创建时初始化 NimBLE（中心 + 观察者），这时不注册配网的 GATT 服务，也不广播。两者用同一份 NimBLE 配置，同一次开机里只有一方，不需要共用主机、也不会抢连接。要重新配网仍是按键或管理页，重启进入配网模式。
+- **能力参数**：`connections` 取 `BT_NIMBLE_MAX_CONNECTIONS`（`sdkconfig.defaults.ble` 设为 3，与 ESPHome 蓝牙代理的缺省相同）；`active` 为 `true`。
+- **扫描**：间隔 320 ms、窗口 30 ms（`OIH_BLE_SCAN_INTERVAL_MS` / `OIH_BLE_SCAN_WINDOW_MS`，约 10% 的射频时间给蓝牙）。有一条流要主动扫描就主动扫描，被动扫描的流也会收到扫描应答；都停了才停。控制器不去重（RSSI 要更新），核心把同一地址、内容相同的广播 1 秒内只转发一次，单独报上来的扫描应答并进同一地址最近的广播。NimBLE 在扫描中不能发起连接：连接期间暂停扫描，连完恢复。
+- **Wi-Fi**：打开 `OIH_BLE` 时 Wi-Fi 用 `WIFI_PS_MIN_MODEM`，`OIH_APP_WIFI_PS_NONE` 不可选。这是 ESP-IDF 对 Wi-Fi 与蓝牙共存的要求，代价是转发延迟比关掉休眠时高一些。
+- **每条 ble 流**两个线程（处理指令 + 往流里写），栈都是 `OIH_HANDLER_STACK`（缺省各 8 KiB）。GATT 操作是阻塞的，一条流里的指令按顺序执行。发送队列里的广播超过 `OIH_BLE_ADV_QUEUE_MAX`（4 KiB）时丢新来的广播；应答、notify、disconnected 不丢，积压到 `OIH_BLE_QUEUE_MAX`（16 KiB）就关流。
+- **NimBLE 主机任务栈**提到 5120 字节：回调里要格式化广播与通知。
+
+**内存预算。** 静态数字见上一节的表：C3 镜像多 34 KiB、静态 DRAM 多 0.8 KiB，S3 多 28 KiB、0.9 KiB，OTA 分区分别剩 26%、31%。运行时没有上板量过（QEMU 没有蓝牙）。打开 `ble` 后控制器与 NimBLE 主机在联网后不再释放：控制器、5 KiB 的主机任务栈、NimBLE 的报文池一直占着片内堆，C3 上估计在四五十 KiB；每打开一条 ble 流再加两个线程栈（缺省共 16 KiB）和队列。C3 没有外置 PSRAM 最紧，内存闸门（`OIH_MEM_GATE`）照常生效：内存不够时新流排队，不会把内存用光；同时转发的 TCP 流会比关掉 `ble` 时少。要在 C3 上多留内存，可以把 `BT_NIMBLE_MAX_CONNECTIONS` 调小，或者关掉 `OIH_BLE`。真机上要看管理页 `GET /status` 的空闲内存和 `mem_gate`。
+
+**初代 esp32。** 带 NimBLE（只 BLE、3 个连接）的构建能编过，但这颗芯片的蓝牙控制器在链接时就占掉一块 DRAM：DRAM 区从 180,736 降到 124,580 字节，链接后剩余从 141 KiB 降到 73 KiB，镜像大 218 KiB。没有 PSRAM 的板子再除去 Wi-Fi 和网关之后所剩无几，所以缺省仍不带蓝牙。要用时在 menuconfig 打开 NimBLE（`BTDM_CTRL_MODE_BLE_ONLY`），确认中心与观察者角色和 `OIH_BLE` 为打开；固件联网前会用 `esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT)` 还掉经典蓝牙那一块。
 
 ## 多核
 
@@ -140,7 +162,7 @@ QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention
 
 访问端用 `NewService{GetGatewayInfo}` 取网关信息与能力清单（[PROTOCOL §6.1](../../../docs/PROTOCOL.md)）。固件只列出确实编进来的能力：
 
-- 默认配置：`stcp udp ws mdns portscan sysstatus ipv6 multicast p2p datagram matter`。`matter` 跟着 mDNS 浏览器走，浏览代码被裁掉时不列出。
+- 默认配置：`stcp udp ws mdns portscan sysstatus ipv6 multicast p2p datagram matter`，带蓝牙的构建再加 `ble`（NimBLE 初始化失败时不列）。`matter` 跟着 mDNS 浏览器走，浏览代码被裁掉时不列出。
 - `stcp`、`ws`、`mdns`、`p2p`、`serial` 跟着 Kconfig 的 `OIH_TLS`、`OIH_WS`、`OIH_MDNS_FIND`（或 `OIH_MDNS_RESPONDER`）、`OIH_P2P`、`OIH_SERIAL` 走；`ipv6` 要求 lwIP 开了 IPv6。
 - `serial` 带参数 `list: true`。`NewService{serialList}`（PROTOCOL §6.7）列出 Kconfig 里开放、又不是日志控制台的 UART，名字是 `uart1` 这样（`ConnectSerialPort` 认末尾的数字），USB 字段留空。正被占用的口照样列出。
 - `ssh`、`tap`、`tun`、`desktop`、`files` 固件不提供。

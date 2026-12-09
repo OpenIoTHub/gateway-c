@@ -133,7 +133,7 @@ static void bring_up_network(void)
         ESP_LOGI(TAG, "没有 Wi-Fi 凭据，进入配网模式");
         provisioning_run(0);
     }
-    /* 配网才会用到蓝牙。正常路径把它的内存还给网关，必须在 esp_wifi_init 之前。 */
+    /* 正常路径把本次开机用不到的蓝牙内存还给网关（打开 ble 能力时 BLE 控制器留给它），必须在 esp_wifi_init 之前。 */
     prov_ble_release_unused();
     ESP_ERROR_CHECK(net_wifi_start(ssid, pass));
     if (CONFIG_OIH_APP_WIFI_FALLBACK_SEC > 0 && stored) {
