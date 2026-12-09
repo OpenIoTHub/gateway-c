@@ -33,7 +33,11 @@ static struct {
     uint8_t last_write[16];
     size_t last_write_len;
     bool last_write_response;
+    uint8_t last_connect_type;
+    int last_connect_timeout;
 } g_fake;
+
+#define FAKE_MTU 185
 
 static const uint8_t k_base[16] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
                                     0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb };
@@ -78,6 +82,7 @@ int oih_ble_open(const oih_ble_handlers_t *h, oih_ble_info_t *info, char *err, s
     g_fake.next_handle = 0x10;
     info->max_connections = FAKE_MAX_CONN;
     info->active_scan = true;
+    info->raw = true;
     return OIH_OK;
 }
 
@@ -111,7 +116,8 @@ int oih_ble_scan(bool enable, bool active, oih_ble_err_t *e)
 int oih_ble_connect(const uint8_t addr[6], uint8_t addr_type, int timeout_ms, uint16_t *conn, uint16_t *mtu,
                     oih_ble_err_t *e)
 {
-    (void)timeout_ms;
+    g_fake.last_connect_type = addr_type;
+    g_fake.last_connect_timeout = timeout_ms;
     if (addr[5] == 0x02) {
         snprintf(e->message, sizeof(e->message), "no answer");
         return OIH_BLE_TIMEOUT;
@@ -119,13 +125,11 @@ int oih_ble_connect(const uint8_t addr[6], uint8_t addr_type, int timeout_ms, ui
     oih_mutex_lock(g_fake.mx);
     *conn = g_fake.next_handle++;
     oih_mutex_unlock(g_fake.mx);
-    *mtu = 185;
+    *mtu = FAKE_MTU;
     if (addr[5] == 0x03) {
-        CHECK(addr_type == OIH_BLE_ADDR_RANDOM);
         g_fake.h.disconnected(*conn, 0x3e, g_fake.h.user); /* 连上就断：断开先于 connect 返回 */
         return OIH_BLE_OK;
     }
-    CHECK(addr_type == OIH_BLE_ADDR_PUBLIC);
     oih_mutex_lock(g_fake.mx);
     g_fake.conns[g_fake.n_conns++] = *conn;
     oih_mutex_unlock(g_fake.mx);
@@ -234,9 +238,12 @@ int oih_ble_read(uint16_t conn, uint16_t handle, uint8_t *buf, size_t cap, size_
 
 int oih_ble_write(uint16_t conn, uint16_t handle, const uint8_t *value, size_t len, bool response, oih_ble_err_t *e)
 {
-    (void)e;
     if (!fake_connected(conn)) {
         return OIH_BLE_NOT_CONNECTED;
+    }
+    if (len > 512 || (!response && len > FAKE_MTU - 3)) {
+        snprintf(e->message, sizeof(e->message), "too long");
+        return OIH_BLE_INVALID;
     }
     oih_mutex_lock(g_fake.mx);
     g_fake.last_write_handle = handle;
@@ -248,7 +255,7 @@ int oih_ble_write(uint16_t conn, uint16_t handle, const uint8_t *value, size_t l
 }
 
 /* 平台的蓝牙线程报上来一条广播 */
-static void inject_adv(uint8_t last, bool scan_rsp, const uint8_t *data, size_t len)
+static void inject_adv_typed(uint8_t last, uint8_t addr_type, bool scan_rsp, const uint8_t *data, size_t len)
 {
     oih_ble_adv_t a;
     memset(&a, 0, sizeof(a));
@@ -258,13 +265,35 @@ static void inject_adv(uint8_t last, bool scan_rsp, const uint8_t *data, size_t 
     a.addr[3] = 0xdd;
     a.addr[4] = 0xee;
     a.addr[5] = last;
-    a.addr_type = OIH_BLE_ADDR_PUBLIC;
+    a.addr_type = addr_type;
     a.rssi = -60;
     a.connectable = true;
     a.scan_rsp = scan_rsp;
     a.data = data;
     a.len = len;
     g_fake.h.adv(&a, g_fake.h.user);
+}
+
+static void inject_adv(uint8_t last, bool scan_rsp, const uint8_t *data, size_t len)
+{
+    inject_adv_typed(last, OIH_BLE_ADDR_PUBLIC, scan_rsp, data, len);
+}
+
+/* write 指令：value 是 n 个 0x11 */
+static char *write_cmd(int id, int n, bool response)
+{
+    char *s = (char *)malloc((size_t)n * 2 + 128);
+    int k, off;
+
+    REQUIRE(s != NULL);
+    off = snprintf(s, 128, "{\"id\":%d,\"op\":\"write\",\"conn\":1,\"handle\":8,\"response\":%s,\"value\":\"", id,
+                   response ? "true" : "false");
+    for (k = 0; k < n; k++) {
+        s[off++] = '1';
+        s[off++] = '1';
+    }
+    memcpy(s + off, "\"}", 3);
+    return s;
 }
 
 /* ---------------- 访问端一侧 ---------------- */
@@ -402,6 +431,7 @@ static void test_capability(void)
     oih_ble_add_capability(hub, cap);
     CHECK(num_of(cap, "connections") == FAKE_MAX_CONN);
     CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "active")));
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "raw")));
     cJSON_Delete(cap);
     oih_ble_hub_free(hub);
 
@@ -449,6 +479,11 @@ static void test_session(void)
     CHECK(strcmp(str_of(r, "data"), "020106") == 0);
     CHECK(strcmp(str_of(r, "scanResponse"), "050946616b65") == 0);
     cJSON_Delete(r);
+    /* 值类型不对的字段按缺失处理：active 取缺省的 false；再改回主动 */
+    expect_ok(client, "{\"id\":30,\"op\":\"scan\",\"active\":\"yes\"}", 30);
+    CHECK(g_fake.scanning && !g_fake.active);
+    expect_ok(client, "{\"id\":31,\"op\":\"scan\",\"active\":true}", 31);
+    CHECK(g_fake.scanning && g_fake.active);
 
     /* 连接与服务发现 */
     r = call(client, "{\"id\":2,\"op\":\"connect\",\"address\":\"aa:bb:cc:dd:ee:01\",\"addressType\":\"public\"}", 2);
@@ -492,8 +527,11 @@ static void test_session(void)
     expect_ok(client, "{\"id\":6,\"op\":\"subscribe\",\"conn\":1,\"handle\":3,\"enable\":true}", 6);
     CHECK(g_fake.last_write_handle == 4 && g_fake.last_write_len == 2 && g_fake.last_write_response);
     CHECK(g_fake.last_write[0] == 0x01 && g_fake.last_write[1] == 0x00);
+    /* indicate 只是偏好：0x2a19 只支持通知，照样写 0x0001 */
     expect_ok(client, "{\"id\":7,\"op\":\"subscribe\",\"conn\":1,\"handle\":3,\"enable\":true,\"indicate\":true}", 7);
-    CHECK(g_fake.last_write[0] == 0x02 && g_fake.last_write[1] == 0x00);
+    CHECK(g_fake.last_write[0] == 0x01 && g_fake.last_write[1] == 0x00);
+    expect_ok(client, "{\"id\":32,\"op\":\"subscribe\",\"conn\":1,\"handle\":3,\"enable\":false}", 32);
+    CHECK(g_fake.last_write[0] == 0x00 && g_fake.last_write[1] == 0x00);
     {
         static const uint8_t v[] = { 0x55, 0xaa };
         g_fake.h.notify(handle1, 3, v, sizeof(v), g_fake.h.user);
@@ -513,42 +551,81 @@ static void test_session(void)
     expect_error(client, "{\"id\":9,\"op\":\"read\",\"conn\":9,\"handle\":3}", 9, "not_connected");
     expect_error(client, "{\"id\":10,\"op\":\"frobnicate\"}", 10, "bad_request");
     expect_error(client, "{\"id\":11,\"op\":\"write\",\"conn\":1,\"handle\":8,\"value\":\"abc\"}", 11, "bad_request");
-    expect_error(client, "{\"id\":12,\"op\":\"read\",\"conn\":1,\"handle\":0}", 12, "bad_request");
+    /* 不可能是 ATT 句柄的整数：网关不知道的句柄，gatt + att 1；不是整数：bad_request */
+    r = call(client, "{\"id\":12,\"op\":\"read\",\"conn\":1,\"handle\":0}", 12);
+    CHECK(strcmp(str_of(r, "error"), "gatt") == 0 && num_of(r, "att") == 1);
+    cJSON_Delete(r);
+    r = call(client, "{\"id\":33,\"op\":\"write\",\"conn\":1,\"handle\":70000,\"value\":\"00\"}", 33);
+    CHECK(strcmp(str_of(r, "error"), "gatt") == 0 && num_of(r, "att") == 1);
+    cJSON_Delete(r);
+    expect_error(client, "{\"id\":34,\"op\":\"read\",\"conn\":1,\"handle\":3.5}", 34, "bad_request");
+    /* value 超过 512 字节，或 response:false 时超过 mtu - 3：bad_request */
+    {
+        char *s = write_cmd(35, 513, true);
+        expect_error(client, s, 35, "bad_request");
+        free(s);
+        s = write_cmd(36, FAKE_MTU - 2, false);
+        expect_error(client, s, 36, "bad_request");
+        free(s);
+        s = write_cmd(37, FAKE_MTU - 3, false);
+        expect_ok(client, s, 37);
+        free(s);
+    }
+    /* 特征既不支持通知也不支持指示（也没有 CCCD）：failed；不是特征值：bad_request */
     expect_error(client, "{\"id\":13,\"op\":\"subscribe\",\"conn\":1,\"handle\":8,\"enable\":true}", 13, "failed");
     expect_error(client, "{\"id\":14,\"op\":\"subscribe\",\"conn\":1,\"handle\":4,\"enable\":true}", 14, "bad_request");
+    expect_error(client, "{\"id\":38,\"op\":\"subscribe\",\"conn\":1,\"handle\":0,\"enable\":true}", 38, "bad_request");
     expect_error(client, "{\"id\":15,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE\",\"addressType\":\"public\"}", 15,
                  "bad_request");
-    expect_error(client, "{\"id\":16,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:01\"}", 16, "bad_request");
+    /* 这条流已经连着同一地址（省略 addressType 也一样）：busy */
+    expect_error(client, "{\"id\":16,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:01\"}", 16, "busy");
+    expect_error(client, "{\"id\":39,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:01\",\"addressType\":\"random\"}",
+                 39, "busy");
+    expect_error(client, "{\"id\":40,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:09\",\"addressType\":\"other\"}",
+                 40, "bad_request");
     expect_error(client,
                  "{\"id\":17,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:02\",\"addressType\":\"public\","
                  "\"timeout\":500}",
                  17, "timeout");
-    expect_error(client, "{\"id\":18,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:03\",\"addressType\":\"random\"}",
+    CHECK(g_fake.last_connect_timeout == 500);
+    expect_error(client,
+                 "{\"id\":18,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:03\",\"addressType\":\"random\","
+                 "\"timeout\":99999}",
                  18, "failed");
-    /* 没有 id：仍然恰好一条应答，不带 id */
+    CHECK(g_fake.last_connect_timeout == 30000 && g_fake.last_connect_type == OIH_BLE_ADDR_RANDOM);
+    /* 没有 id、id 不是整数：仍然恰好一条应答，不带 id */
     send_raw(client, "{\"op\":\"scan\"}");
     r = read_frame(client, 5000);
     REQUIRE(r != NULL);
     CHECK(cJSON_GetObjectItemCaseSensitive(r, "id") == NULL);
     CHECK(strcmp(str_of(r, "error"), "bad_request") == 0);
     cJSON_Delete(r);
-
-    /* 连接数上限（所有流合计），再断开 */
-    r = call(client, "{\"id\":19,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:01\",\"addressType\":\"public\"}", 19);
-    CHECK(num_of(r, "conn") == 2);
-    cJSON_Delete(r);
-    expect_error(client, "{\"id\":20,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:01\",\"addressType\":\"public\"}",
-                 20, "busy");
-    send_raw(client, "{\"id\":21,\"op\":\"disconnect\",\"conn\":2}");
-    r = read_frame(client, 5000); /* 断开事件先于应答（平台层在 disconnect 返回之前报告） */
-    REQUIRE(r != NULL);
-    CHECK(strcmp(str_of(r, "event"), "disconnected") == 0);
-    CHECK(num_of(r, "conn") == 2 && num_of(r, "reason") == 0x16);
-    cJSON_Delete(r);
+    send_raw(client, "{\"id\":1.5,\"op\":\"stopScan\"}");
     r = read_frame(client, 5000);
     REQUIRE(r != NULL);
-    CHECK(num_of(r, "id") == 21 && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "ok")));
+    CHECK(cJSON_GetObjectItemCaseSensitive(r, "id") == NULL);
+    CHECK(strcmp(str_of(r, "error"), "bad_request") == 0);
     cJSON_Delete(r);
+    CHECK(g_fake.scanning); /* 那条 stopScan 没有执行 */
+
+    /* 省略 addressType：用最近一次广播里的类型；timeout 小于等于 0 按 10000 */
+    {
+        static const uint8_t adv6[] = { 0x02, 0x01, 0x04 };
+        inject_adv_typed(0x06, OIH_BLE_ADDR_RANDOM, false, adv6, sizeof(adv6));
+    }
+    r = read_frame(client, 5000);
+    REQUIRE(r != NULL);
+    CHECK(strcmp(str_of(r, "addressType"), "random") == 0);
+    cJSON_Delete(r);
+    r = call(client, "{\"id\":19,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:06\",\"timeout\":-5}", 19);
+    CHECK(num_of(r, "conn") == 2);
+    CHECK(g_fake.last_connect_type == OIH_BLE_ADDR_RANDOM && g_fake.last_connect_timeout == 10000);
+    cJSON_Delete(r);
+    /* 连接数上限（所有流合计） */
+    expect_error(client, "{\"id\":20,\"op\":\"connect\",\"address\":\"AA:BB:CC:DD:EE:07\",\"addressType\":\"public\"}",
+                 20, "busy");
+    /* 访问端自己 disconnect：只有应答，不发 disconnected。紧接着的指令的应答必须就是下一帧 */
+    expect_ok(client, "{\"id\":21,\"op\":\"disconnect\",\"conn\":2}", 21);
     expect_error(client, "{\"id\":22,\"op\":\"disconnect\",\"conn\":2}", 22, "not_connected");
 
     /* 对端断开 */

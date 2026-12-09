@@ -42,11 +42,14 @@ static const char *TAG = "ble";
 typedef struct {
     uint16_t value_handle;
     uint16_t cccd; /* 0 表示没有 */
+    uint8_t properties;
 } ble_chr_ref_t;
 
 typedef struct ble_conn {
     int id;          /* 本流里的连接号 */
     uint16_t handle; /* 平台的连接句柄 */
+    uint8_t addr[6];
+    bool by_client;  /* 访问端发了 disconnect：断开时不发 disconnected（§6.6） */
     ble_chr_ref_t *chrs;
     int n_chrs;
     bool discovered;
@@ -333,6 +336,13 @@ static void writer_thread(void *arg)
 
 /* ---------------- 应答 ---------------- */
 
+/* id 必须是整数（§6.6）；JSON 数字在 double 里精确表示的整数都算 */
+static bool id_valid(const cJSON *id)
+{
+    return cJSON_IsNumber(id) && id->valuedouble >= -9007199254740992.0 && id->valuedouble <= 9007199254740992.0 &&
+           id->valuedouble == (double)(long long)id->valuedouble;
+}
+
 static cJSON *reply_new(const cJSON *id, bool ok)
 {
     cJSON *o = cJSON_CreateObject();
@@ -340,8 +350,8 @@ static cJSON *reply_new(const cJSON *id, bool ok)
     if (!o) {
         return NULL;
     }
-    /* id 缺失或不是数字时不带 id：访问端没法对应，但每条指令仍然恰好一条应答 */
-    if (cJSON_IsNumber(id)) {
+    /* id 缺失或不是整数时应答不带 id（§6.6）：访问端只记录，但每条指令仍然恰好一条应答 */
+    if (id_valid(id)) {
         cJSON_AddNumberToObject(o, "id", id->valuedouble);
     }
     cJSON_AddBoolToObject(o, "ok", ok);
@@ -402,13 +412,17 @@ static void reply_pal_err(ble_client_t *c, const cJSON *id, int rc, const oih_bl
     case OIH_BLE_ATT:
         reply_err(c, id, "gatt", msg ? msg : "ATT error", e->att);
         break;
+    case OIH_BLE_INVALID:
+        reply_err(c, id, "bad_request", msg ? msg : "invalid request", -1);
+        break;
     default:
         reply_err(c, id, "failed", msg ? msg : "failed", -1);
         break;
     }
 }
 
-/* ---------------- 字段 ---------------- */
+/* ---------------- 字段 ----------------
+ * §6.6：值类型不对的字段按字段缺失处理。有缺省值的字段取缺省值，必填的字段回 bad_request。 */
 
 /* 整数字段：缺失、不是整数或越界返回 false */
 static bool field_int(const cJSON *j, const char *key, double min, double max, long *out)
@@ -424,20 +438,12 @@ static bool field_int(const cJSON *j, const char *key, double min, double max, l
     return true;
 }
 
-/* 布尔字段：缺失时取 def；在但不是布尔返回 false */
-static bool field_bool(const cJSON *j, const char *key, bool def, bool *out)
+/* 有缺省值的布尔字段：缺失或不是布尔时取 def */
+static bool field_bool(const cJSON *j, const char *key, bool def)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, key);
 
-    if (!v) {
-        *out = def;
-        return true;
-    }
-    if (!cJSON_IsBool(v)) {
-        return false;
-    }
-    *out = cJSON_IsTrue(v) != 0;
-    return true;
+    return cJSON_IsBool(v) ? cJSON_IsTrue(v) != 0 : def;
 }
 
 /* ---------------- 连接 ---------------- */
@@ -479,7 +485,7 @@ static bool lookup_conn(ble_client_t *c, const cJSON *j, const cJSON *id, long *
 {
     ble_conn_t *k;
 
-    if (!field_int(j, "conn", 0, 2147483647.0, conn_id)) {
+    if (!field_int(j, "conn", -2147483648.0, 2147483647.0, conn_id)) {
         reply_err(c, id, "bad_request", "conn must be an integer", -1);
         return false;
     }
@@ -550,6 +556,26 @@ static ble_adv_entry_t *cache_take_locked(oih_ble_hub_t *hub, const uint8_t addr
     oldest->adv_len = 0xff;
     oldest->seen_ms = now;
     return oldest;
+}
+
+/* connect 省略 addressType 时用：最近一次见到这个地址时的类型。没见过返回 false（*type 不变） */
+static bool cache_type_locked(oih_ble_hub_t *hub, const uint8_t addr[6], uint8_t *type)
+{
+    const ble_adv_entry_t *best = NULL;
+    uint32_t now = (uint32_t)oih_pal_now_ms();
+    int i;
+
+    for (i = 0; i < OIH_BLE_ADV_CACHE; i++) {
+        const ble_adv_entry_t *e = &hub->cache[i];
+        if (e->used && memcmp(e->addr, addr, 6) == 0 &&
+            (!best || (uint32_t)(now - e->seen_ms) < (uint32_t)(now - best->seen_ms))) {
+            best = e;
+        }
+    }
+    if (best) {
+        *type = best->type;
+    }
+    return best != NULL;
 }
 
 static uint8_t *format_adv(const ble_adv_entry_t *e, int8_t rssi, bool connectable, const uint8_t *data,
@@ -730,7 +756,10 @@ static void on_disconnected(uint16_t handle, int reason, void *user)
     k = owner_locked(hub, handle, &c);
     if (k) {
         OIH_LOGI(TAG, "连接 %d 断开（原因 0x%02x）", k->id, (unsigned)reason);
-        push_disconnected_locked(c, k->id, reason);
+        /* 访问端自己 disconnect 的连接只有那条应答，不发 disconnected（§6.6） */
+        if (!k->by_client) {
+            push_disconnected_locked(c, k->id, reason);
+        }
         conn_remove_locked(c, k);
         oih_mutex_unlock(hub->mx);
         return;
@@ -778,12 +807,11 @@ static void cmd_scan(ble_client_t *c, const cJSON *j, const cJSON *id, bool star
     int old, rc;
 
     memset(&e, 0, sizeof(e));
-    if (start && !field_bool(j, "active", false, &active)) {
-        reply_err(c, id, "bad_request", "active must be a boolean", -1);
-        return;
+    if (start) {
+        active = field_bool(j, "active", false);
     }
     if (active && !c->hub->info.active_scan) {
-        reply_err(c, id, "failed", "active scanning is not supported by this gateway", -1);
+        reply_err(c, id, "bad_request", "active scanning is not supported by this gateway", -1);
         return;
     }
     oih_mutex_lock(c->hub->mx);
@@ -809,11 +837,12 @@ static void cmd_connect(ble_client_t *c, const cJSON *j, const cJSON *id)
     const cJSON *addr_j = cJSON_GetObjectItemCaseSensitive(j, "address");
     const cJSON *type_j = cJSON_GetObjectItemCaseSensitive(j, "addressType");
     const cJSON *timeout_j = cJSON_GetObjectItemCaseSensitive(j, "timeout");
-    uint8_t addr[6], type;
-    long timeout = BLE_CONNECT_DEFAULT_MS;
+    uint8_t addr[6], type = OIH_BLE_ADDR_PUBLIC;
+    int timeout = BLE_CONNECT_DEFAULT_MS;
     uint16_t handle = 0, mtu = 23;
     oih_ble_err_t e;
     ble_conn_t *k = NULL;
+    const char *busy = NULL;
     bool dead = false;
     cJSON *o;
     int rc, conn_id = 0;
@@ -827,22 +856,40 @@ static void cmd_connect(ble_client_t *c, const cJSON *j, const cJSON *id)
         type = OIH_BLE_ADDR_PUBLIC;
     } else if (cJSON_IsString(type_j) && strcmp(type_j->valuestring, "random") == 0) {
         type = OIH_BLE_ADDR_RANDOM;
-    } else {
+    } else if (cJSON_IsString(type_j)) {
         reply_err(c, id, "bad_request", "addressType must be public or random", -1);
         return;
+    } else {
+        /* 省略（或类型不对，按省略处理）：用最近一次广播里这个地址的类型，没见过就按公共地址 */
+        oih_mutex_lock(hub->mx);
+        cache_type_locked(hub, addr, &type);
+        oih_mutex_unlock(hub->mx);
     }
-    if (timeout_j && !field_int(j, "timeout", 1, 2147483647.0, &timeout)) {
-        reply_err(c, id, "bad_request", "timeout must be a positive integer (ms)", -1);
-        return;
-    }
-    if (timeout > BLE_CONNECT_MAX_MS) {
-        timeout = BLE_CONNECT_MAX_MS;
+    /* 小于等于 0、省略或类型不对按 10000，大于 30000 按 30000 */
+    if (cJSON_IsNumber(timeout_j) && timeout_j->valuedouble >= 1.0) {
+        timeout = timeout_j->valuedouble > BLE_CONNECT_MAX_MS ? BLE_CONNECT_MAX_MS : (int)timeout_j->valuedouble;
     }
 
     oih_mutex_lock(hub->mx);
     if (hub->n_conns >= hub->info.max_connections) {
+        busy = "all connections of this gateway are in use";
+    } else {
+        /* 同一地址已经连着：这条流再连回 busy；别的流连着时 NimBLE 不能再连一次，也回 busy（不共用连接） */
+        ble_client_t *other;
+        for (other = hub->clients; other && !busy; other = other->next) {
+            ble_conn_t *x;
+            for (x = other->conns; x; x = x->next) {
+                if (memcmp(x->addr, addr, 6) == 0) {
+                    busy = other == c ? "this stream is already connected to that address"
+                                      : "another stream is connected to that address";
+                    break;
+                }
+            }
+        }
+    }
+    if (busy) {
         oih_mutex_unlock(hub->mx);
-        reply_err(c, id, "busy", "all connections of this gateway are in use", -1);
+        reply_err(c, id, "busy", busy, -1);
         return;
     }
     hub->n_conns++; /* 先占一个名额，免得几条流同时连接时超出 */
@@ -851,7 +898,7 @@ static void cmd_connect(ble_client_t *c, const cJSON *j, const cJSON *id)
     }
     oih_mutex_unlock(hub->mx);
 
-    rc = oih_ble_connect(addr, type, (int)timeout, &handle, &mtu, &e);
+    rc = oih_ble_connect(addr, type, timeout, &handle, &mtu, &e);
 
     oih_mutex_lock(hub->mx);
     hub->connecting--;
@@ -864,6 +911,7 @@ static void cmd_connect(ble_client_t *c, const cJSON *j, const cJSON *id)
         if (k) {
             k->id = ++c->next_conn_id;
             k->handle = handle;
+            memcpy(k->addr, addr, 6);
             k->next = c->conns;
             c->conns = k;
             conn_id = k->id;
@@ -896,24 +944,31 @@ static void cmd_connect(ble_client_t *c, const cJSON *j, const cJSON *id)
     reply_send(c, id, o);
 }
 
-/* 断开 conn_id 并等平台层报告断开（disconnected 事件由回调发出）。连接已经不在也算成功 */
+/* 网关这一侧断开 conn_id（访问端的 disconnect，或流关闭时的清理），等平台层报告断开。
+ * 这样断开的连接不发 disconnected（§6.6）。连接已经不在也算成功 */
 static int disconnect_conn(ble_client_t *c, long conn_id, uint16_t handle, oih_ble_err_t *e)
 {
     ble_conn_t *k;
-    int rc = oih_ble_disconnect(handle, e);
+    int rc;
 
-    if (rc != OIH_BLE_OK && rc != OIH_BLE_NOT_CONNECTED) {
-        return rc;
+    oih_mutex_lock(c->hub->mx);
+    k = conn_find_locked(c, conn_id);
+    if (k) {
+        k->by_client = true;
     }
-    /* 平台层说已经断了，回调却没来（或者来之前连接已经不在平台层手里）：这里补上 */
+    oih_mutex_unlock(c->hub->mx);
+    rc = oih_ble_disconnect(handle, e);
     oih_mutex_lock(c->hub->mx);
     k = conn_find_locked(c, conn_id);
     if (k && k->handle == handle) {
-        push_disconnected_locked(c, k->id, 0);
-        conn_remove_locked(c, k);
+        if (rc == OIH_BLE_OK || rc == OIH_BLE_NOT_CONNECTED) {
+            conn_remove_locked(c, k); /* 平台层说已经断了，回调却没来：这里收尾 */
+        } else {
+            k->by_client = false; /* 没断开：以后对端断开时照常报告 */
+        }
     }
     oih_mutex_unlock(c->hub->mx);
-    return OIH_BLE_OK;
+    return rc == OIH_BLE_NOT_CONNECTED ? OIH_BLE_OK : rc;
 }
 
 static void cmd_disconnect(ble_client_t *c, const cJSON *j, const cJSON *id)
@@ -1044,6 +1099,7 @@ static int discover(uint16_t handle, cJSON **services_out, ble_chr_ref_t **refs,
             }
             list[n_list].value_handle = chrs[k].value_handle;
             list[n_list].cccd = cccd;
+            list[n_list].properties = chrs[k].properties;
             n_list++;
             if (chr_arr) {
                 cJSON *chr = cJSON_CreateObject(), *props, *dsc_arr;
@@ -1157,16 +1213,35 @@ static void cmd_services(ble_client_t *c, const cJSON *j, const cJSON *id)
 
 /* ---------------- read / write / subscribe ---------------- */
 
-static bool field_handle(ble_client_t *c, const cJSON *j, const cJSON *id, uint16_t *out)
+/* handle 不是整数（或缺失）回 bad_request。是整数却不可能是 ATT 句柄（不在 1..65535）时：read / write 按
+ * 网关不知道的句柄回 gatt、att 1（Invalid Handle）；subscribe 按不是特征值回 bad_request（§6.6）。
+ * 范围内的句柄原样交给设备，设备没有这个句柄时它自己回 Invalid Handle */
+static bool field_handle(ble_client_t *c, const cJSON *j, const cJSON *id, bool subscribe, uint16_t *out)
 {
-    long h;
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(j, "handle");
+    double d;
 
-    if (!field_int(j, "handle", 1, 65535, &h)) {
-        reply_err(c, id, "bad_request", "handle must be an integer in 1..65535", -1);
+    if (!cJSON_IsNumber(v)) {
+        reply_err(c, id, "bad_request", "handle must be an integer", -1);
         return false;
     }
-    *out = (uint16_t)h;
-    return true;
+    d = v->valuedouble;
+    if (d >= 1.0 && d <= 65535.0) {
+        if (d != (double)(long)d) {
+            reply_err(c, id, "bad_request", "handle must be an integer", -1);
+            return false;
+        }
+        *out = (uint16_t)d;
+        return true;
+    }
+    if (d > -9.0e15 && d < 9.0e15 && d != (double)(long long)d) {
+        reply_err(c, id, "bad_request", "handle must be an integer", -1);
+    } else if (subscribe) {
+        reply_err(c, id, "bad_request", "handle is not a characteristic value", -1);
+    } else {
+        reply_err(c, id, "gatt", "unknown handle", 1);
+    }
+    return false;
 }
 
 static void cmd_read(ble_client_t *c, const cJSON *j, const cJSON *id)
@@ -1181,7 +1256,7 @@ static void cmd_read(ble_client_t *c, const cJSON *j, const cJSON *id)
     int rc;
 
     memset(&e, 0, sizeof(e));
-    if (!lookup_conn(c, j, id, &conn_id, &handle) || !field_handle(c, j, id, &attr)) {
+    if (!lookup_conn(c, j, id, &conn_id, &handle) || !field_handle(c, j, id, false, &attr)) {
         return;
     }
     rc = oih_ble_read(handle, attr, buf, sizeof(buf), &len, &e);
@@ -1211,17 +1286,15 @@ static void cmd_write(ble_client_t *c, const cJSON *j, const cJSON *id)
     int n, rc;
 
     memset(&e, 0, sizeof(e));
-    if (!lookup_conn(c, j, id, &conn_id, &handle) || !field_handle(c, j, id, &attr)) {
+    if (!lookup_conn(c, j, id, &conn_id, &handle) || !field_handle(c, j, id, false, &attr)) {
         return;
     }
     if (!cJSON_IsString(value_j) || (n = hex_decode(value_j->valuestring, buf, sizeof(buf))) < 0) {
         reply_err(c, id, "bad_request", "value must be a hex string of at most 512 bytes", -1);
         return;
     }
-    if (!field_bool(j, "response", true, &response)) {
-        reply_err(c, id, "bad_request", "response must be a boolean", -1);
-        return;
-    }
+    response = field_bool(j, "response", true);
+    /* response:false 超过 MTU - 3 时平台层回 OIH_BLE_INVALID（它知道此刻的 MTU），即 bad_request */
     rc = oih_ble_write(handle, attr, buf, (size_t)n, response, &e);
     if (rc != OIH_BLE_OK) {
         reply_pal_err(c, id, rc, &e);
@@ -1234,25 +1307,22 @@ static void cmd_subscribe(ble_client_t *c, const cJSON *j, const cJSON *id)
 {
     const cJSON *enable_j = cJSON_GetObjectItemCaseSensitive(j, "enable");
     oih_ble_err_t e;
-    uint16_t handle, attr, cccd = 0;
-    bool indicate, discovered = false, found = false;
-    uint8_t value[2];
+    uint16_t handle, attr, cccd = 0, cfg = 0;
+    bool indicate, can_notify, can_indicate, discovered = false, found = false;
+    uint8_t value[2], props = 0;
     long conn_id;
     ble_conn_t *k;
     int i, rc;
 
     memset(&e, 0, sizeof(e));
-    if (!lookup_conn(c, j, id, &conn_id, &handle) || !field_handle(c, j, id, &attr)) {
+    if (!lookup_conn(c, j, id, &conn_id, &handle) || !field_handle(c, j, id, true, &attr)) {
         return;
     }
     if (!cJSON_IsBool(enable_j)) {
         reply_err(c, id, "bad_request", "enable must be a boolean", -1);
         return;
     }
-    if (!field_bool(j, "indicate", false, &indicate)) {
-        reply_err(c, id, "bad_request", "indicate must be a boolean", -1);
-        return;
-    }
+    indicate = field_bool(j, "indicate", false);
     oih_mutex_lock(c->hub->mx);
     k = conn_find_locked(c, conn_id);
     discovered = k && k->discovered;
@@ -1274,6 +1344,7 @@ static void cmd_subscribe(ble_client_t *c, const cJSON *j, const cJSON *id)
         if (k->chrs[i].value_handle == attr) {
             found = true;
             cccd = k->chrs[i].cccd;
+            props = k->chrs[i].properties;
             break;
         }
     }
@@ -1286,11 +1357,21 @@ static void cmd_subscribe(ble_client_t *c, const cJSON *j, const cJSON *id)
         reply_err(c, id, "bad_request", "handle is not a characteristic value", -1);
         return;
     }
+    can_notify = (props & 0x10) != 0;
+    can_indicate = (props & 0x20) != 0;
+    if (!can_notify && !can_indicate) {
+        reply_err(c, id, "failed", "the characteristic supports neither notify nor indicate", -1);
+        return;
+    }
     if (cccd == 0) {
         reply_err(c, id, "failed", "the characteristic has no client characteristic configuration descriptor", -1);
         return;
     }
-    oih_put_le16(value, (uint16_t)(!cJSON_IsTrue(enable_j) ? 0x0000 : indicate ? 0x0002 : 0x0001));
+    /* indicate 只是偏好：两种都支持时按它选，只支持一种时就用那一种（§6.6） */
+    if (cJSON_IsTrue(enable_j)) {
+        cfg = (indicate && can_indicate) || !can_notify ? 0x0002 : 0x0001;
+    }
+    oih_put_le16(value, cfg);
     rc = oih_ble_write(handle, cccd, value, sizeof(value), true, &e);
     if (rc != OIH_BLE_OK) {
         reply_pal_err(c, id, rc, &e);
@@ -1307,7 +1388,7 @@ static void handle_command(ble_client_t *c, const cJSON *j)
     const cJSON *op_j = cJSON_GetObjectItemCaseSensitive(j, "op");
     const char *op = cJSON_IsString(op_j) ? op_j->valuestring : "";
 
-    if (!cJSON_IsNumber(id)) {
+    if (!id_valid(id)) {
         reply_err(c, id, "bad_request", "id must be an integer", -1);
     } else if (strcmp(op, "scan") == 0) {
         cmd_scan(c, j, id, true);
@@ -1427,6 +1508,7 @@ void oih_ble_add_capability(oih_ble_hub_t *hub, cJSON *cap)
 {
     cJSON_AddNumberToObject(cap, "connections", hub ? hub->info.max_connections : 0);
     cJSON_AddBoolToObject(cap, "active", hub && hub->info.active_scan);
+    cJSON_AddBoolToObject(cap, "raw", hub && hub->info.raw);
 }
 
 static bool config_ok(const char *config, const char **why)

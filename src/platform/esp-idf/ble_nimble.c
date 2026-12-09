@@ -775,12 +775,12 @@ int oih_ble_write(uint16_t conn, uint16_t handle, const uint8_t *value, size_t l
     }
     if (len > VALUE_MAX) {
         set_msg(e, "value longer than %d bytes", VALUE_MAX);
-        return OIH_BLE_FAILED;
+        return OIH_BLE_INVALID;
     }
     if (!response) {
         if (len > (size_t)(mtu - 3)) {
             set_msg(e, "write without response is limited to MTU - 3 = %d bytes", mtu - 3);
-            return OIH_BLE_FAILED;
+            return OIH_BLE_INVALID;
         }
         return map_rc(ble_gattc_write_no_rsp_flat(conn, handle, value, (uint16_t)len), e);
     }
@@ -874,6 +874,7 @@ int oih_ble_open(const oih_ble_handlers_t *h, oih_ble_info_t *info, char *err, s
     }
     info->max_connections = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
     info->active_scan = true;
+    info->raw = true; /* NimBLE 报上来的就是 HCI 广播报告里的原始字节 */
     ESP_LOGI(TAG, "NimBLE 就绪：最多 %d 个连接，扫描间隔 %d ms、窗口 %d ms", CONFIG_BT_NIMBLE_MAX_CONNECTIONS,
              CONFIG_OIH_BLE_SCAN_INTERVAL_MS, CONFIG_OIH_BLE_SCAN_WINDOW_MS);
     return OIH_OK;

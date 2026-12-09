@@ -305,7 +305,7 @@ static void serial_list_add(const oih_serial_port_t *p, void *user)
     cJSON_AddItemToArray((cJSON *)user, o);
 }
 
-/* Config 忽略（目前没有定义字段） */
+/* Config 忽略（§6.7）。失败时 Code 1，Msg 写原因（Result 也是这句） */
 static void svc_serial_list(oih_gateway_t *gw, oih_stream_t *io)
 {
     cJSON *root = cJSON_CreateObject();
@@ -315,13 +315,14 @@ static void svc_serial_list(oih_gateway_t *gw, oih_stream_t *io)
 
     if (!ports) {
         cJSON_Delete(root);
-        svc_reply(gw, io, "serialList", 1, "Failed", "out of memory");
+        svc_reply(gw, io, "serialList", 1, "out of memory", "out of memory");
         return;
     }
     n = oih_serial_list(serial_list_add, ports);
     if (n < 0) {
         cJSON_Delete(root);
-        svc_reply(gw, io, "serialList", 1, "Failed", "cannot list serial ports on this platform");
+        svc_reply(gw, io, "serialList", 1, "cannot list serial ports on this platform",
+                  "cannot list serial ports on this platform");
         return;
     }
     OIH_LOGI(TAG, "serialList: %d 个串口", cJSON_GetArraySize(ports));
@@ -331,7 +332,7 @@ static void svc_serial_list(oih_gateway_t *gw, oih_stream_t *io)
         svc_reply(gw, io, "serialList", 0, "Success", text);
         free(text);
     } else {
-        svc_reply(gw, io, "serialList", 1, "Failed", "out of memory");
+        svc_reply(gw, io, "serialList", 1, "out of memory", "out of memory");
     }
 }
 

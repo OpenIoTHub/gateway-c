@@ -104,7 +104,7 @@ CMake 打开某项时定义这些宏：`OIH_ENABLE_GRPC`、`OIH_ENABLE_MDNS_RESP
 | `matter` | 发现局域网里的 Matter 设备（PROTOCOL §6.5）。浏览 `_matterc._udp` 与 `_matter._tcp`，实例名和 TXT 用原文。固件裁掉 mDNS 浏览器时不提供 |
 | `files` | **不提供**。gateway-c 面向路由器与单片机，裁掉了共享目录；`NewService{files}` 回 `Unknown service type` |
 | `datagram` | 按报文收发 UDP（PROTOCOL §6.4）。每个地址族一个套接字；IPv6 链路本地地址按收到过的网卡发送，否则在每块有链路本地地址的网卡上各发一份 |
-| `ble` | 蓝牙扫描与 GATT（PROTOCOL §6.6），参数 `connections`、`active`。只有平台层实现了蓝牙接口、并且控制器打开成功时才列出：目前只有 ESP-IDF 固件（NimBLE，Kconfig 的 `OIH_BLE`，见 [esp-idf/README.md](esp-idf/README.md)）。桌面版（POSIX、Windows）不提供 |
+| `ble` | 蓝牙扫描与 GATT（PROTOCOL §6.6），参数 `connections`、`active`、`raw`（NimBLE 给的是原始广播字节，为 `true`）。只有平台层实现了蓝牙接口、并且控制器打开成功时才列出：目前只有 ESP-IDF 固件（NimBLE，Kconfig 的 `OIH_BLE`，见 [esp-idf/README.md](esp-idf/README.md)）。桌面版（POSIX、Windows）不提供 |
 
 本机（darwin arm64，OpenSSL + libssh2）的默认清单是
 `stcp udp ws ssh serial mdns portscan sysstatus ipv6 multicast p2p desktop datagram matter`，启动日志里有一行「提供的能力」。

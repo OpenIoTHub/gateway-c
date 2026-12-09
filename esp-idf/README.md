@@ -79,7 +79,7 @@ QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention
 
 - **开关**：Kconfig 的 `OIH_BLE`（Component config → OpenIoTHub gateway → Features），依赖 NimBLE 的中心与观察者角色，缺省打开。`sdkconfig.defaults.ble` 打开 NimBLE 与这两个角色，所以 esp32s3、esp32c3、esp32c6、esp32c5 的发布构建带 `ble`；初代 esp32 缺省不带蓝牙（见下面的内存）。运行期不想提供可以把 `ble` 写进 `OIH_DISABLED_CAPABILITIES`（这时不初始化 NimBLE，但控制器内存也不还，要还就关掉 `OIH_BLE`）。
 - **与蓝牙配网共存**：配网期间不提供 `ble`。配网模式不启动网关核心，收下凭据就重启；正常联网时才由网关在创建时初始化 NimBLE（中心 + 观察者），这时不注册配网的 GATT 服务，也不广播。两者用同一份 NimBLE 配置，同一次开机里只有一方，不需要共用主机、也不会抢连接。要重新配网仍是按键或管理页，重启进入配网模式。
-- **能力参数**：`connections` 取 `BT_NIMBLE_MAX_CONNECTIONS`（`sdkconfig.defaults.ble` 设为 3，与 ESPHome 蓝牙代理的缺省相同）；`active` 为 `true`。
+- **能力参数**：`connections` 取 `BT_NIMBLE_MAX_CONNECTIONS`（`sdkconfig.defaults.ble` 设为 3，与 ESPHome 蓝牙代理的缺省相同）；`active` 为 `true`；`raw` 为 `true`（`data` 是 HCI 广播报告里的原始字节）。同一地址只能有一条连接：任何一条流已经连着它时再 `connect` 回 `busy`（NimBLE 不能对同一设备连两次，不共用连接）。
 - **扫描**：间隔 320 ms、窗口 30 ms（`OIH_BLE_SCAN_INTERVAL_MS` / `OIH_BLE_SCAN_WINDOW_MS`，约 10% 的射频时间给蓝牙）。有一条流要主动扫描就主动扫描，被动扫描的流也会收到扫描应答；都停了才停。控制器不去重（RSSI 要更新），核心把同一地址、内容相同的广播 1 秒内只转发一次，单独报上来的扫描应答并进同一地址最近的广播。NimBLE 在扫描中不能发起连接：连接期间暂停扫描，连完恢复。
 - **Wi-Fi**：打开 `OIH_BLE` 时 Wi-Fi 用 `WIFI_PS_MIN_MODEM`，`OIH_APP_WIFI_PS_NONE` 不可选。这是 ESP-IDF 对 Wi-Fi 与蓝牙共存的要求，代价是转发延迟比关掉休眠时高一些。
 - **每条 ble 流**两个线程（处理指令 + 往流里写），栈都是 `OIH_HANDLER_STACK`（缺省各 8 KiB）。GATT 操作是阻塞的，一条流里的指令按顺序执行。发送队列里的广播超过 `OIH_BLE_ADV_QUEUE_MAX`（4 KiB）时丢新来的广播；应答、notify、disconnected 不丢，积压到 `OIH_BLE_QUEUE_MAX`（16 KiB）就关流。

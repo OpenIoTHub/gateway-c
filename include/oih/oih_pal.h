@@ -234,6 +234,7 @@ int oih_serial_list(oih_serial_port_fn fn, void *user);
 #define OIH_BLE_BUSY          (-3) /* 控制器正忙、连接数已满 */
 #define OIH_BLE_NOT_CONNECTED (-4) /* 连接不存在或已断开 */
 #define OIH_BLE_ATT           (-5) /* 对端回了 ATT 错误，错误码在 oih_ble_err_t 的 att */
+#define OIH_BLE_INVALID       (-6) /* 请求本身不合法（例如超过 MTU - 3 的 Write Command），核心回 bad_request */
 
 typedef struct {
     int att;          /* OIH_BLE_ATT 时的 ATT 错误码 */
@@ -263,6 +264,7 @@ typedef struct {
 typedef struct {
     int max_connections; /* 同时能保持的 GATT 连接数；0 表示只能扫描 */
     bool active_scan;    /* 支持主动扫描 */
+    bool raw;            /* adv 回调的 data 是空中收到的原始字节（能力参数 raw，§6.6） */
 } oih_ble_info_t;
 
 /* UUID 一律展开成 128 位（16 / 32 位的按蓝牙基础 UUID 展开），按书写顺序存放：
@@ -312,7 +314,7 @@ int oih_ble_discover_descriptors(uint16_t conn, uint16_t value_handle, uint16_t 
 /* 读完整的属性值（长属性分次读），最多 cap 字节，*len 是读到的长度。 */
 int oih_ble_read(uint16_t conn, uint16_t handle, uint8_t *buf, size_t cap, size_t *len, oih_ble_err_t *e);
 /* 写属性值。response 为 true 时等对端确认（超过 MTU - 3 时用长写）；为 false 时用 Write Command，
- * 不能超过 MTU - 3。 */
+ * 超过此刻的 MTU - 3 时返回 OIH_BLE_INVALID。超过 512 字节同样返回 OIH_BLE_INVALID。 */
 int oih_ble_write(uint16_t conn, uint16_t handle, const uint8_t *value, size_t len, bool response, oih_ble_err_t *e);
 
 /* ---------------- 网络接口（可选：仅 mDNS 响应器 oih_mdns_responder.c 使用） ---------------- */
