@@ -54,6 +54,7 @@ set(OIH_CORE_SOURCES
     src/core/oih_access_log.c
     src/core/oih_datagram.c
     src/core/oih_matter.c
+    src/core/oih_ble.c        # 扩展能力 ble：只在平台实现了蓝牙接口（OIH_ENABLE_BLE）时有内容，桌面平台编译为空
     src/core/oih_ws.c
     src/core/oih_mdns.c
     src/core/oih_rs.c

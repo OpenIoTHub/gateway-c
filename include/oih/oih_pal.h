@@ -212,6 +212,109 @@ typedef void (*oih_serial_port_fn)(const oih_serial_port_t *port, void *user);
  * 返回找到的个数（可以是 0）；平台列不出来时返回 OIH_ERR。每个平台都要实现。 */
 int oih_serial_list(oih_serial_port_fn fn, void *user);
 
+/* ---------------- 蓝牙低功耗（可选：扩展能力 ble，PROTOCOL §6.6） ---------------- */
+/* 只有构建时定义了 OIH_ENABLE_BLE=1 核心才会调用本节的函数（oih_ble.c），否则不提供 ble 能力。
+ * POSIX 与 Windows 平台不实现（Linux 的 BlueZ 由其他网关实现提供）。
+ *
+ * 核心只用到这几样：扫描、连接 / 断开、三种发现、读、写。帧、连接号、服务树、找 CCCD 订阅、
+ * 广播的合并与去重、多条流共用控制器都在核心里。
+ *
+ * 线程：除 oih_ble_open / oih_ble_close 以外的函数都阻塞到操作结束，由核心在各条 ble 流的处理线程里调用，
+ * 不同的流可能同时调用（同一时刻只能建立一条连接的平台在内部排队；扫描中不能发起连接的平台自己暂停、
+ * 连完再恢复扫描）。阻塞中的调用不会被别的线程打断，所以每个操作都必须能自己结束（协议栈的超时、连接断开）。
+ * 事件回调在平台的蓝牙线程里调用：必须很快返回，回调里不得调用本节的函数。 */
+
+#define OIH_BLE_ADDR_PUBLIC 0
+#define OIH_BLE_ADDR_RANDOM 1
+
+/* 操作的结果 */
+#define OIH_BLE_OK            0
+#define OIH_BLE_FAILED        (-1)
+#define OIH_BLE_TIMEOUT       (-2)
+#define OIH_BLE_BUSY          (-3) /* 控制器正忙、连接数已满 */
+#define OIH_BLE_NOT_CONNECTED (-4) /* 连接不存在或已断开 */
+#define OIH_BLE_ATT           (-5) /* 对端回了 ATT 错误，错误码在 oih_ble_err_t 的 att */
+
+typedef struct {
+    int att;          /* OIH_BLE_ATT 时的 ATT 错误码 */
+    char message[96]; /* 给人看的原因（可以为空串） */
+} oih_ble_err_t;
+
+/* 一条广播报告。扫描应答单独报上来时 scan_rsp 为 true（核心把它并进这个地址最近的广播） */
+typedef struct {
+    uint8_t addr[6];   /* 书写顺序：addr[0] 是 "AA:BB:CC:DD:EE:FF" 里的 AA */
+    uint8_t addr_type; /* OIH_BLE_ADDR_*（解析过的身份地址按它的类型报） */
+    int8_t rssi;
+    bool connectable;
+    bool scan_rsp;
+    const uint8_t *data; /* 只在回调期间有效 */
+    size_t len;
+} oih_ble_adv_t;
+
+typedef struct {
+    void (*adv)(const oih_ble_adv_t *adv, void *user);
+    /* 通知与指示（指示的确认由平台回）。value 只在回调期间有效 */
+    void (*notify)(uint16_t conn, uint16_t handle, const uint8_t *value, size_t len, void *user);
+    /* 连接断开：对端断开、链路丢失，或 oih_ble_disconnect。reason 是 HCI 断开原因，不知道时为 0 */
+    void (*disconnected)(uint16_t conn, int reason, void *user);
+    void *user;
+} oih_ble_handlers_t;
+
+typedef struct {
+    int max_connections; /* 同时能保持的 GATT 连接数；0 表示只能扫描 */
+    bool active_scan;    /* 支持主动扫描 */
+} oih_ble_info_t;
+
+/* UUID 一律展开成 128 位（16 / 32 位的按蓝牙基础 UUID 展开），按书写顺序存放：
+ * uuid[0] 是 "0000180f-0000-1000-8000-00805f9b34fb" 的第一个字节 0x00 */
+typedef struct {
+    uint16_t start, end;
+    uint8_t uuid[16];
+} oih_ble_service_t;
+
+typedef struct {
+    uint16_t decl_handle;  /* 特征声明 */
+    uint16_t value_handle; /* 特征值 */
+    uint8_t properties;    /* 特征声明里的属性位 */
+    uint8_t uuid[16];
+} oih_ble_chr_t;
+
+typedef struct {
+    uint16_t handle;
+    uint8_t uuid[16];
+} oih_ble_dsc_t;
+
+/* 打开控制器并登记事件回调（h 被复制；回调一直有效到 oih_ble_close）。成功时填好 info 返回 OIH_OK；
+ * 没有可用的控制器返回 OIH_ERR，原因写入 err。 */
+int oih_ble_open(const oih_ble_handlers_t *h, oih_ble_info_t *info, char *err, size_t errcap);
+/* 停止扫描、断开全部连接、释放控制器；返回之后不再调用回调。 */
+void oih_ble_close(void);
+/* 此刻能不能用（控制器被关掉、协议栈正在复位时为 false，原因写入 err）。 */
+bool oih_ble_ready(char *err, size_t errcap);
+/* enable 为 true 时开始扫描（已经在扫描就改成新的方式），为 false 时停止。广播经 adv 回调报上来，
+ * 平台不做去重（重复的广播也要报，RSSI 会变）。 */
+int oih_ble_scan(bool enable, bool active, oih_ble_err_t *e);
+/* 建立连接并交换 MTU。timeout_ms 内连不上返回 OIH_BLE_TIMEOUT。成功时 *conn 是平台的连接句柄，
+ * *mtu 是协商后的 ATT MTU（交换失败时为 23）。 */
+int oih_ble_connect(const uint8_t addr[6], uint8_t addr_type, int timeout_ms, uint16_t *conn, uint16_t *mtu,
+                    oih_ble_err_t *e);
+/* 断开并等到断开完成；断开照常经 disconnected 回调报告（在本函数返回之前）。
+ * 连接已经不在时返回 OIH_BLE_NOT_CONNECTED。 */
+int oih_ble_disconnect(uint16_t conn, oih_ble_err_t *e);
+/* 发现：结果写进 out（至多 max 项，按句柄从小到大），*n 是找到的总数（可能大于 max，多出的丢弃）。
+ * 什么都没找到时返回 OIH_BLE_OK、*n 为 0。 */
+int oih_ble_discover_services(uint16_t conn, oih_ble_service_t *out, int max, int *n, oih_ble_err_t *e);
+int oih_ble_discover_characteristics(uint16_t conn, uint16_t start, uint16_t end, oih_ble_chr_t *out, int max, int *n,
+                                     oih_ble_err_t *e);
+/* 特征值句柄 value_handle 之后、到 end 为止（含）的描述符 */
+int oih_ble_discover_descriptors(uint16_t conn, uint16_t value_handle, uint16_t end, oih_ble_dsc_t *out, int max,
+                                 int *n, oih_ble_err_t *e);
+/* 读完整的属性值（长属性分次读），最多 cap 字节，*len 是读到的长度。 */
+int oih_ble_read(uint16_t conn, uint16_t handle, uint8_t *buf, size_t cap, size_t *len, oih_ble_err_t *e);
+/* 写属性值。response 为 true 时等对端确认（超过 MTU - 3 时用长写）；为 false 时用 Write Command，
+ * 不能超过 MTU - 3。 */
+int oih_ble_write(uint16_t conn, uint16_t handle, const uint8_t *value, size_t len, bool response, oih_ble_err_t *e);
+
 /* ---------------- 网络接口（可选：仅 mDNS 响应器 oih_mdns_responder.c 使用） ---------------- */
 /* 不编译 mDNS 响应器（OIH_ENABLE_MDNS_RESPONDER 未定义为 1）的平台不需要实现本节的函数。 */
 

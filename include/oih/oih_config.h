@@ -142,6 +142,33 @@
 #define OIH_ACCESS_LOG_ERROR_MAX 128
 #endif
 
+/* ---- 扩展能力 ble（OIH_ENABLE_BLE，PROTOCOL §6.6） ---- */
+/* 每条 ble 流的发送队列里，可以丢弃的广播最多积压这么多字节，再来的广播丢掉。  ESP32 建议 4096 */
+#ifndef OIH_BLE_ADV_QUEUE_MAX
+#define OIH_BLE_ADV_QUEUE_MAX (16 * 1024)
+#endif
+/* 应答、notify、disconnected 不得丢弃：它们积压到这么多字节说明访问端早已读不动，关流。
+ *                                                              ESP32 建议 16384 */
+#ifndef OIH_BLE_QUEUE_MAX
+#define OIH_BLE_QUEUE_MAX (256 * 1024)
+#endif
+/* 记住最近多少个广播地址：合并单独报上来的扫描应答、丢掉 1 秒内内容相同的广播。
+ * 每项约 90 字节。                                               ESP32 建议 32 */
+#ifndef OIH_BLE_ADV_CACHE
+#define OIH_BLE_ADV_CACHE 64
+#endif
+/* 服务发现的上限：一个设备的服务数、一个服务里的特征数、一个特征的描述符数。
+ * 超出前两项时 services 回 failed（不给出不完整的树），描述符多出来的不列。 */
+#ifndef OIH_BLE_MAX_SERVICES
+#define OIH_BLE_MAX_SERVICES 32
+#endif
+#ifndef OIH_BLE_MAX_CHARACTERISTICS
+#define OIH_BLE_MAX_CHARACTERISTICS 64
+#endif
+#ifndef OIH_BLE_MAX_DESCRIPTORS
+#define OIH_BLE_MAX_DESCRIPTORS 16
+#endif
+
 /* ---- KCP / FEC（P2P） ---- */
 #ifndef OIH_KCP_MTU
 #define OIH_KCP_MTU 1350 /* UDP 负载上限，含 8 字节 FEC 头 */
@@ -173,6 +200,8 @@
  *   OIH_ENABLE_TUNTAP          tap / tun 子服务（POSIX 平台）
  *   OIH_ENABLE_DESKTOP         扩展能力 desktop：GetGatewayInfo 里报告本机的远程桌面端口
  *                              （选项 OIH_WITH_DESKTOP；单片机上没有意义，ESP-IDF 固件不定义）
+ *   OIH_ENABLE_BLE             扩展能力 ble（oih_ble.c）：平台实现了 oih_pal.h 的蓝牙接口才定义。
+ *                              目前只有 ESP-IDF 固件（Kconfig 的 OIH_BLE，NimBLE）
  *
  * 核心默认带的几项能力，固件可以不编译对应的源文件、改用替身（src/platform/esp-idf/feature_stubs.c）。
  * 这时把下面的宏定义为 1，GetGatewayInfo 的能力清单才不会列出它们，对应的请求也按"不认识"处理：

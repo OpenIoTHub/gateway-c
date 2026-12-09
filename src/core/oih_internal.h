@@ -21,6 +21,9 @@ typedef struct oih_server {
     struct oih_server *next;
 } oih_server_t;
 
+/* 扩展能力 ble 的共享状态（oih_ble.c）：一个控制器，多条流 */
+typedef struct oih_ble_hub oih_ble_hub_t;
+
 /* 本机注册的服务（深拷贝） */
 typedef struct {
     char *instance;
@@ -74,6 +77,9 @@ struct oih_gateway {
     size_t mem_held;           /* 流、会话存活期间一直留着的那一份（在途的数据）之和 */
     oih_mem_stats_t mem_stats;
 
+    /* 扩展能力 ble：控制器打开成功时非 NULL（只在定义了 OIH_ENABLE_BLE 的构建里），创建后不变 */
+    oih_ble_hub_t *ble;
+
     /* 访问日志（PROTOCOL §12.1）：定长环形缓冲，受 mx 保护。存储就在本对象里，记录时不分配内存 */
     oih_access_log_t access_log;
 #if OIH_ACCESS_LOG_CAPACITY > 0
@@ -126,6 +132,16 @@ bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config,
 /* matter（oih_matter.c）：写完应答即返回，不释放 io。未编入时不提供这个符号。 */
 #if !defined(OIH_DISABLE_MATTER)
 void oih_matter_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config);
+#endif
+/* ble（oih_ble.c）：只在定义了 OIH_ENABLE_BLE 的构建里提供这些符号。
+ * hub_new 打开平台的蓝牙控制器，没有可用的控制器时返回 NULL（不提供 ble 能力）。
+ * serve 与 datagram 相同：成功时接管并释放 io，返回 true；失败时已写应答，io 仍由调用者释放。 */
+#if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE
+oih_ble_hub_t *oih_ble_hub_new(void);
+void oih_ble_hub_free(oih_ble_hub_t *hub);
+/* 能力清单里 ble 项的参数 connections、active */
+void oih_ble_add_capability(oih_ble_hub_t *hub, cJSON *cap);
+bool oih_ble_serve(oih_gateway_t *gw, oih_ble_hub_t *hub, oih_stream_t *io, const char *config, oih_mem_resv_t *resv);
 #endif
 void oih_check_status_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m);
 

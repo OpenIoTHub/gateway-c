@@ -58,7 +58,7 @@ void oih_gateway_config_init(oih_gateway_config_t *cfg)
 /* 下标即 OIH_CAP_* 的位序，也是清单里的输出顺序 */
 static const char *const k_cap_ids[OIH_CAP_COUNT] = {
     "stcp", "udp", "ws", "ssh", "serial", "mdns", "portscan", "sysstatus",
-    "ipv6", "multicast", "tap", "tun", "p2p", "desktop", "datagram", "matter" };
+    "ipv6", "multicast", "tap", "tun", "p2p", "desktop", "datagram", "matter", "ble" };
 
 const char *oih_gateway_capability_id(int index)
 {
@@ -161,6 +161,15 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
     oih_access_log_init(&gw->access_log, NULL, 0);
 #endif
     gw->caps = builtin_caps(&gw->cfg) & ~caps_from_list(gw->cfg.disabled_caps);
+#if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE
+    /* 蓝牙控制器只在没被关掉时才打开：关掉了就不占它的内存 */
+    if (!(caps_from_list(gw->cfg.disabled_caps) & OIH_CAP_BLE)) {
+        gw->ble = oih_ble_hub_new();
+        if (gw->ble) {
+            gw->caps |= OIH_CAP_BLE;
+        }
+    }
+#endif
     gw->cfg.disabled_caps = NULL; /* 调用者的字符串不保留 */
     gw->cfg.mux.client = false; /* 网关恒为 yamux Server */
     if (gw->cfg.pump_buf < 512) {
@@ -937,6 +946,9 @@ void oih_gateway_free(oih_gateway_t *gw)
     }
     free(gw->services);
     free(gw->sessions);
+#if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE
+    oih_ble_hub_free(gw->ble);
+#endif
     free(gw->version);
     free(gw->os);
     free(gw->arch);

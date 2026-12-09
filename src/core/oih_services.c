@@ -244,6 +244,10 @@ static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
         } else if ((1u << i) == OIH_CAP_DATAGRAM) {
             cJSON_AddBoolToObject(c, "broadcast", 1);
             cJSON_AddBoolToObject(c, "multicast", 1);
+#if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE
+        } else if ((1u << i) == OIH_CAP_BLE) {
+            oih_ble_add_capability(gw->ble, c);
+#endif
         }
         cJSON_AddItemToArray(caps, c);
     }
@@ -899,7 +903,7 @@ static uint32_t service_capability(const char *type)
                 { "GetSystemStatus", OIH_CAP_SYSSTATUS }, { "GetIPv6Addr", OIH_CAP_IPV6 },
                 { "ListenMulticastUDP", OIH_CAP_MULTICAST }, { "tap", OIH_CAP_TAP },
                 { "tun", OIH_CAP_TUN }, { "datagram", OIH_CAP_DATAGRAM },
-                { "serialList", OIH_CAP_SERIAL },
+                { "serialList", OIH_CAP_SERIAL }, { "ble", OIH_CAP_BLE },
 #if !defined(OIH_DISABLE_MATTER)
                 { "matter", OIH_CAP_MATTER },
 #endif
@@ -965,6 +969,13 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_m
 #if !defined(OIH_DISABLE_MATTER)
     } else if (strcmp(type, "matter") == 0) {
         oih_matter_serve(gw, io, config);
+#endif
+#if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE
+    } else if (strcmp(type, "ble") == 0) {
+        if (oih_ble_serve(gw, gw->ble, io, config, resv)) {
+            free(config);
+            return; /* io 已释放 */
+        }
 #endif
 #if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
     } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {

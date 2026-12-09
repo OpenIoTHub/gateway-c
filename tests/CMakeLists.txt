@@ -23,6 +23,10 @@ oih_add_test(test_datagram) # datagram 帧往返与 matter 发现请求
 target_include_directories(test_datagram PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
 oih_add_test(test_serial_list) # serialList：应答形状、能力参数 list、裁剪
 target_include_directories(test_serial_list PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
+# ble：库里的网关不带蓝牙（桌面平台没有实现），这里把 oih_ble.c 连同假的平台层单独编一份
+oih_add_test(test_ble ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/oih_ble.c)
+target_include_directories(test_ble PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
+target_compile_definitions(test_ble PRIVATE OIH_ENABLE_BLE=1)
 oih_add_test(test_gateway pty_helper.c)  # 网关核心端到端（进程内假服务器）
 oih_add_test(test_access_log)  # 访问日志：环形缓冲、target 整理、JSON 转义、/api/access-log
 

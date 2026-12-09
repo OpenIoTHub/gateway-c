@@ -56,7 +56,8 @@ typedef struct {
 #define OIH_CAP_DESKTOP   (1u << 13) /* 扩展能力 desktop（§6.3）：报告本机的远程桌面端口 */
 #define OIH_CAP_DATAGRAM  (1u << 14) /* 扩展能力 datagram（§6.4）：按报文收发 UDP */
 #define OIH_CAP_MATTER    (1u << 15) /* 扩展能力 matter（§6.5）：发现局域网里的 Matter 设备 */
-#define OIH_CAP_COUNT     16
+#define OIH_CAP_BLE       (1u << 16) /* 扩展能力 ble（§6.6）：蓝牙扫描与 GATT；要平台有蓝牙控制器（OIH_ENABLE_BLE） */
+#define OIH_CAP_COUNT     17
 
 /* 内存闸门：内存紧张的设备（ESP32）上，用少跑几条流、跑得慢一些，换不把内存用光。
  *
