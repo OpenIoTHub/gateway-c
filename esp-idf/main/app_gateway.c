@@ -372,6 +372,18 @@ int app_gateway_start(void)
         cfg.handler_stack = 8192;
     }
     apply_ram_buffers(&cfg);
+    /* Kconfig 的 8 条是按片内内存定的。有外置 PSRAM 时线程栈和转发缓冲都不在片内，
+     * 8 条不够一次网页打开的并行连接，多出来的会被回 RST。套接字名额大约 28，这里留一点给会话本身。 */
+    if (ext_ram() > 0) {
+        if (cfg.mux.max_streams < 24) {
+            cfg.mux.max_streams = 24;
+        }
+        if (cfg.mux.accept_backlog < 16) {
+            cfg.mux.accept_backlog = 16;
+        }
+        ESP_LOGI(TAG, "外置内存上每个 yamux 会话最多 %u 条流，未接手的新流可排 %u 条", (unsigned)cfg.mux.max_streams,
+                 (unsigned)cfg.mux.accept_backlog);
+    }
     cfg.mux.thread_stack = CONFIG_OIH_YAMUX_STACK;
 #if CONFIG_OIH_P2P
     cfg.kcp.thread_stack = CONFIG_OIH_KCP_STACK;

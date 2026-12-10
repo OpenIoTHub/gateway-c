@@ -556,7 +556,13 @@ static oih_yamux_stream_t *handle_syn(oih_yamux_t *s, uint32_t sid, int *rc)
         *rc = YX_FRAME_PROTO;
     } else if (s->closing || s->goaway_sent || s->n_streams >= s->cfg.max_streams ||
                s->acceptq_len >= s->cfg.accept_backlog) {
-        OIH_LOGW(TAG, "reject stream %lu (busy or closing)", (unsigned long)sid);
+        const char *why = "closing";
+        if (!s->closing && !s->goaway_sent) {
+            why = s->n_streams >= s->cfg.max_streams ? "too many streams" : "accept backlog full";
+        }
+        OIH_LOGW(TAG, "reject stream %lu (%s; %lu/%lu streams, queue %lu/%lu)", (unsigned long)sid, why,
+                 (unsigned long)s->n_streams, (unsigned long)s->cfg.max_streams, (unsigned long)s->acceptq_len,
+                 (unsigned long)s->cfg.accept_backlog);
         overflow = !ctl_push_locked(s, YX_TYPE_WINDOW, YX_FLAG_RST, sid, 0);
     } else if (s->cfg.mem_ok && !s->cfg.mem_ok(s->cfg.mem_user, (size_t)s->cfg.stream_buf_init + YX_STREAM_OVERHEAD)) {
         OIH_LOGW(TAG, "reject stream %lu (memory is short)", (unsigned long)sid);
