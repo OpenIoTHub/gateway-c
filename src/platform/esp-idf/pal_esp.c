@@ -134,11 +134,8 @@ size_t oih_pal_buffer_pool_budget(void)
     if (sz == 0) {
         return 0;
     }
-    sz /= 8u;
-    if (sz > 512u * 1024u) {
-        sz = 512u * 1024u;
-    }
-    return sz;
+    /* 外置内存上主要就是这些转发缓冲。最多留一半，另一半给 lwIP 和临时分配。 */
+    return sz / 2u;
 #else
     return 0;
 #endif
