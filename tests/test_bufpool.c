@@ -98,29 +98,29 @@ static void test_budget(void)
 static void test_evict_smaller(void)
 {
     oih_buffer_pool_stats_t st;
-    void *p[12];
+    void *p[16];
     void *big;
     int i;
 
     begin();
-    for (i = 0; i < 12; i++) {
+    for (i = 0; i < 16; i++) {
         size_t n = 4096u + (size_t)i * 512u;
         p[i] = oih_pal_alloc_buffer(n);
         REQUIRE(p[i] != NULL);
     }
-    for (i = 0; i < 12; i++) {
+    for (i = 0; i < 16; i++) {
         oih_pal_free_buffer(p[i], 4096u + (size_t)i * 512u);
     }
     st = stats();
-    CHECK(st.recycled == 12);
+    CHECK(st.recycled == 16);
     CHECK(st.released == 0);
     CHECK(oih_pal_pooled_buffer(4096) == 4096u);
 
     big = oih_pal_alloc_buffer(65536);
     REQUIRE(big != NULL);
-    oih_pal_free_buffer(big, 65536); /* 槽位已满，挤掉最小的 4096 */
+    oih_pal_free_buffer(big, 65536); /* 尺寸种类已满，挤掉最小的 4096 */
     st = stats();
-    CHECK(st.recycled == 13);
+    CHECK(st.recycled == 17);
     CHECK(st.released == 1);
     CHECK(oih_pal_pooled_buffer(65536) == 65536u);
     CHECK(oih_pal_pooled_buffer(4096) == 0);
@@ -132,6 +132,43 @@ static void test_evict_smaller(void)
     oih_pal_free_buffer(big, 65536);
 }
 
+/* KCP 的段：同样尺寸可以留下很多块，归还时不必再告诉池长度。 */
+static void test_queue_reuses_segments(void)
+{
+    oih_buffer_pool_stats_t st;
+    void *p[32];
+    int i;
+    size_t raw = 1400u + 16u;
+
+    begin();
+    for (i = 0; i < 32; i++) {
+        p[i] = oih_pal_alloc_queue(1400);
+        REQUIRE(p[i] != NULL);
+        memset(p[i], 0x11, 1400);
+    }
+    for (i = 0; i < 32; i++) {
+        oih_pal_free_queue(p[i]);
+    }
+    st = stats();
+    CHECK(st.misses == 32);
+    CHECK(st.recycled == 32);
+    CHECK(st.released == 0);
+    CHECK(st.bytes == 32u * raw);
+    for (i = 0; i < 32; i++) {
+        p[i] = oih_pal_alloc_queue(1400);
+        REQUIRE(p[i] != NULL);
+        memset(p[i], 0x22, 1400);
+        CHECK(((uint8_t *)p[i])[0] == 0x22 && ((uint8_t *)p[i])[1399] == 0x22);
+    }
+    st = stats();
+    CHECK(st.hits == 32);
+    CHECK(st.misses == 32);
+    CHECK(st.bytes == 0);
+    for (i = 0; i < 32; i++) {
+        oih_pal_free_queue(p[i]);
+    }
+}
+
 int main(void)
 {
     test_init();
@@ -139,6 +176,7 @@ int main(void)
     RUN(test_reuse_same_size);
     RUN(test_budget);
     RUN(test_evict_smaller);
+    RUN(test_queue_reuses_segments);
     oih_pal_buffer_pool_flush();
     TEST_MAIN_END();
 }

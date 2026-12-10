@@ -67,7 +67,8 @@ void oih_pal_buffer_pool_flush(void);
 
 /* KCP 的段和发送缓冲。有外置 PSRAM 时放在那边：一段只有一千多字节，
  * 按普通 malloc 会落在片内，两条 P2P 会话的保底队列就能把片内预留占满。
- * 没有外置内存时等同 malloc / free。 */
+ * 归还走缓冲池：同样大小的段下次直接复用。ikcp 归还时不带长度，块头里记着。
+ * 没有 PSRAM 的 ESP32 池预算是 0，这种小块仍马上归还片内。 */
 bool oih_pal_queue_external(void);
 size_t oih_pal_external_free(void);
 void *oih_pal_alloc_queue(size_t size);

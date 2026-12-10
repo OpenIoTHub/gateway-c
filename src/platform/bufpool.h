@@ -14,6 +14,10 @@ void oih_pal_buffer_pool_init(void);
 void *oih_pal_buffer_heap_alloc(size_t size);
 void oih_pal_buffer_heap_free(void *p);
 
+/* KCP 段的堆分配。有外置 PSRAM 时从那边拿，池满或不能复用时才走到这里。 */
+void *oih_pal_queue_heap_alloc(size_t size);
+void oih_pal_queue_heap_free(void *p);
+
 /* 回收时放进池里复用，而不是立刻归还堆。 */
 bool oih_pal_buffer_poolable(size_t size);
 /* 池里最多留这么多字节。0 表示不留。 */

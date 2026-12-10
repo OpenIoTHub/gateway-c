@@ -110,12 +110,12 @@ size_t oih_pal_external_free(void)
     return 0;
 }
 
-void *oih_pal_alloc_queue(size_t size)
+void *oih_pal_queue_heap_alloc(size_t size)
 {
     return malloc(size);
 }
 
-void oih_pal_free_queue(void *p)
+void oih_pal_queue_heap_free(void *p)
 {
     free(p);
 }
