@@ -9,6 +9,7 @@
 #include "oih/oih_log.h"
 #include "oih/oih_mdns.h"
 #include "oih/oih_net.h"
+#include "oih/oih_pal.h"
 #include "oih_internal.h"
 
 static const char *TAG = "service";
@@ -427,6 +428,17 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
     workers = gw->cfg.scan_workers > 0 ? gw->cfg.scan_workers : 1;
     if (workers > end - start + 1) {
         workers = end - start + 1;
+    }
+    {
+        /* 桌面不设套接字上限。ESP 上一次扫 32 个端口会把整张套接字表占满，网页连接跟着失败。 */
+        int budget = oih_pal_socket_budget();
+        int cap = budget > 0 ? budget / 2 : workers;
+        if (cap < 1) {
+            cap = 1;
+        }
+        if (workers > cap) {
+            workers = cap;
+        }
     }
     threads = (oih_thread_t **)calloc((size_t)workers, sizeof(*threads));
     if (!ctx.mx || !ctx.cond || !ctx.open || !threads) {

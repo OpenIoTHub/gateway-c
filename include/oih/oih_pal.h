@@ -163,6 +163,15 @@ void oih_sock_shutdown(oih_sock_t *s);
 /* 释放套接字（调用前须保证没有其他线程仍在使用）。 */
 void oih_sock_close(oih_sock_t *s);
 
+/* 本进程还能再占多少个套接字。0 表示不设上限（桌面）。
+ * ESP 上 lwIP 的套接字表很小，要给内置网页留出空位，所以这里是扣掉那部分之后的名额。 */
+int oih_pal_socket_budget(void);
+/* 为本线程预留 n 个名额，随后创建的套接字会用掉。名额不够时等到 timeout_ms。
+ * budget 为 0 时立刻成功。成功返回 1。 */
+int oih_pal_socket_prepare(int n, int timeout_ms);
+/* 退回本线程还没用来创建套接字的预留。 */
+void oih_pal_socket_cancel(int n);
+
 /* ---------------- 系统信息（GetSystemStatus / GetGatewayInfo 子服务） ---------------- */
 
 #define OIH_SYS_MAX_CPUS  64

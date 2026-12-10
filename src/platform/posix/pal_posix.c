@@ -131,6 +131,23 @@ bool oih_pal_thread_stack_external(void)
     return false;
 }
 
+int oih_pal_socket_budget(void)
+{
+    return 0;
+}
+
+int oih_pal_socket_prepare(int n, int timeout_ms)
+{
+    (void)n;
+    (void)timeout_ms;
+    return 1;
+}
+
+void oih_pal_socket_cancel(int n)
+{
+    (void)n;
+}
+
 size_t oih_pal_external_free(void)
 {
     return 0;

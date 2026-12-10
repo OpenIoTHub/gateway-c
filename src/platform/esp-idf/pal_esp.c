@@ -55,9 +55,12 @@
 
 /* ---------------- 初始化 / 时钟 / 随机数 ---------------- */
 
+static void slot_init(void);
+
 int oih_pal_init(void)
 {
     oih_pal_buffer_pool_init();
+    slot_init();
     return OIH_OK; /* lwIP 由 esp_netif_init() 启动，这里没有进程级的事情要做 */
 }
 
@@ -866,6 +869,150 @@ int oih_pal_resolve(const char *host, uint16_t port, int family, oih_addr_t *out
     return n;
 }
 
+/* ---------------- 套接字名额 ----------------
+ * lwIP 的套接字表只有 CONFIG_LWIP_MAX_SOCKETS 项（缺省 16）。内置网页的监听和连接不走这里，
+ * 所以网关自己的套接字要留出空位。名额用完就等别的流关掉，而不是直接让 socket() 失败。 */
+
+static oih_mutex_t *s_slot_mx;
+static oih_cond_t *s_slot_cv;
+static int s_slot_live;
+static __thread int s_slot_prepared;
+
+static void slot_init(void)
+{
+    if (s_slot_mx) {
+        return;
+    }
+    s_slot_mx = oih_mutex_new();
+    s_slot_cv = oih_cond_new();
+}
+
+int oih_pal_socket_budget(void)
+{
+    int budget = CONFIG_LWIP_MAX_SOCKETS - 6; /* 网页：监听 + 最多 3 条连接 + 控制口 + 1 个余量 */
+    if (budget < 2) {
+        budget = 2;
+    }
+    if (budget > CONFIG_LWIP_MAX_SOCKETS - 1) {
+        budget = CONFIG_LWIP_MAX_SOCKETS - 1;
+    }
+    return budget;
+}
+
+static int slot_take(int n, int timeout_ms, int prepared)
+{
+    int budget = oih_pal_socket_budget();
+    uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    int waited = 0;
+
+    slot_init();
+    if (n <= 0) {
+        return 0;
+    }
+    if (!s_slot_mx) {
+        return 1; /* 名额锁建不起来时照常创建，退回到原来的行为 */
+    }
+    oih_mutex_lock(s_slot_mx);
+    for (;;) {
+        if (s_slot_live + n <= budget) {
+            s_slot_live += n;
+            if (prepared) {
+                s_slot_prepared += n;
+            }
+            oih_mutex_unlock(s_slot_mx);
+            return 1;
+        }
+        if (timeout_ms <= 0 || oih_pal_now_ms() >= deadline) {
+            oih_mutex_unlock(s_slot_mx);
+            return 0;
+        }
+        if (!waited) {
+            ESP_LOGW("pal", "套接字名额用完（在用 %d / %d），等待别的连接关掉", s_slot_live, budget);
+            waited = 1;
+        }
+        {
+            uint64_t now = oih_pal_now_ms();
+            uint32_t left = now >= deadline ? 0 : (uint32_t)(deadline - now);
+            if (left > 50) {
+                left = 50;
+            }
+            oih_cond_timedwait(s_slot_cv, s_slot_mx, left);
+        }
+    }
+}
+
+int oih_pal_socket_prepare(int n, int timeout_ms)
+{
+    if (n <= 0) {
+        return 1;
+    }
+    return slot_take(n, timeout_ms, 1);
+}
+
+void oih_pal_socket_cancel(int n)
+{
+    if (n <= 0 || !s_slot_mx) {
+        return;
+    }
+    if (n > s_slot_prepared) {
+        n = s_slot_prepared;
+    }
+    if (n <= 0) {
+        return;
+    }
+    s_slot_prepared -= n;
+    oih_mutex_lock(s_slot_mx);
+    s_slot_live -= n;
+    if (s_slot_live < 0) {
+        s_slot_live = 0;
+    }
+    oih_cond_broadcast(s_slot_cv);
+    oih_mutex_unlock(s_slot_mx);
+}
+
+/* 创建套接字之前占一个名额。本线程 prepare 过的名额直接用掉，不再占新的。 */
+static int slot_claim(int timeout_ms)
+{
+    if (s_slot_prepared > 0) {
+        s_slot_prepared--;
+        return 1;
+    }
+    return slot_take(1, timeout_ms, 0);
+}
+
+static void slot_release(void)
+{
+    if (!s_slot_mx) {
+        return;
+    }
+    oih_mutex_lock(s_slot_mx);
+    if (s_slot_live > 0) {
+        s_slot_live--;
+    }
+    oih_cond_broadcast(s_slot_cv);
+    oih_mutex_unlock(s_slot_mx);
+}
+
+static void close_counted_fd(int fd)
+{
+    closesocket(fd);
+    slot_release();
+}
+
+static int open_counted_socket(int domain, int type, int proto, int timeout_ms)
+{
+    int fd;
+    if (!slot_claim(timeout_ms)) {
+        errno = ENFILE;
+        return -1;
+    }
+    fd = socket(domain, type, proto);
+    if (fd < 0) {
+        slot_release();
+    }
+    return fd;
+}
+
 /* ---------------- 套接字 ---------------- */
 
 struct oih_sock {
@@ -892,7 +1039,7 @@ static oih_sock_t *sock_wrap(int fd, int dgram, int slice_ms)
 {
     oih_sock_t *s = (oih_sock_t *)calloc(1, sizeof(*s));
     if (!s) {
-        closesocket(fd);
+        close_counted_fd(fd);
         return NULL;
     }
     s->fd = fd;
@@ -981,6 +1128,7 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
     oih_sock_t *s;
     int fd, rc, one = 1, soerr = 0;
     socklen_t elen = sizeof(soerr);
+    uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
 
     if (err && errcap > 0) {
         err[0] = '\0';
@@ -989,11 +1137,32 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
         set_err(err, errcap, "invalid address", 0);
         return NULL;
     }
-    fd = socket(ss.ss_family, SOCK_STREAM, IPPROTO_TCP);
-    if (fd < 0) {
-        /* 最常见的原因是套接字用尽（CONFIG_LWIP_MAX_SOCKETS） */
-        set_err(err, errcap, "socket", errno);
-        return NULL;
+    {
+        fd = -1;
+        for (;;) {
+            int left = timeout_ms;
+            if (timeout_ms > 0) {
+                uint64_t now = oih_pal_now_ms();
+                if (now >= deadline) {
+                    set_err(err, errcap, "socket", ENFILE);
+                    return NULL;
+                }
+                left = (int)(deadline - now);
+            }
+            fd = open_counted_socket(ss.ss_family, SOCK_STREAM, IPPROTO_TCP, left > 0 ? left : 0);
+            if (fd >= 0) {
+                break;
+            }
+            if (errno != ENFILE && errno != ENOBUFS && errno != ENOMEM) {
+                set_err(err, errcap, "socket", errno);
+                return NULL;
+            }
+            if (timeout_ms <= 0 || oih_pal_now_ms() >= deadline) {
+                set_err(err, errcap, "socket", errno);
+                return NULL;
+            }
+            oih_pal_sleep_ms(20);
+        }
     }
     set_nonblocking(fd);
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1011,7 +1180,12 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
         return NULL;
     }
     if (rc != 0) {
-        rc = wait_fd(s, false, true, timeout_ms > 0 ? timeout_ms : -1);
+        int remain = timeout_ms;
+        if (timeout_ms > 0) {
+            uint64_t now = oih_pal_now_ms();
+            remain = now >= deadline ? 0 : (int)(deadline - now);
+        }
+        rc = wait_fd(s, false, true, timeout_ms > 0 ? remain : -1);
         if (rc != OIH_OK) {
             set_err(err, errcap, rc == OIH_TIMEOUT ? "connect: i/o timeout" : "connect: aborted", 0);
             oih_sock_close(s);
@@ -1045,7 +1219,7 @@ oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int 
         any.port = port;
 #if LWIP_IPV6
         any.family = OIH_AF_INET6; /* [::] 双栈，失败再退回 IPv4 */
-        fd = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+        fd = open_counted_socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP, 1000);
         if (fd < 0) {
             any.family = OIH_AF_INET;
         }
@@ -1055,12 +1229,12 @@ oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int 
     }
     if (fd < 0) {
 #if LWIP_IPV6
-        fd = socket(any.family == OIH_AF_INET6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        fd = open_counted_socket(any.family == OIH_AF_INET6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP, 1000);
 #else
         if (any.family != OIH_AF_INET) {
             return NULL;
         }
-        fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        fd = open_counted_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, 1000);
 #endif
     }
     if (fd < 0) {
@@ -1076,7 +1250,7 @@ oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int 
 #endif
     slen = to_sockaddr(&any, &ss);
     if (slen == 0 || bind(fd, (struct sockaddr *)&ss, slen) != 0 || listen(fd, backlog > 0 ? backlog : 4) != 0) {
-        closesocket(fd);
+        close_counted_fd(fd);
         return NULL;
     }
     return sock_wrap(fd, 0, PAL_SLICE_MS);
@@ -1118,6 +1292,12 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
         }
         set_nonblocking(fd);
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        if (!slot_claim(0)) {
+            /* 名额留给已经在进行的连接。这个已接受的描述符还没入账，直接关掉。 */
+            closesocket(fd);
+            oih_pal_sleep_ms(20);
+            continue;
+        }
         if (peer) {
             from_sockaddr((struct sockaddr *)&ss, peer);
         }
@@ -1144,7 +1324,7 @@ oih_sock_t *oih_sock_udp_open_err(int family, const oih_addr_t *bind_addr, int f
         set_err(err, errcap, "IPv6 is not enabled in this firmware", 0); /* CONFIG_LWIP_IPV6=n */
         return NULL;
     }
-    fd = socket(ss.ss_family, SOCK_DGRAM, IPPROTO_UDP);
+    fd = open_counted_socket(ss.ss_family, SOCK_DGRAM, IPPROTO_UDP, 1500);
     if (fd < 0) {
         set_err(err, errcap, "socket", errno);
         return NULL;
@@ -1171,7 +1351,7 @@ oih_sock_t *oih_sock_udp_open_err(int family, const oih_addr_t *bind_addr, int f
      * 设了 IPV6_V6ONLY 的 IPv6 套接字只按 IPv6 登记，不和 IPv4 的同一端口冲突 */
     if (bind(fd, (struct sockaddr *)&ss, slen) != 0) {
         set_err(err, errcap, "bind", errno);
-        closesocket(fd);
+        close_counted_fd(fd);
         return NULL;
     }
     s = sock_wrap(fd, 1, PAL_SLICE_MS);
@@ -1417,7 +1597,7 @@ void oih_sock_shutdown(oih_sock_t *s)
 void oih_sock_close(oih_sock_t *s)
 {
     if (s) {
-        closesocket(s->fd);
+        close_counted_fd(s->fd);
         free(s);
     }
 }

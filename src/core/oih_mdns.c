@@ -1088,6 +1088,11 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
         free(buf);
         return 0;
     }
+    /* IPv4 和 IPv6 各要一个套接字。先一起预留，避免只拿到一个再卡在第二个名额上。 */
+    if (!oih_pal_socket_prepare(2, duration_ms)) {
+        free(buf);
+        return 0;
+    }
     /* 优先绑 5353 并加入组播组：很多应答（包括 macOS 的 mDNSResponder）只组播回 5353，
      * 不按 QU 位单播。不设 SO_REUSEPORT，避免 macOS 把组播只交给已有的那个套接字；
      * 绑不上时再从临时端口查询，请对方单播回来。lwIP 开了 SO_REUSE_RXTOALL，
@@ -1114,6 +1119,7 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
     v6 = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
     if (!v4 && !v6) {
         OIH_LOGW(TAG, "无法创建 mDNS 套接字");
+        oih_pal_socket_cancel(2);
         free(buf);
         return 0;
     }
@@ -1188,6 +1194,7 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
         oih_sock_shutdown(v6);
         oih_sock_close(v6);
     }
+    oih_pal_socket_cancel(2); /* 没用来建套接字的预留还回去；已经建上的由 close 归还 */
     free(buf);
     return 1;
 }
