@@ -11,6 +11,8 @@
 #include "pty_helper.h"
 #include "test_common.h"
 
+#include <fcntl.h>
+
 /* ---------------- 内网目标：TCP 回显 / UDP 回显 ---------------- */
 
 typedef struct {
@@ -1897,17 +1899,40 @@ static void test_mem_gate_external(void)
     free(back);
 }
 
-/* 169.254 不能当转发目标：以前会真的去连，同一地址能堆出十几条套接字。 */
+static int open_fd_count(void)
+{
+    int n = 0, fd;
+    for (fd = 0; fd < 256; fd++) {
+        if (fcntl(fd, F_GETFD) >= 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* 169.254 不能当转发目标。拒绝必须发生在 socket() 之前，进程里的描述符数量不变。 */
 static void test_refuse_link_local_dial(void)
 {
     char err[80] = "";
+    oih_addr_t addr;
+    oih_sock_t *sock;
+    oih_stream_t *io;
+    int before;
     uint64_t t0 = oih_pal_now_ms();
-    oih_stream_t *io = oih_stream_tcp_dial("169.254.228.68", 55443, 5000, err, sizeof(err));
 
+    io = oih_stream_tcp_dial("169.254.228.68", 55443, 5000, err, sizeof(err));
     CHECK(io == NULL);
     CHECK(strcmp(err, "link-local address") == 0);
     CHECK(oih_pal_now_ms() - t0 < 1000);
     CHECK(oih_stream_udp_dial("169.254.228.68", 9, OIH_AF_INET) == NULL);
+
+    REQUIRE(oih_pal_resolve("169.254.228.68", 55443, OIH_AF_INET, &addr, 1) == 1);
+    before = open_fd_count();
+    err[0] = '\0';
+    sock = oih_sock_tcp_connect(&addr, 5000, err, sizeof(err));
+    CHECK(sock == NULL);
+    CHECK(strcmp(err, "link-local address") == 0);
+    CHECK(open_fd_count() == before);
 }
 
 int main(void)

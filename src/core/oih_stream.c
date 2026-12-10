@@ -94,13 +94,6 @@ oih_stream_t *oih_stream_from_sock(oih_sock_t *sock, int datagram)
 
 #define DIAL_MAX_ADDRS 8
 
-/* 169.254.0.0/16 只在本机那条链路上有意义。访问端常把它和真正的局域网地址一起拿来转发，
- * 网关连过去要么打不通、要么连到一台不该连的机器，套接字却一直占着。 */
-static bool ipv4_link_local(const oih_addr_t *a)
-{
-    return a->family == OIH_AF_INET && a->ip[0] == 169 && a->ip[1] == 254;
-}
-
 oih_stream_t *oih_stream_tcp_dial(const char *host, int port, int timeout_ms, char *err, size_t errcap)
 {
     oih_addr_t addrs[DIAL_MAX_ADDRS];
@@ -126,7 +119,7 @@ oih_stream_t *oih_stream_tcp_dial(const char *host, int port, int timeout_ms, ch
     for (i = 0; i < n; i++) {
         int t = timeout_ms;
         oih_sock_t *sock;
-        if (ipv4_link_local(&addrs[i])) {
+        if (oih_addr_is_ipv4_link_local(&addrs[i])) {
             OIH_LOGW(TAG, "不连接 IPv4 链路本地地址 %s:%d", host, port);
             if (err) {
                 snprintf(err, errcap, "link-local address");
@@ -175,7 +168,7 @@ oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family)
     if (oih_pal_resolve(host, (uint16_t)port, family, &addr, 1) <= 0) {
         return NULL;
     }
-    if (ipv4_link_local(&addr)) {
+    if (oih_addr_is_ipv4_link_local(&addr)) {
         OIH_LOGW(TAG, "不连接 IPv4 链路本地地址 %s:%d", host, port);
         return NULL;
     }

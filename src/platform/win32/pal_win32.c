@@ -487,6 +487,13 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
         }
         return NULL;
     }
+    /* 在 socket() 之前拒绝，进程里不留下描述符。 */
+    if (oih_addr_is_ipv4_link_local(addr)) {
+        if (err) {
+            snprintf(err, errcap, "link-local address");
+        }
+        return NULL;
+    }
     fd = socket(ss.ss_family, SOCK_STREAM, IPPROTO_TCP);
     if (fd == INVALID_SOCKET) {
         set_err(err, errcap, "socket", WSAGetLastError());

@@ -1356,6 +1356,13 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
         set_err(err, errcap, "invalid address", 0);
         return NULL;
     }
+    /* 在 socket() 之前拒绝。不占 lwIP 的套接字表，也不占网关自己的名额。 */
+    if (oih_addr_is_ipv4_link_local(addr)) {
+        char discarded[8];
+        slot_purpose_take(discarded, sizeof(discarded));
+        set_err(err, errcap, "link-local address", 0);
+        return NULL;
+    }
     {
         char why[192], ep[64], noted[96];
 

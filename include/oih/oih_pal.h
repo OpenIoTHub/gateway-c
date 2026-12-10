@@ -116,6 +116,12 @@ typedef struct {
     uint32_t scope_id; /* IPv6 链路本地地址的接口索引 */
 } oih_addr_t;
 
+/* 169.254.0.0/16。只在产生它的那条链路上能用，不能当网关的转发目标。 */
+static inline bool oih_addr_is_ipv4_link_local(const oih_addr_t *a)
+{
+    return a && a->family == OIH_AF_INET && a->ip[0] == 169 && a->ip[1] == 254;
+}
+
 /* 解析主机名或 IP 字面量。family 为 OIH_AF_UNSPEC 时不限。
  * 返回写入 out 的地址个数（0 表示失败）。 */
 int oih_pal_resolve(const char *host, uint16_t port, int family, oih_addr_t *out, int max);
