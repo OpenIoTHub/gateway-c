@@ -205,7 +205,7 @@ static void apply_ram_buffers(oih_gateway_config_t *cfg)
     floor.read_buf = cfg->mux.read_buf;
     floor.pump = cfg->pump_buf;
 
-    fixed = 2u * (cfg->handler_stack + 512u) + 1024u;
+    fixed = 2u * ((oih_pal_thread_stack_external() ? 0u : cfg->handler_stack) + 512u) + 1024u;
     if (external == 0) {
         fixed += (size_t)CONFIG_LWIP_TCP_SND_BUF_DEFAULT + (size_t)CONFIG_LWIP_TCP_WND_DEFAULT;
     }
@@ -279,11 +279,13 @@ static size_t conn_flow_need(bool psram)
 }
 
 /* 一条转发流占的片内内存：闸门按这个数给新流留位置。
- * 线程栈永远在片内。有外置 PSRAM 时放大了的泵缓冲与接收缓冲在外置内存里，lwIP 的收发数据也优先放那边。 */
+ * 芯片允许时线程栈在 PSRAM，这里不计。放大了的泵缓冲与接收缓冲在外置内存里，
+ * lwIP 的收发数据也优先放那边。 */
 static size_t stream_internal_need(const oih_gateway_config_t *cfg, bool psram)
 {
-    /* 处理线程 + 反方向的泵线程 */
-    size_t need = 2u * (cfg->handler_stack + MEM_PER_THREAD);
+    /* 处理线程 + 反方向的泵线程。栈在片外时片内只剩控制块。 */
+    size_t stack = oih_pal_thread_stack_external() ? 0u : cfg->handler_stack;
+    size_t need = 2u * (stack + MEM_PER_THREAD);
 
     need += 2u * internal_part(cfg->pump_buf, psram) + internal_part(cfg->mux.stream_buf_max, psram);
     need += MEM_PER_SOCKET;
@@ -291,7 +293,8 @@ static size_t stream_internal_need(const oih_gateway_config_t *cfg, bool psram)
     return need;
 }
 
-/* 闸门的回调：片内空闲内存；连一个线程栈都放不下的碎片状态算作没有 */
+/* 闸门的回调：片内空闲内存。栈在片内时，连一个线程栈都放不下的碎片状态算作没有；
+ * 栈在片外时，只要求放得下一个任务控制块。 */
 static size_t mem_available(void *user)
 {
     return oih_esp_mem_free((size_t)(uintptr_t)user);
@@ -326,15 +329,21 @@ static void apply_mem_gate(oih_gateway_config_t *cfg)
 
     cfg->mem.available = mem_available;
     cfg->mem.buffer_charge = psram ? mem_buffer_charge : NULL;
-    cfg->mem.user = (void *)(uintptr_t)(cfg->handler_stack + MEM_PER_THREAD);
+    cfg->mem.user = (void *)(uintptr_t)(oih_pal_thread_stack_external() ? MEM_PER_THREAD
+                                                                        : cfg->handler_stack + MEM_PER_THREAD);
     cfg->mem.stream_need = stream_internal_need(cfg, psram);
     cfg->mem.flow_need = conn_flow_need(psram);
     cfg->mem.reserve = CONFIG_OIH_MEM_RESERVE;
+    /* 24576 是按 lwIP 收发缓冲还在片内留的。它们已经在 PSRAM，再留这么多，
+     * 片内只剩三四十 KiB 时新流会被关掉。片内仍留 12 KiB 给 Wi-Fi 的临时分配。 */
+    if (psram && cfg->mem.reserve > 12288u) {
+        cfg->mem.reserve = 12288u;
+    }
     cfg->mem.wait_ms = CONFIG_OIH_MEM_WAIT_MS;
     free_now = oih_esp_mem_free(0);
-    ESP_LOGI(TAG, "内存闸门：一条流按 %u 字节算（其中在途数据 %u），余量 %u 字节，新流最多等 %d ms；现在片内空闲 %u 字节",
+    ESP_LOGI(TAG, "内存闸门：一条流按 %u 字节算（其中在途数据 %u），余量 %u 字节，新流最多等 %d ms；现在片内空闲 %u 字节（%s）",
              (unsigned)cfg->mem.stream_need, (unsigned)cfg->mem.flow_need, (unsigned)cfg->mem.reserve,
-             cfg->mem.wait_ms, (unsigned)free_now);
+             cfg->mem.wait_ms, (unsigned)free_now, oih_pal_thread_stack_external() ? "线程栈在 PSRAM" : "线程栈在片内");
     if (free_now < cfg->mem.stream_need + cfg->mem.reserve) {
         ESP_LOGW(TAG, "片内空闲内存连一条流加余量都不够：转发会一直等不到内存，请调小 OIH_MEM_RESERVE 或线程栈");
     }
@@ -358,7 +367,7 @@ int app_gateway_start(void)
     cfg.version = OIH_GATEWAY_VERSION;
     cfg.handler_stack = CONFIG_OIH_HANDLER_STACK;
     /* newlib 的 snprintf 在这个调用链上要两千多字节栈。5120 在 mDNS 查询里会打穿栈保护。
-     * 有外置内存时把处理线程栈抬到 8 KB，栈本身仍在片内。 */
+     * 有外置内存时把处理线程栈抬到 8 KB。芯片允许时这块栈在 PSRAM，不占片内。 */
     if (ext_ram() > 0 && cfg.handler_stack < 8192) {
         cfg.handler_stack = 8192;
     }

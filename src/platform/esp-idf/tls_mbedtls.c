@@ -34,6 +34,7 @@
 #endif
 
 #include "oih/oih_net.h"
+#include "oih/oih_pal.h"
 #include "oih/oih_util.h"
 #include "pal_esp.h"
 
@@ -313,9 +314,9 @@ static void handshake_thread(void *p)
 
 /* ---------------- 握手排队 ----------------
  *
- * 一条 TLS 连接的收发缓冲在建立之后一直占着（缺省 16 KiB + 4 KiB）；握手期间还要加上握手线程的栈、
- * 证书链和公钥运算的临时内存，合计四十多 KiB。几条连接同时握手，片内内存会一下子见底，
- * 连带正在转发的流和 Wi-Fi 的收包缓冲都分配不到内存。
+ * 一条 TLS 连接的收发缓冲在建立之后一直占着（缺省 16 KiB + 4 KiB）。有 PSRAM 时，大于 4 KB 的那块
+ * 在片外，4 KB 的发送缓冲和证书链、公钥运算的临时内存仍在片内；握手线程的栈在芯片允许时也在片外。
+ * 几条连接同时握手，片内内存会一下子见底，连带正在转发的流和 Wi-Fi 的收包缓冲都分配不到内存。
  *
  * 所以打开内存闸门时：同一时刻只做一次握手；开始之前先等片内空闲内存够这一次握手、外加闸门的余量。
  * 排队和等内存都算在拨号超时里，到时还轮不到或内存仍不够，这次拨号失败（访问端读到 EOF），
@@ -323,23 +324,59 @@ static void handshake_thread(void *p)
 
 #if CONFIG_OIH_MEM_GATE
 
-/* 握手线程的栈之外，握手期间 mbedTLS 自己临时占用的内存（证书链、密钥交换、握手摘要） */
+/* 握手线程的栈之外，握手期间 mbedTLS 自己临时占用的内存（证书链、密钥交换、握手摘要）。
+ * 这些块大多小于 4 KB，malloc 仍落在片内。 */
 #define TLS_HANDSHAKE_TRANSIENT 12288
 
+/* 这么大的一次分配会不会留在片内。大于阈值的走 PSRAM；mbedTLS 整库都在 PSRAM 时整段都不占片内。 */
+static size_t tls_stays_internal(size_t n)
+{
 #if CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
-/* mbedTLS 的内存全部在外置 PSRAM 里：片内只有握手线程的栈 */
-#define TLS_HANDSHAKE_NEED  ((size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK)
-#define TLS_HANDSHAKE_BLOCK ((size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK)
+    (void)n;
+    return 0;
+#elif CONFIG_SPIRAM_USE_MALLOC
+    if (oih_pal_queue_external() && n > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL) {
+        return 0;
+    }
+    return n;
 #else
-#define TLS_HANDSHAKE_NEED                                                                               \
-    ((size_t)MBEDTLS_SSL_IN_CONTENT_LEN + (size_t)MBEDTLS_SSL_OUT_CONTENT_LEN + TLS_HANDSHAKE_TRANSIENT + \
-     (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK)
-/* 最大的一块是接收缓冲（内容长度加上记录头与 MAC 的开销） */
-#define TLS_HANDSHAKE_BLOCK \
-    ((size_t)MBEDTLS_SSL_IN_CONTENT_LEN + 512 > (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK \
-         ? (size_t)MBEDTLS_SSL_IN_CONTENT_LEN + 512                                    \
-         : (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK)
+    return n;
 #endif
+}
+
+static size_t tls_handshake_need(void)
+{
+#if CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
+    size_t need = 0;
+#else
+    size_t need = tls_stays_internal((size_t)MBEDTLS_SSL_IN_CONTENT_LEN) +
+                  tls_stays_internal((size_t)MBEDTLS_SSL_OUT_CONTENT_LEN) + (size_t)TLS_HANDSHAKE_TRANSIENT;
+#endif
+    if (!oih_pal_thread_stack_external()) {
+        need += (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK;
+    }
+    return need;
+}
+
+static size_t tls_handshake_block(void)
+{
+    size_t stack = oih_pal_thread_stack_external() ? 512u : (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK;
+    size_t inb = tls_stays_internal((size_t)MBEDTLS_SSL_IN_CONTENT_LEN);
+    if (inb + 512u > stack) {
+        return inb + 512u;
+    }
+    return stack;
+}
+
+static size_t tls_mem_reserve(void)
+{
+    size_t reserve = (size_t)CONFIG_OIH_MEM_RESERVE;
+    /* 与内存闸门同一理由：lwIP 缓冲已在 PSRAM，不再按 24 KiB 卡握手。 */
+    if (oih_pal_queue_external() && reserve > 12288u) {
+        reserve = 12288u;
+    }
+    return reserve;
+}
 
 static StaticSemaphore_t s_hs_lock_buf;
 static SemaphoreHandle_t s_hs_lock;
@@ -364,7 +401,7 @@ static bool handshake_enter(uint64_t deadline, char *err, size_t errcap)
         return false;
     }
     now = oih_pal_now_ms();
-    if (!oih_esp_mem_wait(TLS_HANDSHAKE_NEED + (size_t)CONFIG_OIH_MEM_RESERVE, TLS_HANDSHAKE_BLOCK,
+    if (!oih_esp_mem_wait(tls_handshake_need() + tls_mem_reserve(), tls_handshake_block(),
                           now >= deadline ? 0 : (int)(deadline - now))) {
         xSemaphoreGive(s_hs_lock);
         if (err && errcap > 0) {

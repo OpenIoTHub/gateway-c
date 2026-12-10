@@ -105,6 +105,11 @@ bool oih_pal_queue_external(void)
     return false;
 }
 
+bool oih_pal_thread_stack_external(void)
+{
+    return false;
+}
+
 size_t oih_pal_external_free(void)
 {
     return 0;

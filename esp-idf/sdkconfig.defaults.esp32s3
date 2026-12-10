@@ -4,3 +4,5 @@
 # 时钟配置对两种都成立。main/psram_auto_s3.c 在启动时先试八线，不应答再试四线。
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_40M=y
+# 网关线程和内置网页的栈放在 PSRAM。初代 ESP32 的缺省是关的：栈在片外时不能调用 Wi-Fi / ROM。
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y

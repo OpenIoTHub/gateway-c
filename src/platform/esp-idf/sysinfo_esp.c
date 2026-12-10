@@ -29,6 +29,8 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include "pal_esp.h"
+
 static void add_disk(oih_sysinfo_t *out, const char *name, uint64_t total, uint64_t used)
 {
     int i = out->n_disks;
@@ -46,20 +48,57 @@ static void add_disk(oih_sysinfo_t *out, const char *name, uint64_t total, uint6
     out->n_disks++;
 }
 
-/* 运行中的 app 镜像大小：只在第一次查询时读一次 Flash */
+/* 运行中的 app 镜像大小：只在第一次查询时读一次 Flash。
+ * 读 Flash 会关缓存，调用方栈可能在 PSRAM，所以改到片内栈上，结果再抄回来。 */
+typedef struct {
+    esp_partition_pos_t pos;
+    uint32_t len;
+    int ok;
+} image_job_t;
+
+static int image_job(void *p)
+{
+    image_job_t *a = (image_job_t *)p;
+    esp_partition_pos_t pos = a->pos;
+    esp_image_metadata_t meta;
+    if (esp_image_get_metadata(&pos, &meta) == ESP_OK) {
+        a->len = meta.image_len;
+        a->ok = 1;
+    }
+    return 0;
+}
+
 static uint32_t running_image_size(const esp_partition_t *part)
 {
     static uint32_t cached;
     if (cached == 0 && part) {
-        esp_partition_pos_t pos;
-        esp_image_metadata_t meta;
-        pos.offset = part->address;
-        pos.size = part->size;
-        if (esp_image_get_metadata(&pos, &meta) == ESP_OK) {
-            cached = meta.image_len;
+        image_job_t a;
+        memset(&a, 0, sizeof(a));
+        a.pos.offset = part->address;
+        a.pos.size = part->size;
+        oih_esp_call_internal(image_job, &a);
+        if (a.ok) {
+            cached = a.len;
         }
     }
     return cached;
+}
+
+typedef struct {
+    nvs_stats_t stats;
+    esp_err_t err;
+} nvs_stats_job_t;
+
+static int nvs_stats_job(void *p)
+{
+    nvs_stats_job_t *a = (nvs_stats_job_t *)p;
+    nvs_stats_t stats;
+    esp_err_t err = nvs_get_stats(NULL, &stats);
+    a->err = err;
+    if (err == ESP_OK) {
+        a->stats = stats;
+    }
+    return 0;
 }
 
 int oih_pal_sysinfo(oih_sysinfo_t *out)
@@ -72,6 +111,7 @@ int oih_pal_sysinfo(oih_sysinfo_t *out)
     size_t total, free_now;
     int i;
 
+    memset(&nvs, 0, sizeof(nvs));
     memset(out, 0, sizeof(*out));
     esp_chip_info(&chip);
 
@@ -119,7 +159,16 @@ int oih_pal_sysinfo(oih_sysinfo_t *out)
         snprintf(name, sizeof(name), "app:%s", running->label);
         add_disk(out, name, running->size, running_image_size(running));
     }
-    if (nvs_get_stats(NULL, &nvs) == ESP_OK) {
+    {
+        nvs_stats_job_t job;
+        memset(&job, 0, sizeof(job));
+        job.err = ESP_FAIL;
+        oih_esp_call_internal(nvs_stats_job, &job);
+        if (job.err == ESP_OK) {
+            nvs = job.stats;
+        }
+    }
+    if (nvs.total_entries > 0) {
         /* NVS 以 32 字节的条目计 */
         add_disk(out, "nvs", (uint64_t)nvs.total_entries * 32u, (uint64_t)nvs.used_entries * 32u);
     }

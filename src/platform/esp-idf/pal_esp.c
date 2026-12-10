@@ -20,9 +20,11 @@
 #include "sdkconfig.h"
 
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/netdb.h"
@@ -155,6 +157,102 @@ bool oih_pal_queue_external(void)
 #endif
 }
 
+static bool ext_stack_wanted(void)
+{
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM_USE_MALLOC
+    /* 初代 ESP32 打开这项也不安全：任务栈在片外时不能调用 Wi-Fi / ROM。Kconfig 对它缺省关闭。 */
+    return oih_pal_queue_external();
+#else
+    return false;
+#endif
+}
+
+/* 栈在片外时，关缓存的调用（NVS、写 Flash）必须改到这颗片内栈的线程上。
+ * 它创建成功之后，网关线程才把栈放进 PSRAM。 */
+static TaskHandle_t s_internal_task;
+static QueueHandle_t s_internal_q;
+static StaticSemaphore_t s_internal_busy_buf;
+static SemaphoreHandle_t s_internal_busy;
+static StaticSemaphore_t s_internal_done_buf;
+static SemaphoreHandle_t s_internal_done;
+static int (*s_internal_fn)(void *);
+static void *s_internal_arg;
+static int s_internal_rc;
+
+#define INTERNAL_CALL_STACK 8192
+
+static void internal_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t token = 0;
+        if (xQueueReceive(s_internal_q, &token, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        s_internal_rc = s_internal_fn(s_internal_arg);
+        xSemaphoreGive(s_internal_done);
+    }
+}
+
+void oih_esp_internal_caller_start(void)
+{
+    if (!ext_stack_wanted() || s_internal_task) {
+        return;
+    }
+    s_internal_busy = xSemaphoreCreateMutexStatic(&s_internal_busy_buf);
+    s_internal_done = xSemaphoreCreateBinaryStatic(&s_internal_done_buf);
+    s_internal_q = xQueueCreate(1, sizeof(uint32_t));
+    if (!s_internal_q ||
+        xTaskCreatePinnedToCore(internal_worker, "oih_iram", INTERNAL_CALL_STACK, NULL, CONFIG_OIH_TASK_PRIORITY,
+                                &s_internal_task, tskNO_AFFINITY) != pdPASS) {
+        if (s_internal_q) {
+            vQueueDelete(s_internal_q);
+            s_internal_q = NULL;
+        }
+        s_internal_task = NULL;
+        ESP_LOGW("pal", "片内调用线程创建失败，线程栈留在片内（否则 NVS / 写 Flash 会在关缓存时访问片外栈）");
+        return;
+    }
+    ESP_LOGI("pal", "NVS 与写 Flash 改在 %u 字节的片内栈上执行，网关线程的栈可以放在 PSRAM",
+             (unsigned)INTERNAL_CALL_STACK);
+}
+
+bool oih_esp_internal_caller_ready(void)
+{
+    return s_internal_task != NULL;
+}
+
+int oih_esp_call_internal(int (*fn)(void *), void *arg)
+{
+    uint32_t token = 1;
+
+    if (!fn) {
+        return -1;
+    }
+    /* 没有这颗线程，或已经在它上面：直接执行。后者避免 NVS 里再写 NVS 时把自己堵死。 */
+    if (!s_internal_task || xTaskGetCurrentTaskHandle() == s_internal_task) {
+        return fn(arg);
+    }
+    xSemaphoreTake(s_internal_busy, portMAX_DELAY);
+    s_internal_fn = fn;
+    s_internal_arg = arg;
+    if (xQueueSend(s_internal_q, &token, portMAX_DELAY) != pdTRUE) {
+        xSemaphoreGive(s_internal_busy);
+        return fn(arg);
+    }
+    xSemaphoreTake(s_internal_done, portMAX_DELAY);
+    {
+        int rc = s_internal_rc;
+        xSemaphoreGive(s_internal_busy);
+        return rc;
+    }
+}
+
+bool oih_pal_thread_stack_external(void)
+{
+    return ext_stack_wanted() && s_internal_task != NULL;
+}
+
 size_t oih_pal_external_free(void)
 {
 #if CONFIG_SPIRAM_USE_MALLOC
@@ -190,6 +288,7 @@ struct oih_thread {
     void *arg;
     uint32_t stack;
     bool detached;
+    bool ext_stack; /* 栈在 PSRAM，结束时要用 vTaskDeleteWithCaps */
     TaskHandle_t task;
     struct oih_thread *next_live; /* 存活线程链表（受 s_reg_lock 保护） */
     StaticSemaphore_t done_buf;
@@ -350,17 +449,29 @@ static void thread_trampoline(void *p)
     s_threads_alive--;
     reg_unlock();
 
-    if (t->detached) {
-        free(t);
-    } else {
-        xSemaphoreGive(t->done); /* 之后不再访问 t：join 方可能立即释放它 */
+    {
+        bool ext = t->ext_stack;
+        if (t->detached) {
+            free(t);
+        } else {
+            xSemaphoreGive(t->done); /* 之后不再访问 t：join 方可能立即释放它 */
+        }
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        if (ext) {
+            /* 栈是我们用 heap_caps 分的，idle 任务不会收。自删会再起一个片内小任务来收。 */
+            vTaskDeleteWithCaps(NULL);
+        }
+#else
+        (void)ext;
+#endif
     }
-    vTaskDelete(NULL); /* TCB 与栈由 idle 任务回收 */
+    vTaskDelete(NULL); /* 动态创建的任务：TCB 与栈由 idle 任务回收 */
 }
 
 static oih_thread_t *thread_spawn(oih_thread_fn fn, void *arg, size_t stack_size, bool detached)
 {
     oih_thread_t *t = (oih_thread_t *)calloc(1, sizeof(*t));
+    BaseType_t created = pdFAIL;
     if (!t) {
         return NULL;
     }
@@ -383,8 +494,23 @@ static oih_thread_t *thread_spawn(oih_thread_fn fn, void *arg, size_t stack_size
         s_threads_peak = s_threads_alive;
     }
     reg_unlock();
-    /* 不绑核：双核芯片上由调度器分配。ESP-IDF 的栈深度以字节计。 */
-    if (xTaskCreatePinnedToCore(thread_trampoline, "oih", (uint32_t)stack_size, t, CONFIG_OIH_TASK_PRIORITY, NULL,
+    /* 不绑核：双核芯片上由调度器分配。ESP-IDF 的栈深度以字节计。
+     * 有外置 PSRAM 且芯片允许时，栈放片外，TCB 仍在片内。标志要在任务跑起来之前写上。
+     * 初代 ESP32 不允许栈放片外。 */
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    if (oih_pal_thread_stack_external()) {
+        t->ext_stack = true;
+        created = xTaskCreatePinnedToCoreWithCaps(thread_trampoline, "oih", (uint32_t)stack_size, t,
+                                                   CONFIG_OIH_TASK_PRIORITY, &t->task, tskNO_AFFINITY,
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (created != pdPASS) {
+            t->ext_stack = false;
+            ESP_LOGW("pal", "PSRAM 栈分配失败（%u 字节），退回片内", (unsigned)stack_size);
+        }
+    }
+#endif
+    if (created != pdPASS &&
+        xTaskCreatePinnedToCore(thread_trampoline, "oih", (uint32_t)stack_size, t, CONFIG_OIH_TASK_PRIORITY, NULL,
                                 tskNO_AFFINITY) != pdPASS) {
         reg_lock();
         s_threads_alive--;
@@ -420,7 +546,7 @@ int oih_thread_detached(oih_thread_fn fn, void *arg, size_t stack_size)
 
 /* ---------------- 片内内存 ---------------- */
 
-/* 线程栈（portFREERTOS_HEAP_CAPS）与小块分配落在这类内存里；外置 PSRAM 不算 */
+/* 小块分配和 TCB 落在这类内存里。网关线程的栈在芯片允许时放在 PSRAM，不在这里。 */
 #define PAL_MEM_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #define PAL_MEM_POLL_MS 50
 

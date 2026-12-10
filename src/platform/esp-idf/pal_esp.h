@@ -42,8 +42,15 @@ void oih_esp_thread_counts(uint32_t *alive, uint32_t *peak, uint32_t *failed);
 int oih_esp_core_samples(uint32_t *out, int max);
 
 /* ---- 片内内存 ----
- * 线程栈、4 KB 以下的块、lwIP 与 Wi-Fi 的缓冲只从片内 RAM 分配，有没有外置 PSRAM 都一样；
- * 内存够不够开新的流、够不够做一次 TLS 握手，看的是这个数。 */
+ * 4 KB 及以下的普通分配、任务控制块、Wi-Fi 的 DMA 缓冲留在片内。
+ * 芯片允许且 PSRAM 存在时，网关线程的栈在片外；关缓存的 NVS / 写 Flash 改由下面的片内线程执行。
+ * 内存够不够开新的流、够不够做一次 TLS 握手，看的是片内空闲。 */
+
+/* 准备一颗栈在片内的线程，供 NVS 和写 Flash 使用。没有 PSRAM 或不允许片外栈时什么都不做。 */
+void oih_esp_internal_caller_start(void);
+bool oih_esp_internal_caller_ready(void);
+/* 在片内栈上执行 fn(arg) 并返回 fn 的返回值。调用方栈已在片内，或这颗线程还没建好时，直接执行。 */
+int oih_esp_call_internal(int (*fn)(void *), void *arg);
 
 /* 片内空闲内存（字节）。min_block 非 0 时还要求有一块不小于它的连续空闲块（放得下一个线程栈），
  * 没有则返回 0。 */

@@ -71,6 +71,9 @@ void oih_pal_buffer_pool_flush(void);
  * 没有 PSRAM 的 ESP32 池预算是 0，这种小块仍马上归还片内。 */
 bool oih_pal_queue_external(void);
 size_t oih_pal_external_free(void);
+/* 网关线程的栈是否在片外。是的话内存闸门不再把栈算进片内用量。
+ * 初代 ESP32 的任务栈不能放片外（会碰到 Wi-Fi / ROM），那里始终返回 false。 */
+bool oih_pal_thread_stack_external(void);
 void *oih_pal_alloc_queue(size_t size);
 void oih_pal_free_queue(void *p);
 

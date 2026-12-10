@@ -7,6 +7,10 @@
 #include "nvs_flash.h"
 
 #include "oih_esp_store.h"
+#include "pal_esp.h"
+
+/* 调用方的栈可能在 PSRAM。NVS 读写真 Flash 时会关缓存，片外栈这时不能碰，
+ * 所以每条操作都挪到片内栈的线程上。参数结构在调用方栈上，只在关缓存之前和之后访问。 */
 
 typedef struct {
     nvs_handle_t h;
@@ -23,41 +27,116 @@ static int map_err(esp_err_t err)
     return OIH_KV_ERR; /* 含 ESP_ERR_NVS_INVALID_LENGTH（缓冲区放不下） */
 }
 
+typedef struct {
+    nvs_ctx_t *ctx;
+    const char *key;
+    char *buf;
+    const char *value;
+    size_t cap;
+    uint32_t u32;
+    uint32_t *u32_out;
+} nvs_job_t;
+
+static int job_get_str(void *p)
+{
+    nvs_job_t *a = (nvs_job_t *)p;
+    nvs_handle_t h = a->ctx->h;
+    const char *key = a->key;
+    char *buf = a->buf;
+    size_t len = a->cap;
+    return map_err(nvs_get_str(h, key, buf, &len));
+}
+
+static int job_set_str(void *p)
+{
+    nvs_job_t *a = (nvs_job_t *)p;
+    nvs_handle_t h = a->ctx->h;
+    const char *key = a->key;
+    const char *value = a->value;
+    return map_err(nvs_set_str(h, key, value));
+}
+
+static int job_get_u32(void *p)
+{
+    nvs_job_t *a = (nvs_job_t *)p;
+    nvs_handle_t h = a->ctx->h;
+    const char *key = a->key;
+    uint32_t *out = a->u32_out;
+    return map_err(nvs_get_u32(h, key, out));
+}
+
+static int job_set_u32(void *p)
+{
+    nvs_job_t *a = (nvs_job_t *)p;
+    nvs_handle_t h = a->ctx->h;
+    const char *key = a->key;
+    uint32_t value = a->u32;
+    return map_err(nvs_set_u32(h, key, value));
+}
+
+static int job_erase(void *p)
+{
+    nvs_job_t *a = (nvs_job_t *)p;
+    nvs_handle_t h = a->ctx->h;
+    const char *key = a->key;
+    esp_err_t err = nvs_erase_key(h, key);
+    return err == ESP_ERR_NVS_NOT_FOUND ? OIH_KV_OK : map_err(err);
+}
+
+static int job_erase_all(void *p)
+{
+    nvs_job_t *a = (nvs_job_t *)p;
+    nvs_handle_t h = a->ctx->h;
+    return map_err(nvs_erase_all(h));
+}
+
+static int job_commit(void *p)
+{
+    nvs_job_t *a = (nvs_job_t *)p;
+    nvs_handle_t h = a->ctx->h;
+    return map_err(nvs_commit(h));
+}
+
 static int nvs_kv_get_str(void *ctx, const char *key, char *buf, size_t cap)
 {
-    size_t len = cap;
-    return map_err(nvs_get_str(((nvs_ctx_t *)ctx)->h, key, buf, &len));
+    nvs_job_t a = {.ctx = (nvs_ctx_t *)ctx, .key = key, .buf = buf, .cap = cap};
+    return oih_esp_call_internal(job_get_str, &a);
 }
 
 static int nvs_kv_set_str(void *ctx, const char *key, const char *value)
 {
-    return map_err(nvs_set_str(((nvs_ctx_t *)ctx)->h, key, value));
+    nvs_job_t a = {.ctx = (nvs_ctx_t *)ctx, .key = key, .value = value};
+    return oih_esp_call_internal(job_set_str, &a);
 }
 
 static int nvs_kv_get_u32(void *ctx, const char *key, uint32_t *out)
 {
-    return map_err(nvs_get_u32(((nvs_ctx_t *)ctx)->h, key, out));
+    nvs_job_t a = {.ctx = (nvs_ctx_t *)ctx, .key = key, .u32_out = out};
+    return oih_esp_call_internal(job_get_u32, &a);
 }
 
 static int nvs_kv_set_u32(void *ctx, const char *key, uint32_t value)
 {
-    return map_err(nvs_set_u32(((nvs_ctx_t *)ctx)->h, key, value));
+    nvs_job_t a = {.ctx = (nvs_ctx_t *)ctx, .key = key, .u32 = value};
+    return oih_esp_call_internal(job_set_u32, &a);
 }
 
 static int nvs_kv_erase(void *ctx, const char *key)
 {
-    esp_err_t err = nvs_erase_key(((nvs_ctx_t *)ctx)->h, key);
-    return err == ESP_ERR_NVS_NOT_FOUND ? OIH_KV_OK : map_err(err);
+    nvs_job_t a = {.ctx = (nvs_ctx_t *)ctx, .key = key};
+    return oih_esp_call_internal(job_erase, &a);
 }
 
 static int nvs_kv_erase_all(void *ctx)
 {
-    return map_err(nvs_erase_all(((nvs_ctx_t *)ctx)->h));
+    nvs_job_t a = {.ctx = (nvs_ctx_t *)ctx};
+    return oih_esp_call_internal(job_erase_all, &a);
 }
 
 static int nvs_kv_commit(void *ctx)
 {
-    return map_err(nvs_commit(((nvs_ctx_t *)ctx)->h));
+    nvs_job_t a = {.ctx = (nvs_ctx_t *)ctx};
+    return oih_esp_call_internal(job_commit, &a);
 }
 
 static const oih_kv_ops_t k_nvs_ops = {
@@ -89,5 +168,6 @@ int oih_kv_nvs_open(const char *name_space, const oih_kv_ops_t **ops, void **ctx
     }
     *ops = &k_nvs_ops;
     *ctx = c;
+    oih_esp_internal_caller_start();
     return OIH_KV_OK;
 }

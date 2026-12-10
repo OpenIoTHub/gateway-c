@@ -18,6 +18,7 @@
 
 #include "cJSON.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -36,6 +37,8 @@
 #endif
 
 #include "app_config.h"
+#include "oih/oih_pal.h"
+#include "pal_esp.h"
 #include "web_i18n.h"
 #include "net.h"
 #include "prov_ble.h"
@@ -776,6 +779,9 @@ void provisioning_run(int timeout_sec)
     http_cfg.lru_purge_enable = true;
     http_cfg.max_uri_handlers = 12;
     http_cfg.stack_size = 8192;
+    if (oih_pal_thread_stack_external()) {
+        http_cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    }
     ESP_ERROR_CHECK(httpd_start(&srv, &http_cfg));
     httpd_register_uri_handler(srv, &u_index);
     httpd_register_uri_handler(srv, &u_scan);

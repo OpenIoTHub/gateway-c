@@ -33,6 +33,7 @@
 #include "prov_boot.h"
 #include "prov_env.h"
 #include "oih/oih_net.h"
+#include "oih/oih_pal.h"
 #include "oih/oih_util.h"
 #include "pal_esp.h"
 
@@ -408,6 +409,98 @@ static esp_err_t ota_page_get(httpd_req_t *req)
     return rc;
 }
 
+/* 网页任务的栈在 PSRAM 时，写 Flash 会关缓存，不能在那条栈上做。参数先抄进片内栈再调用。 */
+typedef struct {
+    const esp_partition_t *part;
+    size_t size;
+    esp_ota_handle_t handle;
+    const void *buf;
+    esp_err_t err;
+} ota_job_t;
+
+static int ota_begin_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    const esp_partition_t *part = a->part;
+    size_t size = a->size;
+    esp_ota_handle_t h = 0;
+    esp_err_t err = esp_ota_begin(part, size, &h);
+    a->handle = h;
+    a->err = err;
+    return 0;
+}
+
+static int ota_write_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    esp_ota_handle_t h = a->handle;
+    const void *buf = a->buf;
+    size_t n = a->size;
+    esp_err_t err = esp_ota_write(h, buf, n);
+    a->err = err;
+    return 0;
+}
+
+static int ota_end_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    esp_ota_handle_t h = a->handle;
+    a->err = esp_ota_end(h);
+    return 0;
+}
+
+static int ota_abort_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    esp_ota_handle_t h = a->handle;
+    a->err = esp_ota_abort(h);
+    return 0;
+}
+
+static int ota_boot_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    const esp_partition_t *part = a->part;
+    a->err = esp_ota_set_boot_partition(part);
+    return 0;
+}
+
+static esp_err_t ota_call_begin(const esp_partition_t *part, esp_ota_handle_t *out)
+{
+    ota_job_t a = {.part = part, .size = OTA_WITH_SEQUENTIAL_WRITES};
+    oih_esp_call_internal(ota_begin_job, &a);
+    *out = a.handle;
+    return a.err;
+}
+
+static esp_err_t ota_call_write(esp_ota_handle_t handle, const void *buf, size_t n)
+{
+    ota_job_t a = {.handle = handle, .buf = buf, .size = n};
+    oih_esp_call_internal(ota_write_job, &a);
+    return a.err;
+}
+
+static esp_err_t ota_call_end(esp_ota_handle_t handle)
+{
+    ota_job_t a = {.handle = handle};
+    oih_esp_call_internal(ota_end_job, &a);
+    return a.err;
+}
+
+static esp_err_t ota_call_abort(esp_ota_handle_t handle)
+{
+    ota_job_t a = {.handle = handle};
+    oih_esp_call_internal(ota_abort_job, &a);
+    return a.err;
+}
+
+static esp_err_t ota_call_set_boot(const esp_partition_t *part)
+{
+    ota_job_t a = {.part = part};
+    oih_esp_call_internal(ota_boot_job, &a);
+    return a.err;
+}
+
 static esp_err_t ota_post(httpd_req_t *req)
 {
     const esp_partition_t *upd;
@@ -426,12 +519,13 @@ static esp_err_t ota_post(httpd_req_t *req)
     if (req->content_len <= 0 || (size_t)req->content_len > upd->size) {
         return send_text(req, "400 Bad Request", "固件大小不合法（为空或超过 OTA 分区）");
     }
+    /* 必须 ≤ SPIRAM_MALLOC_ALWAYSINTERNAL：写 Flash 关缓存时驱动会读这块缓冲。 */
     buf = (char *)malloc(2048);
     if (!buf) {
         return httpd_resp_send_500(req);
     }
     ESP_LOGI(TAG, "开始升级：%d 字节 → 分区 %s", (int)req->content_len, upd->label);
-    err = esp_ota_begin(upd, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+    err = ota_call_begin(upd, &handle);
     remaining = (int)req->content_len;
     while (err == ESP_OK && remaining > 0) {
         int n = httpd_req_recv(req, buf, remaining < 2048 ? (size_t)remaining : 2048);
@@ -440,24 +534,24 @@ static esp_err_t ota_post(httpd_req_t *req)
         }
         if (n <= 0) {
             ESP_LOGW(TAG, "升级中断：上传连接断开");
-            esp_ota_abort(handle);
+            ota_call_abort(handle);
             free(buf);
             return ESP_FAIL;
         }
-        err = esp_ota_write(handle, buf, (size_t)n); /* 开头的镜像头不属于本芯片时在这里报错 */
+        err = ota_call_write(handle, buf, (size_t)n); /* 开头的镜像头不属于本芯片时在这里报错 */
         remaining -= n;
     }
     free(buf);
     if (err != ESP_OK) {
         if (handle) {
-            esp_ota_abort(handle);
+            ota_call_abort(handle);
         }
         ESP_LOGE(TAG, "升级失败：%s", esp_err_to_name(err));
         return send_text(req, "400 Bad Request", "升级失败：不是本芯片的固件，或写入 Flash 出错");
     }
-    err = esp_ota_end(handle); /* 校验镜像的 SHA-256 */
+    err = ota_call_end(handle); /* 校验镜像的 SHA-256 */
     if (err == ESP_OK) {
-        err = esp_ota_set_boot_partition(upd);
+        err = ota_call_set_boot(upd);
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "升级失败：%s", esp_err_to_name(err));
@@ -703,6 +797,10 @@ esp_err_t web_ui_start(int port)
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 3; /* 套接字留给转发的流 */
     cfg.stack_size = 12288; /* 从服务器申请配置时，gRPC 客户端在这个任务里跑 */
+    /* 这 12 KB 一直占着。芯片允许时放进 PSRAM；写 Flash 已改到片内线程，不会在关缓存时碰到这条栈。 */
+    if (oih_pal_thread_stack_external()) {
+        cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    }
     cfg.max_uri_handlers = 16;
     err = httpd_start(&srv, &cfg);
     if (err != ESP_OK) {
