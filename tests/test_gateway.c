@@ -1897,6 +1897,19 @@ static void test_mem_gate_external(void)
     free(back);
 }
 
+/* 169.254 不能当转发目标：以前会真的去连，同一地址能堆出十几条套接字。 */
+static void test_refuse_link_local_dial(void)
+{
+    char err[80] = "";
+    uint64_t t0 = oih_pal_now_ms();
+    oih_stream_t *io = oih_stream_tcp_dial("169.254.228.68", 55443, 5000, err, sizeof(err));
+
+    CHECK(io == NULL);
+    CHECK(strcmp(err, "link-local address") == 0);
+    CHECK(oih_pal_now_ms() - t0 < 1000);
+    CHECK(oih_stream_udp_dial("169.254.228.68", 9, OIH_AF_INET) == NULL);
+}
+
 int main(void)
 {
     oih_gateway_config_t cfg;
@@ -1913,6 +1926,7 @@ int main(void)
     int i;
 
     test_init();
+    test_refuse_link_local_dial();
     g_cb_mx = oih_mutex_new();
     REQUIRE(g_cb_mx != NULL);
     g_listener = test_listen(&g_server_port);
