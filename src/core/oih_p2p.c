@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "oih/oih_log.h"
+#include "oih/oih_pal.h"
 #include "oih_internal.h"
 
 static const char *TAG = "p2p";
@@ -191,9 +192,10 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
 
     OIH_LOGD(TAG, "handshake done, starting yamux");
     sess = oih_yamux_create(kcp, &gw->cfg.mux);
-    /* KCP 与会话的线程、缓冲已经分配，其上的流各自再过内存闸门。会话存活期间留着 KCP 收发队列
-     * 保底的那几段：队列超出这部分的增长跟着空闲内存走（cfg.kcp.mem_room） */
-    oih_gw_mem_hold(gw, resv, oih_kcp_tight_mem(&gw->cfg.kcp));
+    /* KCP 与会话的线程、缓冲已经分配，其上的流各自再过内存闸门。
+     * 队列在片内时，会话存活期间留着保底的那几段（约 11 KiB）：超出这部分的增长跟着空闲内存走。
+     * 队列在外置 PSRAM 时不占片内预留，否则两条 P2P 会话就会把新的 TCP 流挡在闸门外。 */
+    oih_gw_mem_hold(gw, resv, oih_pal_queue_external() ? 0 : oih_kcp_tight_mem(&gw->cfg.kcp));
     if (!sess) {
         goto fail;
     }

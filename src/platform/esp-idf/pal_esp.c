@@ -141,6 +141,48 @@ size_t oih_pal_buffer_pool_budget(void)
 #endif
 }
 
+bool oih_pal_queue_external(void)
+{
+#if CONFIG_SPIRAM_USE_MALLOC
+    /* PSRAM 在进 app_main 之前就加进堆了，结果不会再变。KCP 每收一段都来问。 */
+    static int cached = -1;
+    if (cached < 0) {
+        cached = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0 ? 1 : 0;
+    }
+    return cached != 0;
+#else
+    return false;
+#endif
+}
+
+size_t oih_pal_external_free(void)
+{
+#if CONFIG_SPIRAM_USE_MALLOC
+    if (oih_pal_queue_external()) {
+        return heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    }
+#endif
+    return 0;
+}
+
+void *oih_pal_alloc_queue(size_t size)
+{
+#if CONFIG_SPIRAM_USE_MALLOC
+    if (oih_pal_queue_external()) {
+        void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (p || size == 0) {
+            return p;
+        }
+    }
+#endif
+    return malloc(size);
+}
+
+void oih_pal_free_queue(void *p)
+{
+    free(p);
+}
+
 /* ---------------- 线程 ---------------- */
 
 struct oih_thread {

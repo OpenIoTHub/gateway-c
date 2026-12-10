@@ -9,6 +9,7 @@
 
 #include "oih/oih_log.h"
 #include "oih/oih_net.h"
+#include "oih/oih_pal.h"
 #include "oih_internal.h"
 
 static const char *TAG = "gateway";
@@ -476,8 +477,16 @@ static size_t gw_mem_room(void *user)
 {
     oih_gateway_t *gw = (oih_gateway_t *)user;
     const oih_mem_gate_t *g = &gw->cfg.mem;
-    size_t avail = g->available(g->user);
+    size_t avail;
     size_t pending;
+
+    /* 段在外置 PSRAM 里：窗口按那边的空闲来，不要用所剩无几的片内内存把 P2P 收窄。 */
+    if (oih_pal_queue_external()) {
+        size_t ext = oih_pal_external_free();
+        size_t keep = 256u * 1024u;
+        return ext > keep ? ext - keep : 0;
+    }
+    avail = g->available(g->user);
 
     oih_mutex_lock(gw->mem_mx);
     pending = gw->mem_pending + gw->mem_held;

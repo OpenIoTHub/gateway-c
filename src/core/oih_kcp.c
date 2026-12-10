@@ -419,6 +419,13 @@ static kcp_sess_t *kcp_new(oih_sock_t *sock, const oih_addr_t *remote, uint32_t 
 {
     kcp_sess_t *k = (kcp_sess_t *)calloc(1, sizeof(*k));
     bool fec;
+    static int queue_alloc_ready;
+
+    if (!queue_alloc_ready) {
+        /* 有外置 PSRAM 时，段和发送缓冲放那边，不再挤片内。桌面上这两个函数就是 malloc / free。 */
+        ikcp_allocator(oih_pal_alloc_queue, oih_pal_free_queue);
+        queue_alloc_ready = 1;
+    }
 
     if (!k) {
         oih_sock_close(sock);

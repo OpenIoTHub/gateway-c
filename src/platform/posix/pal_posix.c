@@ -121,6 +121,26 @@ size_t oih_pal_buffer_pool_budget(void)
     return 512u * 1024u;
 }
 
+bool oih_pal_queue_external(void)
+{
+    return false;
+}
+
+size_t oih_pal_external_free(void)
+{
+    return 0;
+}
+
+void *oih_pal_alloc_queue(size_t size)
+{
+    return malloc(size);
+}
+
+void oih_pal_free_queue(void *p)
+{
+    free(p);
+}
+
 /* ---------------- 线程 ---------------- */
 
 struct oih_thread {
