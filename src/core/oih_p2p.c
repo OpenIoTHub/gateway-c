@@ -130,6 +130,7 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
     }
 
     /* 新建 UDP 套接字并探测它的外网映射 */
+    oih_pal_socket_purpose("P2P");
     sock = oih_sock_udp_open(api.family, NULL, 0);
     if (!sock) {
         OIH_LOGW(TAG, "创建 UDP 套接字失败");

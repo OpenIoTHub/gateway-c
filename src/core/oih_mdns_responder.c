@@ -733,6 +733,7 @@ oih_mdns_responder_t *oih_mdns_responder_start(const oih_mdns_service_t *svc)
         oih_mdns_responder_free(r);
         return NULL;
     }
+    oih_pal_socket_purpose("mDNS 通告");
     r->sock = oih_sock_udp_open(OIH_AF_INET, &bind_addr, OIH_UDP_REUSEADDR);
     if (!r->sock) {
         OIH_LOGW(TAG, "mDNS 通告失败: 无法绑定 UDP %d", MDNS_PORT);

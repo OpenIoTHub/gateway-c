@@ -166,6 +166,9 @@ void oih_sock_close(oih_sock_t *s);
 /* 本进程还能再占多少个套接字。0 表示不设上限（桌面）。
  * ESP 上 lwIP 的套接字表很小，要给内置网页留出空位，所以这里是扣掉那部分之后的名额。 */
 int oih_pal_socket_budget(void);
+/* 给本线程接下来申请的套接字起个名字。名额用完而等待时，日志里会带上这个名字。
+ * 不调用时按 TCP / UDP 和地址来写。桌面不设名额，调用无效果。 */
+void oih_pal_socket_purpose(const char *why);
 /* 为本线程预留 n 个名额，随后创建的套接字会用掉。名额不够时等到 timeout_ms。
  * budget 为 0 时立刻成功。成功返回 1。 */
 int oih_pal_socket_prepare(int n, int timeout_ms);

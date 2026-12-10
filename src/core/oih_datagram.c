@@ -460,6 +460,7 @@ bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config,
     b6.family = OIH_AF_INET6;
     /* 能力参数 broadcast、multicast（§6.4）：IPv4 套接字能发往广播与组播地址 */
     err[0] = '\0';
+    oih_pal_socket_purpose("datagram");
     d->v4 = oih_sock_udp_open_err(OIH_AF_INET, &b4, OIH_UDP_BROADCAST | OIH_UDP_MCAST_TTL1, err, sizeof(err));
     if (!d->v4 && port) {
         /* 指定了端口：IPv4 绑不上就整条流失败（§6.4） */
@@ -468,6 +469,7 @@ bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config,
         return dg_fail(gw, io, msg, true);
     }
     /* IPV6_V6ONLY：不和 IPv4 的同一端口冲突；绑不上就是 IPv6 不可用 */
+    oih_pal_socket_purpose("datagram");
     d->v6 = oih_sock_udp_open(OIH_AF_INET6, &b6, OIH_UDP_V6ONLY);
     if (!d->v6 && port) {
         OIH_LOGI(TAG, "IPv6 绑不上 UDP 端口 %u，这条流只用 IPv4", (unsigned)port);

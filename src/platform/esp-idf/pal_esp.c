@@ -878,6 +878,63 @@ static oih_mutex_t *s_slot_mx;
 static oih_cond_t *s_slot_cv;
 static int s_slot_live;
 static __thread int s_slot_prepared;
+static __thread char s_slot_why[96];
+
+void oih_pal_socket_purpose(const char *why)
+{
+    if (!why || !why[0]) {
+        s_slot_why[0] = '\0';
+        return;
+    }
+    snprintf(s_slot_why, sizeof(s_slot_why), "%s", why);
+}
+
+/* 取出并清掉本线程标的用途。没标过时 out 为空串。 */
+static void slot_purpose_take(char *out, size_t cap)
+{
+    if (s_slot_why[0]) {
+        snprintf(out, cap, "%s", s_slot_why);
+        s_slot_why[0] = '\0';
+    } else if (cap > 0) {
+        out[0] = '\0';
+    }
+}
+
+static void fmt_endpoint(const oih_addr_t *a, int family, char *buf, size_t cap)
+{
+    char ip[48];
+    uint16_t port = a ? a->port : 0;
+    int fam = a && a->family ? a->family : family;
+
+    ip[0] = '\0';
+    if (a && fam == OIH_AF_INET && (a->ip[0] | a->ip[1] | a->ip[2] | a->ip[3])) {
+        snprintf(ip, sizeof(ip), "%u.%u.%u.%u", a->ip[0], a->ip[1], a->ip[2], a->ip[3]);
+    } else if (a && fam == OIH_AF_INET6) {
+        int i, any = 1;
+        for (i = 0; i < 16; i++) {
+            if (a->ip[i]) {
+                any = 0;
+                break;
+            }
+        }
+#if LWIP_IPV6
+        if (!any && !inet_ntop(AF_INET6, a->ip, ip, sizeof(ip))) {
+            ip[0] = '\0';
+        }
+#else
+        (void)any;
+#endif
+    }
+    if (ip[0] && port) {
+        snprintf(buf, cap, "%s:%u", ip, (unsigned)port);
+    } else if (ip[0]) {
+        snprintf(buf, cap, "%s", ip);
+    } else if (port) {
+        snprintf(buf, cap, "%s 端口 %u", fam == OIH_AF_INET6 ? "IPv6" : "IPv4", (unsigned)port);
+    } else {
+        snprintf(buf, cap, "%s 临时端口", fam == OIH_AF_INET6 ? "IPv6" : "IPv4");
+    }
+}
 
 static void slot_init(void)
 {
@@ -901,11 +958,15 @@ int oih_pal_socket_budget(void)
     return budget;
 }
 
-static int slot_take(int n, int timeout_ms, int prepared)
+static int slot_take(int n, int timeout_ms, int prepared, const char *why)
 {
     int budget = oih_pal_socket_budget();
     uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
     int waited = 0;
+
+    if (!why || !why[0]) {
+        why = "未注明的请求";
+    }
 
     slot_init();
     if (n <= 0) {
@@ -929,7 +990,7 @@ static int slot_take(int n, int timeout_ms, int prepared)
             return 0;
         }
         if (!waited) {
-            ESP_LOGW("pal", "套接字名额用完（在用 %d / %d），等待别的连接关掉", s_slot_live, budget);
+            ESP_LOGW("pal", "套接字名额用完（在用 %d / %d），正在申请：%s，等待别的连接关掉", s_slot_live, budget, why);
             waited = 1;
         }
         {
@@ -945,10 +1006,13 @@ static int slot_take(int n, int timeout_ms, int prepared)
 
 int oih_pal_socket_prepare(int n, int timeout_ms)
 {
+    char why[96];
+
     if (n <= 0) {
         return 1;
     }
-    return slot_take(n, timeout_ms, 1);
+    slot_purpose_take(why, sizeof(why));
+    return slot_take(n, timeout_ms, 1, why[0] ? why : "预留套接字");
 }
 
 void oih_pal_socket_cancel(int n)
@@ -973,13 +1037,13 @@ void oih_pal_socket_cancel(int n)
 }
 
 /* 创建套接字之前占一个名额。本线程 prepare 过的名额直接用掉，不再占新的。 */
-static int slot_claim(int timeout_ms)
+static int slot_claim(int timeout_ms, const char *why)
 {
     if (s_slot_prepared > 0) {
         s_slot_prepared--;
         return 1;
     }
-    return slot_take(1, timeout_ms, 0);
+    return slot_take(1, timeout_ms, 0, why);
 }
 
 static void slot_release(void)
@@ -1001,10 +1065,10 @@ static void close_counted_fd(int fd)
     slot_release();
 }
 
-static int open_counted_socket(int domain, int type, int proto, int timeout_ms)
+static int open_counted_socket(int domain, int type, int proto, int timeout_ms, const char *why)
 {
     int fd;
-    if (!slot_claim(timeout_ms)) {
+    if (!slot_claim(timeout_ms, why)) {
         errno = ENFILE;
         return -1;
     }
@@ -1140,6 +1204,15 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
         return NULL;
     }
     {
+        char why[192], ep[64], noted[96];
+
+        fmt_endpoint(addr, ss.ss_family == AF_INET6 ? OIH_AF_INET6 : OIH_AF_INET, ep, sizeof(ep));
+        slot_purpose_take(noted, sizeof(noted));
+        if (noted[0]) {
+            snprintf(why, sizeof(why), "%s %s", noted, ep);
+        } else {
+            snprintf(why, sizeof(why), "TCP %s", ep);
+        }
         fd = -1;
         for (;;) {
             int left = timeout_ms;
@@ -1151,7 +1224,7 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
                 }
                 left = (int)(deadline - now);
             }
-            fd = open_counted_socket(ss.ss_family, SOCK_STREAM, IPPROTO_TCP, left > 0 ? left : 0);
+            fd = open_counted_socket(ss.ss_family, SOCK_STREAM, IPPROTO_TCP, left > 0 ? left : 0, why);
             if (fd >= 0) {
                 break;
             }
@@ -1212,7 +1285,14 @@ oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int 
     socklen_t slen;
     int fd = -1, one = 1;
     oih_addr_t any;
+    char why[96], noted[96];
 
+    slot_purpose_take(noted, sizeof(noted));
+    if (noted[0]) {
+        snprintf(why, sizeof(why), "%s", noted);
+    } else {
+        snprintf(why, sizeof(why), "TCP 监听端口 %u", (unsigned)port);
+    }
     if (bind_addr) {
         any = *bind_addr;
         any.port = port;
@@ -1221,7 +1301,7 @@ oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int 
         any.port = port;
 #if LWIP_IPV6
         any.family = OIH_AF_INET6; /* [::] 双栈，失败再退回 IPv4 */
-        fd = open_counted_socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP, 1000);
+        fd = open_counted_socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP, 1000, why);
         if (fd < 0) {
             any.family = OIH_AF_INET;
         }
@@ -1231,12 +1311,12 @@ oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int 
     }
     if (fd < 0) {
 #if LWIP_IPV6
-        fd = open_counted_socket(any.family == OIH_AF_INET6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP, 1000);
+        fd = open_counted_socket(any.family == OIH_AF_INET6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP, 1000, why);
 #else
         if (any.family != OIH_AF_INET) {
             return NULL;
         }
-        fd = open_counted_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, 1000);
+        fd = open_counted_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP, 1000, why);
 #endif
     }
     if (fd < 0) {
@@ -1294,7 +1374,7 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
         }
         set_nonblocking(fd);
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        if (!slot_claim(0)) {
+        if (!slot_claim(0, "接受 TCP 连接")) {
             /* 名额留给已经在进行的连接。这个已接受的描述符还没入账，直接关掉。 */
             closesocket(fd);
             oih_pal_sleep_ms(20);
@@ -1326,7 +1406,18 @@ oih_sock_t *oih_sock_udp_open_err(int family, const oih_addr_t *bind_addr, int f
         set_err(err, errcap, "IPv6 is not enabled in this firmware", 0); /* CONFIG_LWIP_IPV6=n */
         return NULL;
     }
-    fd = open_counted_socket(ss.ss_family, SOCK_DGRAM, IPPROTO_UDP, 1500);
+    {
+        char why[192], ep[64], noted[96];
+
+        fmt_endpoint(&any, any.family, ep, sizeof(ep));
+        slot_purpose_take(noted, sizeof(noted));
+        if (noted[0]) {
+            snprintf(why, sizeof(why), "%s %s", noted, ep);
+        } else {
+            snprintf(why, sizeof(why), "UDP %s", ep);
+        }
+        fd = open_counted_socket(ss.ss_family, SOCK_DGRAM, IPPROTO_UDP, 1500, why);
+    }
     if (fd < 0) {
         set_err(err, errcap, "socket", errno);
         return NULL;

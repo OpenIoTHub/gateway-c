@@ -136,6 +136,11 @@ int oih_pal_socket_budget(void)
     return 0;
 }
 
+void oih_pal_socket_purpose(const char *why)
+{
+    (void)why;
+}
+
 int oih_pal_socket_prepare(int n, int timeout_ms)
 {
     (void)n;

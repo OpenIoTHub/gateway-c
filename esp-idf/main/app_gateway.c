@@ -373,7 +373,7 @@ int app_gateway_start(void)
     }
     apply_ram_buffers(&cfg);
     /* Kconfig 的 8 条是按片内内存定的。有外置 PSRAM 时线程栈和转发缓冲都不在片内，
-     * 8 条不够一次网页打开的并行连接，多出来的会被回 RST。套接字名额大约 28，这里留一点给会话本身。 */
+     * 8 条不够一次网页打开的并行连接，多出来的会被回 RST。套接字名额大约 44，这里留一点给会话本身。 */
     if (ext_ram() > 0) {
         if (cfg.mux.max_streams < 24) {
             cfg.mux.max_streams = 24;

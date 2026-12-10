@@ -1191,6 +1191,7 @@ static int session_open(void)
         prepare_ms = 30000;
     }
     /* IPv4 和 IPv6 各要一个套接字。先一起预留，避免只拿到一个再卡在第二个名额上。 */
+    oih_pal_socket_purpose("mDNS 查询");
     if (!oih_pal_socket_prepare(2, prepare_ms)) {
         free(buf);
         return 0;

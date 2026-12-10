@@ -133,6 +133,7 @@ oih_stream_t *oih_stream_tcp_dial(const char *host, int port, int timeout_ms, ch
                 t = 1;
             }
         }
+        oih_pal_socket_purpose("TCP连接");
         sock = oih_sock_tcp_connect(&addrs[i], t, err, errcap);
         if (sock) {
             oih_stream_t *io = oih_stream_from_sock(sock, 0);
@@ -160,6 +161,7 @@ oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family)
     if (oih_pal_resolve(host, (uint16_t)port, family, &addr, 1) <= 0) {
         return NULL;
     }
+    oih_pal_socket_purpose("UDP连接");
     sock = oih_sock_udp_open(addr.family, NULL, 0);
     if (!sock) {
         return NULL;

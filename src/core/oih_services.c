@@ -373,6 +373,7 @@ static void scan_worker(void *arg)
 
         a = c->addr;
         a.port = (uint16_t)port;
+        oih_pal_socket_purpose("端口扫描");
         s = oih_sock_tcp_connect(&a, c->timeout_ms, NULL, 0);
         if (s) {
             oih_sock_close(s);
@@ -430,7 +431,7 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
         workers = end - start + 1;
     }
     {
-        /* 桌面不设套接字上限。ESP 上一次扫 32 个端口会把整张套接字表占满，网页连接跟着失败。 */
+        /* 桌面不设套接字上限。ESP 上一次扫很多端口会把套接字名额占满，网页连接跟着失败。 */
         int budget = oih_pal_socket_budget();
         int cap = budget > 0 ? budget / 2 : workers;
         if (cap < 1) {
@@ -680,6 +681,7 @@ static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char
     memset(&bind_addr, 0, sizeof(bind_addr));
     bind_addr.family = group.family;
     bind_addr.port = (uint16_t)port;
+    oih_pal_socket_purpose("组播接收");
     sock = oih_sock_udp_open(group.family, &bind_addr, OIH_UDP_REUSEADDR);
     if (!sock) {
         OIH_LOGW(TAG, "ListenMulticastUDP: 绑定端口 %d 失败", port);
@@ -849,6 +851,7 @@ static bool local_global_ipv6(char *out, size_t cap)
     if (oih_addr_parse("2001:4860:4860::8888", 53, &probe) != OIH_OK) {
         return false;
     }
+    oih_pal_socket_purpose("查询本机 IPv6");
     s = oih_sock_udp_open(OIH_AF_INET6, NULL, 0);
     if (!s) {
         return false;

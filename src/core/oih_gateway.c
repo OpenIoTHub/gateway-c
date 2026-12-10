@@ -131,6 +131,7 @@ static uint32_t builtin_caps(const oih_gateway_config_t *cfg)
     caps |= OIH_CAP_MATTER; /* 浏览要用 mDNS 浏览器；固件裁掉 oih_mdns.c 时不提供 */
 #endif
     /* GetIPv6Addr：系统带 IPv6 协议栈才提供 */
+    oih_pal_socket_purpose("探测 IPv6");
     s = oih_sock_udp_open(OIH_AF_INET6, NULL, 0);
     if (s) {
         oih_sock_close(s);
