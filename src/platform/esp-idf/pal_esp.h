@@ -59,6 +59,9 @@ size_t oih_esp_mem_free(size_t min_block);
 /* 等到片内空闲内存不少于 need、且有不小于 min_block 的连续块。timeout_ms 内等不到返回 false。 */
 bool oih_esp_mem_wait(size_t need, size_t min_block, int timeout_ms);
 
+/* 打印网关自己占着的套接字：总数，以及每种来源各占几个。 */
+void oih_esp_log_socket_holders(void);
+
 #ifdef __cplusplus
 }
 #endif

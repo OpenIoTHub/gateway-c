@@ -880,6 +880,51 @@ static int s_slot_live;
 static __thread int s_slot_prepared;
 static __thread char s_slot_why[96];
 
+/* 每个已占名额的来源。fd >= 0 是已经打开的套接字，-1 是预留了还没 socket()。 */
+#define SLOT_WHY_LEN  64
+#define SLOT_PREP_MAX 16
+typedef struct {
+    int fd;
+    char why[SLOT_WHY_LEN];
+    bool used;
+} slot_ent_t;
+static slot_ent_t s_slot_ent[CONFIG_LWIP_MAX_SOCKETS];
+static __thread int s_prep_idx[SLOT_PREP_MAX];
+static __thread int s_prep_n;
+static __thread int s_claim_idx = -1;
+
+static int slot_ent_alloc(const char *why)
+{
+    int i;
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (!s_slot_ent[i].used) {
+            s_slot_ent[i].used = true;
+            s_slot_ent[i].fd = -1;
+            snprintf(s_slot_ent[i].why, sizeof(s_slot_ent[i].why), "%s", why && why[0] ? why : "未注明");
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void slot_ent_free_idx(int idx)
+{
+    if (idx >= 0 && idx < CONFIG_LWIP_MAX_SOCKETS) {
+        s_slot_ent[idx].used = false;
+    }
+}
+
+static void slot_ent_free_fd(int fd)
+{
+    int i;
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (s_slot_ent[i].used && s_slot_ent[i].fd == fd) {
+            s_slot_ent[i].used = false;
+            return;
+        }
+    }
+}
+
 void oih_pal_socket_purpose(const char *why)
 {
     if (!why || !why[0]) {
@@ -958,6 +1003,58 @@ int oih_pal_socket_budget(void)
     return budget;
 }
 
+/* 调用者持有 s_slot_mx。相同来源合并，数量多的排在前面。 */
+static void slot_log_holders_locked(void)
+{
+    typedef struct {
+        int ent;
+        int n;
+    } slot_grp_t;
+    slot_grp_t grp[CONFIG_LWIP_MAX_SOCKETS];
+    int i, j, ng = 0, budget = oih_pal_socket_budget();
+
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (!s_slot_ent[i].used) {
+            continue;
+        }
+        for (j = 0; j < ng; j++) {
+            if (strcmp(s_slot_ent[grp[j].ent].why, s_slot_ent[i].why) == 0) {
+                grp[j].n++;
+                break;
+            }
+        }
+        if (j == ng && ng < CONFIG_LWIP_MAX_SOCKETS) {
+            grp[ng].ent = i;
+            grp[ng].n = 1;
+            ng++;
+        }
+    }
+    for (i = 1; i < ng; i++) {
+        slot_grp_t key = grp[i];
+        j = i;
+        while (j > 0 && grp[j - 1].n < key.n) {
+            grp[j] = grp[j - 1];
+            j--;
+        }
+        grp[j] = key;
+    }
+    ESP_LOGI("pal", "套接字占用：在用 %d / %d", s_slot_live, budget);
+    for (i = 0; i < ng; i++) {
+        ESP_LOGI("pal", "套接字来源：%s ×%d", s_slot_ent[grp[i].ent].why, grp[i].n);
+    }
+}
+
+void oih_esp_log_socket_holders(void)
+{
+    slot_init();
+    if (!s_slot_mx) {
+        return;
+    }
+    oih_mutex_lock(s_slot_mx);
+    slot_log_holders_locked();
+    oih_mutex_unlock(s_slot_mx);
+}
+
 static int slot_take(int n, int timeout_ms, int prepared, const char *why)
 {
     int budget = oih_pal_socket_budget();
@@ -978,9 +1075,20 @@ static int slot_take(int n, int timeout_ms, int prepared, const char *why)
     oih_mutex_lock(s_slot_mx);
     for (;;) {
         if (s_slot_live + n <= budget) {
+            int i;
             s_slot_live += n;
             if (prepared) {
                 s_slot_prepared += n;
+            }
+            for (i = 0; i < n; i++) {
+                int idx = slot_ent_alloc(why);
+                if (prepared) {
+                    if (idx >= 0 && s_prep_n < SLOT_PREP_MAX) {
+                        s_prep_idx[s_prep_n++] = idx;
+                    }
+                } else if (i == 0) {
+                    s_claim_idx = idx;
+                }
             }
             oih_mutex_unlock(s_slot_mx);
             return 1;
@@ -991,6 +1099,7 @@ static int slot_take(int n, int timeout_ms, int prepared, const char *why)
         }
         if (!waited) {
             ESP_LOGW("pal", "套接字名额用完（在用 %d / %d），正在申请：%s，等待别的连接关掉", s_slot_live, budget, why);
+            slot_log_holders_locked();
             waited = 1;
         }
         {
@@ -1017,6 +1126,9 @@ int oih_pal_socket_prepare(int n, int timeout_ms)
 
 void oih_pal_socket_cancel(int n)
 {
+    int idx[SLOT_PREP_MAX];
+    int k = 0, i;
+
     if (n <= 0 || !s_slot_mx) {
         return;
     }
@@ -1027,7 +1139,13 @@ void oih_pal_socket_cancel(int n)
         return;
     }
     s_slot_prepared -= n;
+    while (k < n && k < SLOT_PREP_MAX && s_prep_n > 0) {
+        idx[k++] = s_prep_idx[--s_prep_n];
+    }
     oih_mutex_lock(s_slot_mx);
+    for (i = 0; i < k; i++) {
+        slot_ent_free_idx(idx[i]);
+    }
     s_slot_live -= n;
     if (s_slot_live < 0) {
         s_slot_live = 0;
@@ -1041,17 +1159,50 @@ static int slot_claim(int timeout_ms, const char *why)
 {
     if (s_slot_prepared > 0) {
         s_slot_prepared--;
+        s_claim_idx = s_prep_n > 0 ? s_prep_idx[--s_prep_n] : -1;
         return 1;
     }
+    s_claim_idx = -1;
     return slot_take(1, timeout_ms, 0, why);
 }
 
-static void slot_release(void)
+static void slot_bind_claim(int fd)
+{
+    int idx = s_claim_idx;
+    s_claim_idx = -1;
+    if (idx < 0 || !s_slot_mx) {
+        return;
+    }
+    oih_mutex_lock(s_slot_mx);
+    if (idx < CONFIG_LWIP_MAX_SOCKETS && s_slot_ent[idx].used) {
+        s_slot_ent[idx].fd = fd;
+    }
+    oih_mutex_unlock(s_slot_mx);
+}
+
+static void slot_drop_claim(void)
+{
+    int idx = s_claim_idx;
+    s_claim_idx = -1;
+    if (!s_slot_mx) {
+        return;
+    }
+    oih_mutex_lock(s_slot_mx);
+    slot_ent_free_idx(idx);
+    if (s_slot_live > 0) {
+        s_slot_live--;
+    }
+    oih_cond_broadcast(s_slot_cv);
+    oih_mutex_unlock(s_slot_mx);
+}
+
+static void slot_release_fd(int fd)
 {
     if (!s_slot_mx) {
         return;
     }
     oih_mutex_lock(s_slot_mx);
+    slot_ent_free_fd(fd);
     if (s_slot_live > 0) {
         s_slot_live--;
     }
@@ -1062,7 +1213,7 @@ static void slot_release(void)
 static void close_counted_fd(int fd)
 {
     closesocket(fd);
-    slot_release();
+    slot_release_fd(fd);
 }
 
 static int open_counted_socket(int domain, int type, int proto, int timeout_ms, const char *why)
@@ -1074,8 +1225,10 @@ static int open_counted_socket(int domain, int type, int proto, int timeout_ms, 
     }
     fd = socket(domain, type, proto);
     if (fd < 0) {
-        slot_release();
+        slot_drop_claim();
+        return -1;
     }
+    slot_bind_claim(fd);
     return fd;
 }
 
@@ -1380,6 +1533,7 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
             oih_pal_sleep_ms(20);
             continue;
         }
+        slot_bind_claim(fd);
         if (peer) {
             from_sockaddr((struct sockaddr *)&ss, peer);
         }

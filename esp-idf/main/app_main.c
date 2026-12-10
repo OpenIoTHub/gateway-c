@@ -109,6 +109,7 @@ static void log_stats(void)
         ESP_LOGI(TAG, "线程栈 %u 字节：最小剩余 %u（已退出 %u 个，存活 %u 个）", (unsigned)stacks[i].stack_size,
                  (unsigned)stacks[i].min_free, (unsigned)stacks[i].samples, (unsigned)stacks[i].live);
     }
+    oih_esp_log_socket_holders();
 }
 
 #if CONFIG_OIH_APP_NET_WIFI
