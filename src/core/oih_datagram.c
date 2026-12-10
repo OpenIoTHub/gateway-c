@@ -24,6 +24,8 @@ static const char *TAG = "datagram";
 #define DG_ZONE_MAX 64
 #define DG_IF_MAX 16
 #define DG_IF_AGE_MS 30000u
+/* 访问端常常开了 datagram 就不再关流。套接字表很小的时候，两边都没有报文就自己关掉。 */
+#define DG_IDLE_MS 15000u
 
 typedef struct {
     uint8_t ip[16];
@@ -45,11 +47,29 @@ typedef struct {
     uint8_t *frame; /* 编出来的帧，只由收包线程写 */
     size_t cap;
     size_t max_payload;
+    uint64_t active_ms;
 } dg_t;
 
 static bool ipv6_link_local(const uint8_t ip[16])
 {
     return ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80;
+}
+
+static void dg_touch(dg_t *d)
+{
+    __atomic_store_n(&d->active_ms, oih_pal_now_ms(), __ATOMIC_RELAXED);
+}
+
+static bool dg_idle(dg_t *d)
+{
+    uint64_t last, now;
+
+    if (oih_pal_socket_budget() <= 0) {
+        return false;
+    }
+    last = __atomic_load_n(&d->active_ms, __ATOMIC_RELAXED);
+    now = oih_pal_now_ms();
+    return now > last && now - last >= DG_IDLE_MS;
 }
 
 static void dg_stop(dg_t *d)
@@ -287,6 +307,7 @@ static int pump_sock(dg_t *d, oih_sock_t *sock, int timeout_ms)
     if (n < 0) {
         return -1; /* shutdown，或套接字已经关了 */
     }
+    dg_touch(d);
     /* 缓冲被填满时分不清是正好这么大还是被截断了：丢掉，不转发半截报文 */
     if ((size_t)n > d->max_payload || (size_t)n == d->cap) {
         return 0;
@@ -338,15 +359,27 @@ static int drain_body(oih_stream_t *io, size_t n)
 static void dg_read_loop(dg_t *d)
 {
     uint8_t *body = d->body;
+    int slice = oih_pal_socket_budget() > 0 ? 1000 : -1;
 
+    dg_touch(d);
     for (;;) {
         uint8_t lenb[2];
         unsigned n, header;
         uint8_t family;
+        int rc;
 
-        if (oih_stream_read_full(d->io, lenb, 2, -1) != OIH_OK) {
+        rc = oih_stream_read_full(d->io, lenb, 2, slice);
+        if (rc == OIH_TIMEOUT) {
+            if (dg_idle(d)) {
+                OIH_LOGI(TAG, "datagram 空闲，关闭套接字");
+                return;
+            }
+            continue;
+        }
+        if (rc != OIH_OK) {
             return;
         }
+        dg_touch(d);
         n = ((unsigned)lenb[0] << 8) | lenb[1];
         if (n == 0) {
             OIH_LOGI(TAG, "帧没有帧体，关闭流");

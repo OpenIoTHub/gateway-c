@@ -1067,7 +1067,28 @@ static void take_mdns(oih_sock_t **sock, uint8_t *buf, oih_mdns_t **browsers, in
     }
 }
 
-int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
+/* 同一次发现会并行很多条 mDNSFind。每条各开一对套接字的话，表很快被占满。
+ * 全局串成一次只查一对，查完就关。 */
+static oih_mutex_t *s_browse_mx;
+
+static oih_mutex_t *browse_mx(void)
+{
+    oih_mutex_t *m = __atomic_load_n(&s_browse_mx, __ATOMIC_ACQUIRE);
+    if (!m) {
+        oih_mutex_t *n = oih_mutex_new();
+        if (!n) {
+            return NULL;
+        }
+        if (!__atomic_compare_exchange_n(&s_browse_mx, &m, n, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+            oih_mutex_free(n);
+        } else {
+            m = n;
+        }
+    }
+    return m;
+}
+
+static int browse_many_one(oih_mdns_t **browsers, int n, int duration_ms)
 {
     oih_sock_t *v4, *v6 = NULL;
     oih_addr_t group;
@@ -1197,6 +1218,21 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
     oih_pal_socket_cancel(2); /* 没用来建套接字的预留还回去；已经建上的由 close 归还 */
     free(buf);
     return 1;
+}
+
+int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
+{
+    oih_mutex_t *mx = browse_mx();
+    int rc;
+
+    if (mx) {
+        oih_mutex_lock(mx);
+    }
+    rc = browse_many_one(browsers, n, duration_ms);
+    if (mx) {
+        oih_mutex_unlock(mx);
+    }
+    return rc;
 }
 
 int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJSON *array)
