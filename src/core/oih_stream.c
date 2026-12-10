@@ -216,11 +216,11 @@ oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, siz
         p->fwd.src = a;
         p->fwd.dst = b;
         p->fwd.bufsz = buf_a2b;
-        p->fwd.buf = (uint8_t *)malloc(buf_a2b);
+        p->fwd.buf = (uint8_t *)oih_pal_alloc_buffer(buf_a2b);
         p->rev.src = b;
         p->rev.dst = a;
         p->rev.bufsz = buf_b2a;
-        p->rev.buf = (uint8_t *)malloc(buf_b2a);
+        p->rev.buf = (uint8_t *)oih_pal_alloc_buffer(buf_b2a);
     }
     if (!p || !p->fwd.buf || !p->rev.buf) {
         OIH_LOGE(TAG, "pump buffer alloc failed (%lu + %lu bytes)", (unsigned long)buf_a2b, (unsigned long)buf_b2a);

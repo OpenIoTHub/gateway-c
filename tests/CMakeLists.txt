@@ -34,6 +34,10 @@ oih_add_test(test_access_log)  # 访问日志：环形缓冲、target 整理、J
 oih_add_test(test_prov_ble ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/prov_ble_proto.c)
 target_include_directories(test_prov_ble PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
+# 转发缓冲按实测内存取值：纯计算，不依赖 ESP-IDF
+oih_add_test(test_fwd_cache ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/fwd_cache.c)
+target_include_directories(test_fwd_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
 # ---- 可裁剪能力的测试 ----
 if(OIH_WITH_MDNS_RESPONDER)
     oih_add_test(test_mdns_responder)    # mDNS 响应器：报文逻辑、畸形查询、真实套接字

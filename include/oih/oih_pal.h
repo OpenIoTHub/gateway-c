@@ -40,6 +40,12 @@ void oih_pal_sleep_ms(uint32_t ms);
 /* 填充密码学强度的随机字节；0 成功。 */
 int oih_pal_random(void *buf, size_t len);
 
+/* 转发用的大块缓冲（yamux 接收环、会话读写缓冲、数据泵）。
+ * 用 free() 释放。桌面与路由器上等同 malloc。
+ * ESP32 上大于片内阈值的块只从外置 PSRAM 分配：PSRAM 不够就返回 NULL，
+ * 不退回片内（退回去会挤占 Wi-Fi 和线程栈）。没有外置内存时仍是 malloc。 */
+void *oih_pal_alloc_buffer(size_t size);
+
 /* ---------------- 线程 ---------------- */
 
 typedef struct oih_thread oih_thread_t;

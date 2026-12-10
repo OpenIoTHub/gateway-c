@@ -494,7 +494,7 @@ static oih_yamux_stream_t *stream_new(oih_yamux_t *s, uint32_t sid)
         return NULL;
     }
     st->ring_size = s->cfg.stream_buf_init;
-    st->ring = (uint8_t *)malloc(st->ring_size);
+    st->ring = (uint8_t *)oih_pal_alloc_buffer(st->ring_size);
     st->mx = oih_mutex_new();
     st->cond = oih_cond_new();
     if (!st->ring || !st->mx || !st->cond) {
@@ -682,7 +682,7 @@ static uint32_t ring_space_locked(oih_yamux_stream_t *st, uint32_t want, uint32_
     if (st->sess->cfg.mem_ok && !st->sess->cfg.mem_ok(st->sess->cfg.mem_user, nsize)) {
         return 0;
     }
-    n = (uint8_t *)malloc(nsize);
+    n = (uint8_t *)oih_pal_alloc_buffer(nsize);
     if (!n) {
         return 0;
     }
@@ -1205,8 +1205,8 @@ oih_yamux_t *oih_yamux_create(oih_stream_t *conn, const oih_yamux_config_t *cfg)
     s->next_id = c.client ? 1u : 2u;
     s->sender_idle = true;
     s->acceptq = (oih_yamux_stream_t **)calloc(c.accept_backlog, sizeof(*s->acceptq));
-    s->rxbuf = (uint8_t *)malloc(c.read_buf);
-    s->txbuf = (uint8_t *)malloc((size_t)YX_HDR + c.max_frame_payload);
+    s->rxbuf = (uint8_t *)oih_pal_alloc_buffer(c.read_buf);
+    s->txbuf = (uint8_t *)oih_pal_alloc_buffer((size_t)YX_HDR + c.max_frame_payload);
     s->mx = oih_mutex_new();
     s->wmx = oih_mutex_new();
     s->cond = oih_cond_new();

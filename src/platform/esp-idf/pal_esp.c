@@ -94,6 +94,19 @@ int oih_pal_random(void *buf, size_t len)
     return OIH_OK;
 }
 
+void *oih_pal_alloc_buffer(size_t size)
+{
+#if CONFIG_SPIRAM_USE_MALLOC
+    /* 大于阈值的块只放外置 PSRAM。malloc() 在 PSRAM 不够时会退回片内，
+     * 一条流的接收环或泵缓冲（几十 KB）退回去就能把 Wi-Fi 的内存挤光。
+     * 用堆里有没有 SPIRAM 来判断颗粒是否已经加入分配器，这样不必依赖 esp_psram 组件。 */
+    if (size > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+        return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+#endif
+    return malloc(size);
+}
+
 /* ---------------- 线程 ---------------- */
 
 struct oih_thread {

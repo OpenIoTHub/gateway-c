@@ -8,6 +8,7 @@ idf_component_register(
         "app_main.c"
         "app_config.c"
         "app_gateway.c"
+        "fwd_cache.c"
         "net.c"
         "provisioning.c"
         "prov_boot.c"

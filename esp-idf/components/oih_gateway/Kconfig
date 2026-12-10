@@ -227,9 +227,14 @@ menu "OpenIoTHub gateway (gateway-c core)"
             range 256 262144
             default 4096
             help
+                没有外置 PSRAM、片内也紧时用这个数。启动时若探测到不少于 512 KB 的外置 PSRAM，
+                接收上限改按颗粒大小（大约是 PSRAM 的 1/16，4 MB 及以上收到 yamux 窗口 256 KB）。
+                片内空闲在两条流和余量之外还有富余时，最多提到 32 KB。
+
                 yamux 的窗口固定为 256 KiB。上限小于窗口时省内存，但一条消费慢的流会让读线程
                 停下来等它（同一会话的其他流随之停顿，超过 30 秒该流被复位）；
                 多出来的数据留在 TCP 接收窗口里，由 TCP 流控向对端施加背压。
+                单流吞吐大约是「接收上限 / 往返时延」。
 
         config OIH_YAMUX_MAX_FRAME_PAYLOAD
             int "Max payload of an outgoing data frame (bytes)"
@@ -256,7 +261,9 @@ menu "OpenIoTHub gateway (gateway-c core)"
             range 512 65536
             default 1428
             help
-                每条转发中的流占用 2 个。
+                每条转发中的流占用 2 个。这是片内紧张时的底线。
+                有不少于 512 KB 的外置 PSRAM 时，数据泵改按颗粒大小（大约是 PSRAM 的 1/64，最多 96 KB），
+                一次多搬一些字节，少几次套接字读写。片内宽裕时最多提到 8 KB。
 
         config OIH_UDP_MAX_DATAGRAM
             int "Max UDP datagram forwarded (bytes)"

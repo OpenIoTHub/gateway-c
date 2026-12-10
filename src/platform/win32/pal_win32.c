@@ -77,6 +77,11 @@ int oih_pal_random(void *buf, size_t len)
     return OIH_OK;
 }
 
+void *oih_pal_alloc_buffer(size_t size)
+{
+    return malloc(size);
+}
+
 /* ---------------- 线程 ---------------- */
 
 struct oih_thread {

@@ -68,6 +68,8 @@ typedef struct {
  *
  * 等待中的流也占内存（流对象和接收缓冲），正在转发的流的接收缓冲还会按需扩大。这两处分配同样
  * 不许动到 reserve：不够时新来的流直接回 RST，已有的流不扩缓冲、用小缓冲慢慢收。
+ * 设了 buffer_charge 时，整块落在另一片内存（ESP32 的外置 PSRAM）里的接收缓冲不从 available() 扣，
+ * 改由回调回答那片内存够不够；片内只扣流对象那一点，余量照旧留给线程栈和协议栈。
  *
  * 一条流开工之后，它的线程和缓冲已经分配，空闲内存的读数里看得到；看不到的是它的连接上在途的数据
  * （协议栈的发送缓冲与接收窗口）：流空闲时这部分是零，一忙起来就涨到 flow_need。所以 flow_need
@@ -84,6 +86,12 @@ typedef struct {
      * 与 oih_yamux_* 的函数。 */
     size_t (*available)(void *user);
     void *user;
+    /* 给流分配或扩大接收缓冲之前：这次 bytes 字节里，有多少要从 available() 那片内存扣。
+     * *external_ok 写出另一片内存（没有就保持 true）够不够放下这次分配。
+     * 返回值是片内要扣的字节；缓冲整块在外置内存时只返回流对象那一点。
+     * NULL：全部从 available() 扣，没有另一片内存。调用约束与 available 相同，
+     * 回调里不得再调用 oih_gateway_* 与 oih_yamux_*。 */
+    size_t (*buffer_charge)(void *user, size_t bytes, bool *external_ok);
     size_t stream_need; /* 一条转发流占的内存：两个线程的栈、两个方向的泵缓冲、接收缓冲、目标连接（含 flow_need） */
     size_t flow_need;   /* 其中一条连接上在途数据最多占的那部分；流存活期间一直预留着。0 表示不单独预留 */
     size_t reserve;     /* 始终要剩下的余量，留给协议栈、TLS 握手和系统其余部分 */
@@ -97,7 +105,7 @@ typedef struct {
     uint32_t delayed;     /* 累计：等过之后开工的流 */
     uint32_t refused;     /* 累计：没等到内存、被关掉的流 */
     uint32_t max_wait_ms; /* 开工的流里，从到达到开工等得最久的一次 */
-    uint32_t denied;      /* 累计：会动到余量而没给的接收缓冲（新流被回 RST，或已有的流没扩缓冲） */
+    uint32_t denied;      /* 累计：内存不够而没给的接收缓冲（新流被回 RST，或已有的流没扩缓冲） */
 } oih_mem_stats_t;
 
 typedef struct {

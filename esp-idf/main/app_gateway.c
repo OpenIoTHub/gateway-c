@@ -7,18 +7,39 @@
 
 #include "sdkconfig.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #if CONFIG_SPIRAM
 #include "esp_psram.h"
 #endif
 
 #include "app_config.h"
+#include "fwd_cache.h"
 #include "net.h"
 #include "oih/oih_pal.h"
 #include "oih/oih_util.h"
 #include "pal_esp.h"
 
 static const char *TAG = "gateway";
+
+/* apply_ram_buffers 填好：大块转发缓冲是否落在外置 PSRAM，以及那片内存的阈值和余量。 */
+static bool s_ext_pool;
+static size_t s_ext_limit;
+static size_t s_ext_reserve;
+
+/* 值得按外置内存放大转发缓冲的 PSRAM 字节数；没有、太小、或大块 malloc 不进 PSRAM 时为 0。 */
+static size_t ext_ram(void)
+{
+#if CONFIG_SPIRAM && CONFIG_SPIRAM_USE_MALLOC
+    if (esp_psram_is_initialized()) {
+        size_t sz = esp_psram_get_size();
+        if (sz >= OIH_FWD_CACHE_EXT_MIN) {
+            return sz;
+        }
+    }
+#endif
+    return 0;
+}
 
 /* NVS 的槽位数 + 1 个来自 Kconfig 的开发用 token */
 #define APP_MAX_SERVERS (CONFIG_OIH_MAX_SERVERS + 1)
@@ -152,34 +173,74 @@ static void register_http_service(void)
     oih_gateway_register_service(s_gw, &e);
 }
 
-/* 有外置 PSRAM 时把流量缓冲放大。这些块都大于 4 KB，malloc 会放进 PSRAM，
- * 片内 DRAM 仍留给 Wi-Fi DMA 和任务栈。没有颗粒时保持 Kconfig 里的小缓冲。 */
-static void apply_psram_buffers(oih_gateway_config_t *cfg)
+/* 按当前这颗芯片的内存定转发缓冲。外置 PSRAM 够大时，接收上限和数据泵随颗粒大小增长
+ * （4 MB 及以上收到 yamux 的 256 KiB 窗口），单流吞吐跟着上去。没有这片内存时看片内空闲：
+ * 两条流加余量之外还有富余才放大，否则保持 Kconfig 的底线。
+ * 调用前 cfg->handler_stack 要已经是最终值，片内这条路径按它算一条流的固定开销。 */
+static void apply_ram_buffers(oih_gateway_config_t *cfg)
 {
-#if CONFIG_SPIRAM
-    size_t sz = esp_psram_is_initialized() ? esp_psram_get_size() : 0;
+    oih_fwd_cache_t floor, plan;
+    size_t external = ext_ram();
+    size_t free_i = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t reserve = 24576u;
+    size_t fixed;
+    int keepers;
 
-    if (sz >= 4u * 1024u * 1024u) {
-        cfg->mux.stream_buf_init = 16u * 1024u;
-        cfg->mux.stream_buf_max = 128u * 1024u;
-        cfg->mux.max_frame_payload = 16u * 1024u;
-        cfg->mux.read_buf = 8192;
-        cfg->pump_buf = 32u * 1024u;
-    } else if (sz >= 1024u * 1024u) {
-        cfg->mux.stream_buf_init = 8u * 1024u;
-        cfg->mux.stream_buf_max = 64u * 1024u;
-        cfg->mux.max_frame_payload = 8u * 1024u;
-        cfg->mux.read_buf = 4096;
-        cfg->pump_buf = 16u * 1024u;
-    } else {
-        ESP_LOGI(TAG, "没有可用的外置 PSRAM，转发缓冲保持省内存配置");
-        return;
-    }
-    ESP_LOGI(TAG, "外置 PSRAM %u KiB：流接收缓冲 %u KiB，数据泵 %u KiB", (unsigned)(sz / 1024),
-             (unsigned)(cfg->mux.stream_buf_max / 1024), (unsigned)(cfg->pump_buf / 1024));
-#else
-    (void)cfg;
+#ifdef CONFIG_OIH_MEM_RESERVE
+    reserve = (size_t)CONFIG_OIH_MEM_RESERVE;
 #endif
+    /* 蓝牙控制器在网关对象创建时才占片内内存，这里先把那一块从可分配的空闲里拿掉。 */
+#if CONFIG_OIH_BLE
+    if (external == 0) {
+        if (free_i > 48u * 1024u) {
+            free_i -= 48u * 1024u;
+        } else {
+            free_i = 0;
+        }
+    }
+#endif
+    floor.stream_init = cfg->mux.stream_buf_init;
+    floor.stream_max = cfg->mux.stream_buf_max;
+    floor.frame = cfg->mux.max_frame_payload;
+    floor.read_buf = cfg->mux.read_buf;
+    floor.pump = cfg->pump_buf;
+
+    fixed = 2u * (cfg->handler_stack + 512u) + 1024u;
+    if (external == 0) {
+        fixed += (size_t)CONFIG_LWIP_TCP_SND_BUF_DEFAULT + (size_t)CONFIG_LWIP_TCP_WND_DEFAULT;
+    }
+    keepers = (int)cfg->mux.max_streams;
+    if (keepers > 2) {
+        keepers = 2;
+    }
+    if (keepers < 1) {
+        keepers = 1;
+    }
+    oih_fwd_cache_plan(external, free_i, reserve, fixed, keepers, &floor, &plan);
+    cfg->mux.stream_buf_init = plan.stream_init;
+    cfg->mux.stream_buf_max = plan.stream_max;
+    cfg->mux.max_frame_payload = plan.frame;
+    cfg->mux.read_buf = plan.read_buf;
+    cfg->pump_buf = plan.pump;
+
+    s_ext_pool = external > 0;
+    if (s_ext_pool) {
+#if CONFIG_SPIRAM_USE_MALLOC
+        s_ext_limit = (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL;
+#else
+        s_ext_limit = 4096u;
+#endif
+        s_ext_reserve = oih_fwd_cache_ext_reserve(external);
+        ESP_LOGI(TAG, "外置 PSRAM %u KiB：流接收缓冲 %u–%u KiB，数据泵 %u KiB，帧 %u，外置余量 %u KiB",
+                 (unsigned)(external / 1024), (unsigned)(plan.stream_init / 1024), (unsigned)(plan.stream_max / 1024),
+                 (unsigned)(plan.pump / 1024), (unsigned)plan.frame, (unsigned)(s_ext_reserve / 1024));
+    } else if (plan.stream_max != floor.stream_max || plan.pump != floor.pump) {
+        ESP_LOGI(TAG, "片内可作缓冲的空闲 %u KiB：流接收缓冲上限 %u 字节，数据泵 %u 字节", (unsigned)(free_i / 1024),
+                 (unsigned)plan.stream_max, (unsigned)plan.pump);
+    } else {
+        ESP_LOGI(TAG, "片内可作缓冲的空闲 %u KiB，转发缓冲保持省内存配置（接收上限 %u 字节，数据泵 %u 字节）",
+                 (unsigned)(free_i / 1024), (unsigned)plan.stream_max, (unsigned)plan.pump);
+    }
 }
 
 #if CONFIG_OIH_MEM_GATE
@@ -236,15 +297,31 @@ static size_t mem_available(void *user)
     return oih_esp_mem_free((size_t)(uintptr_t)user);
 }
 
+/* 大于片内阈值的接收缓冲在外置 PSRAM（oih_pal_alloc_buffer 不会退回片内）。
+ * 片内只扣流对象那一点；PSRAM 空闲盖不住这次分配再加余量时，不扩、新流也不进队。 */
+static size_t mem_buffer_charge(void *user, size_t bytes, bool *external_ok)
+{
+    size_t free_ext;
+
+    (void)user;
+    *external_ok = true;
+    if (!s_ext_pool || bytes <= s_ext_limit) {
+        return bytes;
+    }
+    free_ext = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    if (free_ext < bytes + s_ext_reserve) {
+        *external_ok = false;
+    }
+    return 1024u;
+}
+
 static void apply_mem_gate(oih_gateway_config_t *cfg)
 {
-    bool psram = false;
+    bool psram = s_ext_pool;
     size_t free_now;
 
-#if CONFIG_SPIRAM
-    psram = esp_psram_is_initialized() && esp_psram_get_size() >= 1024u * 1024u;
-#endif
     cfg->mem.available = mem_available;
+    cfg->mem.buffer_charge = psram ? mem_buffer_charge : NULL;
     cfg->mem.user = (void *)(uintptr_t)(cfg->handler_stack + MEM_PER_THREAD);
     cfg->mem.stream_need = stream_internal_need(cfg, psram);
     cfg->mem.flow_need = conn_flow_need(psram);
@@ -271,18 +348,17 @@ int app_gateway_start(void)
     if (!s_mx) {
         return -1;
     }
-    /* 缓冲与上限的缺省值已经由 Kconfig 经编译定义写进 oih_config.h 的宏 */
+    /* 缓冲与上限的缺省值已经由 Kconfig 经编译定义写进 oih_config.h 的宏。
+     * 栈要先定下来：没有外置内存时，缓冲放大多少要按栈占掉的片内开销来算。 */
     oih_gateway_config_init(&cfg);
-    apply_psram_buffers(&cfg);
     cfg.version = OIH_GATEWAY_VERSION;
     cfg.handler_stack = CONFIG_OIH_HANDLER_STACK;
-#if CONFIG_SPIRAM
     /* newlib 的 snprintf 在这个调用链上要两千多字节栈。5120 在 mDNS 查询里会打穿栈保护。
      * 有外置内存时把处理线程栈抬到 8 KB，栈本身仍在片内。 */
-    if (esp_psram_is_initialized() && esp_psram_get_size() >= 1024u * 1024u && cfg.handler_stack < 8192) {
+    if (ext_ram() > 0 && cfg.handler_stack < 8192) {
         cfg.handler_stack = 8192;
     }
-#endif
+    apply_ram_buffers(&cfg);
     cfg.mux.thread_stack = CONFIG_OIH_YAMUX_STACK;
 #if CONFIG_OIH_P2P
     cfg.kcp.thread_stack = CONFIG_OIH_KCP_STACK;

@@ -1807,6 +1807,96 @@ static void test_mem_gate_flow(void)
     oih_mutex_free(g_mem_mx);
 }
 
+/* 接收缓冲落在另一片内存时，闸门不按整块大小扣 available()。
+ * 参数：一条流要 4000 才开工，余量 500，接收缓冲从 256 涨到最多 8192。
+ * 超过 1000 字节的分配算外置：片内只扣 512。于是
+ *   空闲 1268 够新流进队（256 + 512，全算片内），也够把缓冲扩到 1024（外置，片内只扣 512）；
+ *   若外置内存回答不够，同样的 600 字节装不进 256，堵住读线程，300 ms 后被复位。
+ * 不设 buffer_charge 时，扩到 1024 要空闲 ≥ 1524，1268 不够。 */
+static bool g_ext_fail;
+
+static size_t test_buffer_charge(void *user, size_t bytes, bool *external_ok)
+{
+    (void)user;
+    *external_ok = true;
+    if (bytes <= 1000) {
+        return bytes;
+    }
+    if (g_ext_fail) {
+        *external_ok = false;
+    }
+    return 512;
+}
+
+static void test_mem_gate_external(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_yamux_t *mux;
+    oih_stream_t *c;
+    oih_mem_stats_t stats;
+    uint8_t *big, *back;
+    uint64_t t0, took;
+
+    g_mem_mx = oih_mutex_new();
+    REQUIRE(g_mem_mx != NULL);
+    big = (uint8_t *)malloc(600);
+    back = (uint8_t *)malloc(600);
+    REQUIRE(big && back);
+    test_fill(big, 600, 3);
+    g_ext_fail = false;
+    set_mem_avail(1268);
+
+    oih_gateway_config_init(&cfg);
+    cfg.version = "9.9.9-test";
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 400;
+    cfg.mux.stream_buf_init = 256;
+    cfg.mux.stream_buf_max = 8192;
+    cfg.mem.available = test_mem_available;
+    cfg.mem.buffer_charge = test_buffer_charge;
+    cfg.mem.stream_need = 4000;
+    cfg.mem.reserve = 500;
+    cfg.mem.wait_ms = 3000;
+    cfg.mem.stall_ms = 300;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+    REQUIRE(oih_gateway_add_server(gw, g_token, NULL) == OIH_OK);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+
+    c = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(c->write(c, big, 600) == 600);
+    CHECK(wait_mem_stats(gw, 1, 0, 0));
+    CHECK(c->read(c, back, 600, 700) == OIH_TIMEOUT); /* 缓冲扩得下，没有被当成堵塞 */
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.denied == 0);
+    set_mem_avail(100000);
+    CHECK(oih_stream_read_full(c, back, 600, 5000) == OIH_OK && memcmp(back, big, 600) == 0);
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 1, 0));
+
+    g_ext_fail = true;
+    set_mem_avail(1268);
+    t0 = oih_pal_now_ms();
+    c = request(mux, OIH_MT_CONNECT_TCP, connect_body("127.0.0.1", g_echo_port));
+    CHECK(c->write(c, big, 600) == 600);
+    CHECK(c->read(c, back, 600, 15000) == OIH_ERR);
+    took = oih_pal_now_ms() - t0;
+    CHECK(took >= 250 && took < 2500);
+    oih_stream_destroy(c);
+    CHECK(wait_mem_stats(gw, 0, 1, 1));
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.denied >= 1);
+
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_yamux_destroy(mux);
+    oih_gateway_free(gw);
+    oih_mutex_free(g_mem_mx);
+    free(big);
+    free(back);
+}
+
 int main(void)
 {
     oih_gateway_config_t cfg;
@@ -1916,6 +2006,8 @@ int main(void)
     test_mem_gate();
     fprintf(stderr, "[ RUN ] mem_gate_flow\n");
     test_mem_gate_flow();
+    fprintf(stderr, "[ RUN ] mem_gate_external\n");
+    test_mem_gate_external();
 
     tcp_echo_stop(&echo);
     udp_srv_stop(&udp_echo);

@@ -491,16 +491,29 @@ static size_t gw_mem_room(void *user)
 /* yamux 给流分配或扩大接收缓冲之前来问（oih_yamux_config_t 的 mem_ok）：
  * 拿走 bytes 字节之后余量还在吗。调用者持有会话或流的锁，这里只拿 mem_mx。
  * 只扣已放行、还没分配完的预留，不扣留给在途数据的那一份（mem_held）：那是各条流都忙到顶时才用得上的数，
- * 为它把一两千字节的排队缓冲也挡在外面，等内存的新流就排不了队、只能被拒绝。 */
+ * 为它把一两千字节的排队缓冲也挡在外面，等内存的新流就排不了队、只能被拒绝。
+ * buffer_charge 非空时，落在外置内存里的那部分不从 available() 扣，外置内存不够同样拒绝。 */
 static bool gw_mem_ok(void *user, size_t bytes)
 {
     oih_gateway_t *gw = (oih_gateway_t *)user;
     const oih_mem_gate_t *g = &gw->cfg.mem;
-    size_t avail = g->available(g->user);
+    size_t cost = bytes;
+    bool ext_ok = true;
+    size_t avail;
     bool ok;
 
+    if (g->buffer_charge) {
+        cost = g->buffer_charge(g->user, bytes, &ext_ok);
+    }
+    if (!ext_ok) {
+        oih_mutex_lock(gw->mem_mx);
+        gw->mem_stats.denied++;
+        oih_mutex_unlock(gw->mem_mx);
+        return false;
+    }
+    avail = g->available(g->user);
     oih_mutex_lock(gw->mem_mx);
-    ok = avail >= gw->mem_pending && avail - gw->mem_pending >= g->reserve + bytes;
+    ok = avail >= gw->mem_pending && avail - gw->mem_pending >= g->reserve + cost;
     if (!ok) {
         gw->mem_stats.denied++;
     }
