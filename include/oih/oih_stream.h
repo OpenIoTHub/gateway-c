@@ -61,7 +61,7 @@ oih_stream_t *oih_stream_tcp_dial(const char *host, int port, int timeout_ms, ch
 oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family);
 
 /* 双向转发：阻塞直到任一方向结束，然后关闭两侧并等待另一方向退出
- * （与 Go 的 io.Join 语义一致）。不负责 destroy。
+ * （与 Go 的 io.Join 语义一致）。套接字名额有限时，两边都安静 20 秒也算结束。不负责 destroy。
  * buf_a2b / buf_b2a 为两个方向各自的缓冲大小。 */
 void oih_pump_join(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size);
 

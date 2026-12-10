@@ -14,8 +14,12 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 # ---- 任务与套接字 ----
 # 主任务负责初始化 Wi-Fi / 配网页面，之后只做后台杂务
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
-# 主会话 1 + 每个访问端会话 1（工作连接）+ 每条转发流 1 + 内置网页 4 + mDNS 1 + P2P 每会话 1
-CONFIG_LWIP_MAX_SOCKETS=16
+# 主会话、工作连接、转发流、内置网页、mDNS、P2P 会同时占套接字。
+# 16 太紧：网页一开多条到路由器的连接，表就满了。
+CONFIG_LWIP_MAX_SOCKETS=32
+CONFIG_LWIP_MAX_ACTIVE_TCP=32
+# 桥接结束时用 1 秒的 SO_LINGER 把连接关掉，避免 close 在缺内存时干等 20 秒还占着名额
+CONFIG_LWIP_SO_LINGER=y
 
 # ---- 稳定性 ----
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y

@@ -48,7 +48,8 @@
 /* 等待分片。已连接的 TCP 套接字在 shutdown() 时 lwIP 会唤醒 select，分片只是兜底；
  * UDP 与监听套接字没有这个机制，只能靠轮询 closed 标志。 */
 #define PAL_SLICE_MS     200
-#define PAL_SLICE_TCP_MS 2000
+/* 桥接结束只置关闭标志，不调用会阻塞的 shutdown。对端线程靠这个分片看见标志后退出，再真正 close。 */
+#define PAL_SLICE_TCP_MS 200
 
 /* 2020-01-01 之前的墙上时间视为"尚未校时" */
 #define PAL_TIME_VALID_AFTER 1577836800
@@ -889,7 +890,8 @@ static void slot_init(void)
 
 int oih_pal_socket_budget(void)
 {
-    int budget = CONFIG_LWIP_MAX_SOCKETS - 6; /* 网页：监听 + 最多 3 条连接 + 控制口 + 1 个余量 */
+    /* 留给内置网页：监听、控制口、最多两条正在处理的请求 */
+    int budget = CONFIG_LWIP_MAX_SOCKETS - 4;
     if (budget < 2) {
         budget = 2;
     }
@@ -1588,18 +1590,33 @@ int oih_sock_local_addr(oih_sock_t *s, oih_addr_t *out)
 
 void oih_sock_shutdown(oih_sock_t *s)
 {
-    if (!__atomic_exchange_n(&s->closed, 1, __ATOMIC_ACQ_REL)) {
-        /* 已连接的 TCP 上 lwIP 会唤醒 select；UDP / 监听套接字返回错误，靠轮询 closed 标志 */
-        shutdown(s->fd, SHUT_RDWR);
-    }
+    /* 只置标志。SHUT_RDWR 在 lwIP 里等于开始关闭连接，缺内存时调用线程会干等最多 20 秒，
+     * 套接字在这段时间里仍然占着名额。对端线程在下一次 select 分片里看见标志后退出，再由 close 释放。 */
+    __atomic_store_n(&s->closed, 1, __ATOMIC_RELEASE);
 }
 
 void oih_sock_close(oih_sock_t *s)
 {
-    if (s) {
-        close_counted_fd(s->fd);
-        free(s);
+    if (!s) {
+        return;
     }
+#if LWIP_SO_LINGER
+    if (!s->dgram) {
+        struct linger ling;
+        int fl;
+        /* 套接字是非阻塞的。先改回阻塞，SO_LINGER 才能等发出去的数据被确认，最多 1 秒，然后复位。
+         * 不设这个的话，close 在分配不到 FIN 时会一直占着套接字等到 20 秒。 */
+        ling.l_onoff = 1;
+        ling.l_linger = 1;
+        setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &ling, sizeof(ling));
+        fl = lwip_fcntl(s->fd, F_GETFL, 0);
+        if (fl >= 0) {
+            lwip_fcntl(s->fd, F_SETFL, fl & ~O_NONBLOCK);
+        }
+    }
+#endif
+    close_counted_fd(s->fd);
+    free(s);
 }
 
 /* ---------------- 系统与架构标识 ---------------- */

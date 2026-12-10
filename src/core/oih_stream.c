@@ -177,33 +177,75 @@ oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family)
 
 /* ---------------- 双向数据泵 ---------------- */
 
+/* 套接字表很小的平台上，两边都安静这么久就认为这次桥接已经结束，把连接关掉。
+ * 否则 HTTP 保活会把目标连接一直占着，新的转发开不出套接字。桌面不限套接字，一直等到对端关闭。 */
+#define PUMP_IDLE_MS 20000
+
 typedef struct {
     oih_stream_t *src;
     oih_stream_t *dst;
     uint8_t *buf;
     size_t bufsz;
+    oih_pump_t *pump;
 } pump_dir_t;
 
 struct oih_pump {
     pump_dir_t fwd; /* a→b，在调用 oih_pump_run 的线程里 */
     pump_dir_t rev; /* b→a，在 th 里 */
     oih_thread_t *th;
+    uint64_t active_ms;
+    int idle_ms;
 };
+
+static void pump_mark(oih_pump_t *p)
+{
+    __atomic_store_n(&p->active_ms, oih_pal_now_ms(), __ATOMIC_RELAXED);
+}
+
+/* 下一次读最多等这么久。-1 表示一直等。到点后再看另一方向有没有新数据。 */
+static int pump_read_wait(oih_pump_t *p)
+{
+    uint64_t last, now, quiet, left;
+
+    if (p->idle_ms <= 0) {
+        return -1;
+    }
+    last = __atomic_load_n(&p->active_ms, __ATOMIC_RELAXED);
+    now = oih_pal_now_ms();
+    quiet = now > last ? now - last : 0;
+    if (quiet >= (uint64_t)p->idle_ms) {
+        return 0;
+    }
+    left = (uint64_t)p->idle_ms - quiet;
+    if (left > 1000) {
+        left = 1000;
+    }
+    return (int)left;
+}
 
 static void pump_one_direction(void *arg)
 {
     pump_dir_t *d = (pump_dir_t *)arg;
+    oih_pump_t *p = d->pump;
 
     for (;;) {
-        int n = d->src->read(d->src, d->buf, d->bufsz, -1);
+        int n = d->src->read(d->src, d->buf, d->bufsz, pump_read_wait(p));
+        if (n == OIH_TIMEOUT) {
+            if (pump_read_wait(p) == 0) {
+                OIH_LOGI(TAG, "桥接空闲，关闭两边的连接");
+                break;
+            }
+            continue;
+        }
         if (n <= 0) {
             break;
         }
+        pump_mark(p);
         if (d->dst->write(d->dst, d->buf, (size_t)n) != n) {
             break;
         }
     }
-    /* 任一方向结束即关闭两侧，让另一方向的阻塞读写退出 */
+    /* 任一方向结束即让另一方向退出。真正的 close 在两边都退出之后。 */
     d->src->close(d->src);
     d->dst->close(d->dst);
 }
@@ -221,6 +263,10 @@ oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, siz
         p->rev.dst = a;
         p->rev.bufsz = buf_b2a;
         p->rev.buf = (uint8_t *)oih_pal_alloc_buffer(buf_b2a);
+        p->fwd.pump = p;
+        p->rev.pump = p;
+        p->idle_ms = oih_pal_socket_budget() > 0 ? PUMP_IDLE_MS : 0;
+        pump_mark(p);
     }
     if (!p || !p->fwd.buf || !p->rev.buf) {
         OIH_LOGE(TAG, "pump buffer alloc failed (%lu + %lu bytes)", (unsigned long)buf_a2b, (unsigned long)buf_b2a);
