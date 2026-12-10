@@ -1044,42 +1044,42 @@ static void send_mdns_v6(oih_sock_t *sock, const uint8_t *pkt, size_t len)
     }
 }
 
-static void take_mdns(oih_sock_t **sock, uint8_t *buf, oih_mdns_t **browsers, int n, int wait_ms)
-{
-    int got, i;
+/* 同一次发现会并行很多条 mDNSFind。每条各开一对套接字会把表占满；串成一次只查一条，
+ * 刷新列表的时间就变成各次时长相加。这里仍只用一对套接字，同时来的查找合在这一对上，
+ * 谁的时间到了谁先返回。 */
+typedef struct browse_wait {
+    oih_mdns_t **browsers;
+    int n;
+    uint64_t deadline;
+    uint64_t next_query;
+    uint64_t next_followup;
+    int done;
+    int rc;
+    struct browse_wait *next;
+} browse_wait_t;
 
-    if (!*sock) {
-        return;
-    }
-    got = oih_sock_recvfrom(*sock, buf, MDNS_MAX_PKT, NULL, wait_ms);
-    if (got == OIH_ERR) {
-        oih_sock_shutdown(*sock);
-        oih_sock_close(*sock);
-        *sock = NULL;
-        return;
-    }
-    if (got > 0) {
-        for (i = 0; i < n; i++) {
-            if (browsers[i]) {
-                oih_mdns_input(browsers[i], buf, (size_t)got);
-            }
-        }
-    }
-}
-
-/* 同一次发现会并行很多条 mDNSFind。每条各开一对套接字的话，表很快被占满。
- * 全局串成一次只查一对，查完就关。 */
-static oih_mutex_t *s_browse_mx;
+static struct {
+    oih_mutex_t *mx;
+    oih_cond_t *cv;
+    browse_wait_t *waiters;
+    int pumping;
+    oih_sock_t *v4;
+    oih_sock_t *v6;
+    uint8_t *buf;
+    oih_addr_t group;
+    bool legacy;
+    bool ready;
+} s_br;
 
 static oih_mutex_t *browse_mx(void)
 {
-    oih_mutex_t *m = __atomic_load_n(&s_browse_mx, __ATOMIC_ACQUIRE);
+    oih_mutex_t *m = __atomic_load_n(&s_br.mx, __ATOMIC_ACQUIRE);
     if (!m) {
         oih_mutex_t *n = oih_mutex_new();
         if (!n) {
             return NULL;
         }
-        if (!__atomic_compare_exchange_n(&s_browse_mx, &m, n, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_compare_exchange_n(&s_br.mx, &m, n, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
             oih_mutex_free(n);
         } else {
             m = n;
@@ -1088,29 +1088,110 @@ static oih_mutex_t *browse_mx(void)
     return m;
 }
 
-static int browse_many_one(oih_mdns_t **browsers, int n, int duration_ms)
+static void waiter_unlink(browse_wait_t *me)
+{
+    browse_wait_t **pp = &s_br.waiters;
+    while (*pp) {
+        if (*pp == me) {
+            *pp = me->next;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+/* 调用者持有 s_br.mx。到点的查找标成完成并唤醒；返回还没到点的条数。 */
+static int expire_waiters(uint64_t now)
+{
+    browse_wait_t *w;
+    int active = 0, woke = 0;
+
+    for (w = s_br.waiters; w; w = w->next) {
+        if (w->done) {
+            continue;
+        }
+        if (now >= w->deadline) {
+            w->done = 1;
+            woke = 1;
+        } else {
+            active++;
+        }
+    }
+    if (woke) {
+        oih_cond_broadcast(s_br.cv);
+    }
+    return active;
+}
+
+static void finish_waiters(int rc)
+{
+    browse_wait_t *w;
+
+    oih_mutex_lock(s_br.mx);
+    for (w = s_br.waiters; w; w = w->next) {
+        if (!w->done) {
+            w->rc = rc;
+            w->done = 1;
+        }
+    }
+    s_br.pumping = 0;
+    oih_cond_broadcast(s_br.cv);
+    oih_mutex_unlock(s_br.mx);
+}
+
+static void session_close(void)
+{
+    bool cancel = s_br.ready;
+
+    if (s_br.v4) {
+        oih_sock_shutdown(s_br.v4);
+        oih_sock_close(s_br.v4);
+        s_br.v4 = NULL;
+    }
+    if (s_br.v6) {
+        oih_sock_shutdown(s_br.v6);
+        oih_sock_close(s_br.v6);
+        s_br.v6 = NULL;
+    }
+    free(s_br.buf);
+    s_br.buf = NULL;
+    s_br.ready = false;
+    if (cancel) {
+        oih_pal_socket_cancel(2); /* 没用来建套接字的预留还回去；已经建上的由 close 归还 */
+    }
+}
+
+static int session_open(void)
 {
     oih_sock_t *v4, *v6 = NULL;
-    oih_addr_t group;
+    oih_addr_t group, bind5353;
+    browse_wait_t *w;
     uint8_t *buf;
-    uint8_t query[512];
+    uint64_t now;
+    int prepare_ms = 1;
     bool legacy = false;
-    uint64_t deadline, next_query = 0, next_followup;
-    int i;
 
-    if (n <= 0 || duration_ms <= 0) {
-        return 0;
-    }
-    if (duration_ms > 30000) {
-        duration_ms = 30000;
-    }
     buf = (uint8_t *)malloc(MDNS_MAX_PKT);
     if (!buf || oih_addr_parse(MDNS_GROUP, MDNS_PORT, &group) != OIH_OK) {
         free(buf);
         return 0;
     }
+    oih_mutex_lock(s_br.mx);
+    now = oih_pal_now_ms();
+    for (w = s_br.waiters; w; w = w->next) {
+        if (!w->done && w->deadline > now) {
+            int left = (int)(w->deadline - now);
+            if (left > prepare_ms) {
+                prepare_ms = left;
+            }
+        }
+    }
+    oih_mutex_unlock(s_br.mx);
+    if (prepare_ms > 30000) {
+        prepare_ms = 30000;
+    }
     /* IPv4 和 IPv6 各要一个套接字。先一起预留，避免只拿到一个再卡在第二个名额上。 */
-    if (!oih_pal_socket_prepare(2, duration_ms)) {
+    if (!oih_pal_socket_prepare(2, prepare_ms)) {
         free(buf);
         return 0;
     }
@@ -1118,14 +1199,10 @@ static int browse_many_one(oih_mdns_t **browsers, int n, int duration_ms)
      * 不按 QU 位单播。不设 SO_REUSEPORT，避免 macOS 把组播只交给已有的那个套接字；
      * 绑不上时再从临时端口查询，请对方单播回来。lwIP 开了 SO_REUSE_RXTOALL，
      * 和本机响应器共享 5353 时两边都收得到组播。 */
-    {
-        oih_addr_t bind5353;
-        memset(&bind5353, 0, sizeof(bind5353));
-        bind5353.family = OIH_AF_INET;
-        bind5353.port = MDNS_PORT;
-        v4 = oih_sock_udp_open(OIH_AF_INET, &bind5353, OIH_UDP_REUSEADDR | OIH_UDP_NOREUSEPORT | OIH_UDP_BROADCAST);
-        legacy = false;
-    }
+    memset(&bind5353, 0, sizeof(bind5353));
+    bind5353.family = OIH_AF_INET;
+    bind5353.port = MDNS_PORT;
+    v4 = oih_sock_udp_open(OIH_AF_INET, &bind5353, OIH_UDP_REUSEADDR | OIH_UDP_NOREUSEPORT | OIH_UDP_BROADCAST);
     if (v4 && oih_sock_udp_join_group(v4, &group) != OIH_OK) {
         oih_sock_close(v4);
         v4 = NULL;
@@ -1144,94 +1221,227 @@ static int browse_many_one(oih_mdns_t **browsers, int n, int duration_ms)
         free(buf);
         return 0;
     }
-
-    deadline = oih_pal_now_ms() + (uint64_t)duration_ms;
-    next_followup = oih_pal_now_ms() + 100;
-    for (;;) {
-        uint64_t now = oih_pal_now_ms();
-        int wait, half;
-        size_t qlen;
-
-        if (now >= deadline || (!v4 && !v6)) {
-            break;
-        }
-        if (now >= next_query) {
-            for (i = 0; i < n; i++) {
-                if (!browsers[i]) {
-                    continue;
-                }
-                qlen = oih_mdns_build_query(browsers[i], legacy, query, sizeof(query));
-                if (qlen == 0) {
-                    continue;
-                }
-                if (v4) {
-                    send_mdns(v4, &group, query, qlen);
-                }
-                send_mdns_v6(v6, query, qlen);
-            }
-            next_query = now + 1000; /* 每秒重发一次，弥补组播丢包 */
-        }
-        if (now >= next_followup) {
-            for (i = 0; i < n; i++) {
-                if (!browsers[i]) {
-                    continue;
-                }
-                qlen = oih_mdns_build_followup(browsers[i], legacy, query, sizeof(query));
-                if (qlen == 0) {
-                    continue;
-                }
-                if (v4) {
-                    send_mdns(v4, &group, query, qlen);
-                }
-                send_mdns_v6(v6, query, qlen);
-            }
-            next_followup = now + 100;
-        }
-        wait = (int)(deadline - oih_pal_now_ms());
-        if (wait < 0) {
-            break;
-        }
-        if (wait > 50) {
-            wait = 50;
-        }
-        half = v6 ? wait / 2 : wait;
-        take_mdns(&v4, buf, browsers, n, half);
-        if (v6) {
-            int left = (int)(deadline - oih_pal_now_ms());
-            if (left < 0) {
-                break;
-            }
-            if (left > 50) {
-                left = 50;
-            }
-            take_mdns(&v6, buf, browsers, n, left);
-        }
-    }
-    if (v4) {
-        oih_sock_shutdown(v4);
-        oih_sock_close(v4);
-    }
-    if (v6) {
-        oih_sock_shutdown(v6);
-        oih_sock_close(v6);
-    }
-    oih_pal_socket_cancel(2); /* 没用来建套接字的预留还回去；已经建上的由 close 归还 */
-    free(buf);
+    s_br.v4 = v4;
+    s_br.v6 = v6;
+    s_br.buf = buf;
+    s_br.group = group;
+    s_br.legacy = legacy;
+    s_br.ready = true;
     return 1;
+}
+
+/* 调用者持有 s_br.mx。 */
+static void send_due(uint64_t now)
+{
+    browse_wait_t *w;
+    uint8_t query[512];
+    int i;
+
+    for (w = s_br.waiters; w; w = w->next) {
+        if (w->done || now >= w->deadline) {
+            continue;
+        }
+        if (now >= w->next_query) {
+            for (i = 0; i < w->n; i++) {
+                size_t qlen;
+                if (!w->browsers[i]) {
+                    continue;
+                }
+                qlen = oih_mdns_build_query(w->browsers[i], s_br.legacy, query, sizeof(query));
+                if (qlen == 0) {
+                    continue;
+                }
+                if (s_br.v4) {
+                    send_mdns(s_br.v4, &s_br.group, query, qlen);
+                }
+                send_mdns_v6(s_br.v6, query, qlen);
+            }
+            w->next_query = now + 1000; /* 每秒重发一次，弥补组播丢包 */
+        }
+        if (now >= w->next_followup) {
+            for (i = 0; i < w->n; i++) {
+                size_t qlen;
+                if (!w->browsers[i]) {
+                    continue;
+                }
+                qlen = oih_mdns_build_followup(w->browsers[i], s_br.legacy, query, sizeof(query));
+                if (qlen == 0) {
+                    continue;
+                }
+                if (s_br.v4) {
+                    send_mdns(s_br.v4, &s_br.group, query, qlen);
+                }
+                send_mdns_v6(s_br.v6, query, qlen);
+            }
+            w->next_followup = now + 100;
+        }
+    }
+}
+
+static void feed_waiters(const uint8_t *buf, int n)
+{
+    browse_wait_t *w;
+    int i;
+
+    if (n <= 0) {
+        return;
+    }
+    for (w = s_br.waiters; w; w = w->next) {
+        if (w->done) {
+            continue;
+        }
+        for (i = 0; i < w->n; i++) {
+            if (w->browsers[i]) {
+                oih_mdns_input(w->browsers[i], buf, (size_t)n);
+            }
+        }
+    }
+}
+
+static void recv_session(oih_sock_t **sock, int wait_ms)
+{
+    int got;
+
+    if (!*sock || wait_ms <= 0 || !s_br.buf) {
+        return;
+    }
+    got = oih_sock_recvfrom(*sock, s_br.buf, MDNS_MAX_PKT, NULL, wait_ms);
+    if (got == OIH_ERR) {
+        oih_sock_shutdown(*sock);
+        oih_sock_close(*sock);
+        *sock = NULL;
+        return;
+    }
+    if (got > 0) {
+        oih_mutex_lock(s_br.mx);
+        feed_waiters(s_br.buf, got);
+        oih_mutex_unlock(s_br.mx);
+    }
+}
+
+/* 调用时未持有 s_br.mx。self 是当前负责收发的那次查找。 */
+static void browse_pump(browse_wait_t *self)
+{
+    for (;;) {
+        uint64_t now;
+        int active, wait, half;
+
+        oih_mutex_lock(s_br.mx);
+        now = oih_pal_now_ms();
+        active = expire_waiters(now);
+        if (active == 0) {
+            oih_mutex_unlock(s_br.mx);
+            session_close();
+            oih_mutex_lock(s_br.mx);
+            if (expire_waiters(oih_pal_now_ms()) > 0) {
+                oih_mutex_unlock(s_br.mx);
+                continue;
+            }
+            s_br.pumping = 0;
+            oih_cond_broadcast(s_br.cv);
+            oih_mutex_unlock(s_br.mx);
+            return;
+        }
+        if (self->done) {
+            /* 自己的时间到了，套接字留给还没查完的那几次。 */
+            s_br.pumping = 0;
+            oih_cond_broadcast(s_br.cv);
+            oih_mutex_unlock(s_br.mx);
+            return;
+        }
+        if (!s_br.ready) {
+            oih_mutex_unlock(s_br.mx);
+            if (!session_open()) {
+                finish_waiters(0);
+                return;
+            }
+            continue;
+        }
+        send_due(now);
+        wait = 50;
+        {
+            browse_wait_t *w;
+            for (w = s_br.waiters; w; w = w->next) {
+                int left;
+                if (w->done || w->deadline <= now) {
+                    continue;
+                }
+                left = (int)(w->deadline - now);
+                if (left < wait) {
+                    wait = left;
+                }
+            }
+        }
+        if (wait < 1) {
+            wait = 1;
+        }
+        oih_mutex_unlock(s_br.mx);
+
+        half = s_br.v6 ? wait / 2 : wait;
+        if (half < 1) {
+            half = 1;
+        }
+        recv_session(&s_br.v4, half);
+        if (s_br.v6) {
+            int left = wait - half;
+            if (left < 1) {
+                left = 1;
+            }
+            recv_session(&s_br.v6, left);
+        }
+        if (!s_br.v4 && !s_br.v6) {
+            session_close();
+            finish_waiters(1); /* 套接字中途没了，已经查过的时间算数 */
+            return;
+        }
+    }
 }
 
 int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
 {
-    oih_mutex_t *mx = browse_mx();
+    browse_wait_t me;
+    oih_mutex_t *mx;
     int rc;
 
-    if (mx) {
-        oih_mutex_lock(mx);
+    if (n <= 0 || duration_ms <= 0) {
+        return 0;
     }
-    rc = browse_many_one(browsers, n, duration_ms);
-    if (mx) {
+    if (duration_ms > 30000) {
+        duration_ms = 30000;
+    }
+    mx = browse_mx();
+    if (!mx) {
+        return 0;
+    }
+    memset(&me, 0, sizeof(me));
+    me.browsers = browsers;
+    me.n = n;
+    me.rc = 1;
+    oih_mutex_lock(mx);
+    if (!s_br.cv) {
+        s_br.cv = oih_cond_new();
+    }
+    if (!s_br.cv) {
         oih_mutex_unlock(mx);
+        return 0;
     }
+    me.deadline = oih_pal_now_ms() + (uint64_t)duration_ms;
+    me.next_followup = oih_pal_now_ms() + 100;
+    me.next = s_br.waiters;
+    s_br.waiters = &me;
+    while (!me.done) {
+        if (!s_br.pumping) {
+            s_br.pumping = 1;
+            oih_mutex_unlock(mx);
+            browse_pump(&me);
+            oih_mutex_lock(mx);
+        } else {
+            oih_cond_wait(s_br.cv, mx);
+        }
+    }
+    waiter_unlink(&me);
+    rc = me.rc;
+    oih_mutex_unlock(mx);
     return rc;
 }
 

@@ -43,7 +43,8 @@ void oih_mdns_append_matter(const oih_mdns_t *m, cJSON *devices, const char *kin
 /* 完整的浏览流程：打开套接字、发查询、收集 duration_ms、把结果追加到 array。
  * 返回追加的条数；套接字打不开时返回 0。 */
 int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJSON *array);
-/* 用同一次浏览同时收集多个已创建的浏览器（一套套接字、一段时长）。browsers 里的空指针跳过。
+/* 用同一对套接字同时收集多个已创建的浏览器。browsers 里的空指针跳过。
+ * 并发的多次调用合到这一对套接字上，各自的 duration_ms 到点就返回，不再串成各段时长相加。
  * 套接字打开并跑完返回 1；打不开返回 0（调用者决定要不要把剩下的时间等完）。 */
 int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms);
 

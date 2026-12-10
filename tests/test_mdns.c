@@ -3,6 +3,7 @@
  * 结果字段与转义规则。不依赖真实网络。
  */
 #include "oih/oih_mdns.h"
+#include "oih/oih_pal.h"
 #include "test_common.h"
 
 static const char *oih_json_str_or(const cJSON *o, const char *key)
@@ -357,6 +358,44 @@ static void test_malformed(void)
     oih_mdns_free(m);
 }
 
+/* 并行的两次浏览要叠在同一段时间上：短的先返回，不排到长的结束之后。 */
+struct browse_arg {
+    int ms;
+    int rc;
+    uint64_t done_at;
+};
+
+static void browse_timed(void *arg)
+{
+    struct browse_arg *a = (struct browse_arg *)arg;
+    oih_mdns_t *m = oih_mdns_new("_oih-coalesce._tcp", "local");
+
+    a->rc = m ? oih_mdns_browse_many(&m, 1, a->ms) : 0;
+    a->done_at = oih_pal_now_ms();
+    oih_mdns_free(m);
+}
+
+static void test_browse_coalesce(void)
+{
+    struct browse_arg short_one = { .ms = 300 };
+    struct browse_arg long_one = { .ms = 900 };
+    oih_thread_t *a, *b;
+    uint64_t t0 = oih_pal_now_ms();
+
+    a = oih_thread_create(browse_timed, &short_one, 32768);
+    REQUIRE(a != NULL);
+    oih_pal_sleep_ms(50); /* 让短的那次先占住收发，长的来了要能接过去 */
+    b = oih_thread_create(browse_timed, &long_one, 32768);
+    REQUIRE(b != NULL);
+    oih_thread_join(a);
+    oih_thread_join(b);
+    CHECK(short_one.rc == 1);
+    CHECK(long_one.rc == 1);
+    CHECK(short_one.done_at - t0 < 650);          /* 串行的话要等长的那次，会超过 900 */
+    CHECK(long_one.done_at - t0 >= 800);
+    CHECK(long_one.done_at - t0 < 1300);
+}
+
 int main(void)
 {
     test_init();
@@ -365,5 +404,6 @@ int main(void)
     RUN(test_followups);
     RUN(test_enumerate);
     RUN(test_malformed);
+    RUN(test_browse_coalesce);
     TEST_MAIN_END();
 }
