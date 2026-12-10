@@ -8,6 +8,8 @@
 
 #include "oih/oih_pal.h"
 
+#include "../bufpool.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -51,6 +53,7 @@
 int oih_pal_init(void)
 {
     signal(SIGPIPE, SIG_IGN);
+    oih_pal_buffer_pool_init();
     return OIH_OK;
 }
 
@@ -98,9 +101,24 @@ int oih_pal_random(void *buf, size_t len)
     return OIH_OK;
 }
 
-void *oih_pal_alloc_buffer(size_t size)
+void *oih_pal_buffer_heap_alloc(size_t size)
 {
     return malloc(size);
+}
+
+void oih_pal_buffer_heap_free(void *p)
+{
+    free(p);
+}
+
+bool oih_pal_buffer_poolable(size_t size)
+{
+    return size >= 4096u;
+}
+
+size_t oih_pal_buffer_pool_budget(void)
+{
+    return 512u * 1024u;
 }
 
 /* ---------------- 线程 ---------------- */

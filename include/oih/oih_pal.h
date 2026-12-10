@@ -41,10 +41,29 @@ void oih_pal_sleep_ms(uint32_t ms);
 int oih_pal_random(void *buf, size_t len);
 
 /* 转发用的大块缓冲（yamux 接收环、会话读写缓冲、数据泵）。
- * 用 free() 释放。桌面与路由器上等同 malloc。
+ * 用 oih_pal_free_buffer 释放，大小必须与分配时相同。
+ * 够大、且平台允许复用的块会进一个小池：下一次同样大小的分配直接拿走，不再走堆。
+ * 桌面与路由器上，堆分配等同 malloc。
  * ESP32 上大于片内阈值的块只从外置 PSRAM 分配：PSRAM 不够就返回 NULL，
- * 不退回片内（退回去会挤占 Wi-Fi 和线程栈）。没有外置内存时仍是 malloc。 */
+ * 不退回片内（退回去会挤占 Wi-Fi 和线程栈）。没有外置内存时仍是 malloc，
+ * 并且不进池，好让内存闸门马上看到归还的片内内存。 */
 void *oih_pal_alloc_buffer(size_t size);
+void oih_pal_free_buffer(void *p, size_t size);
+/* 池里已有的、大小正好是 size 的字节数。下一次这样的分配不会再向堆要内存。没有则为 0。 */
+size_t oih_pal_pooled_buffer(size_t size);
+
+typedef struct {
+    uint32_t hits;     /* 从池里拿走的次数 */
+    uint32_t misses;   /* 向堆新要的次数 */
+    uint32_t recycled; /* 放进池里的次数 */
+    uint32_t released; /* 归还堆的次数 */
+    size_t bytes;      /* 此刻留在池里的字节 */
+} oih_buffer_pool_stats_t;
+
+void oih_pal_buffer_pool_stats(oih_buffer_pool_stats_t *out);
+void oih_pal_buffer_pool_stats_reset(void);
+/* 把池里的块全部归还堆。 */
+void oih_pal_buffer_pool_flush(void);
 
 /* ---------------- 线程 ---------------- */
 

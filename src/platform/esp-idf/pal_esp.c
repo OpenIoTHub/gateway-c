@@ -28,6 +28,7 @@
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
 
+#include "../bufpool.h"
 #include "pal_esp.h"
 
 /* ---------------- 可调参数（Kconfig，见 esp-idf/components/oih_gateway/Kconfig） ---------------- */
@@ -54,6 +55,7 @@
 
 int oih_pal_init(void)
 {
+    oih_pal_buffer_pool_init();
     return OIH_OK; /* lwIP 由 esp_netif_init() 启动，这里没有进程级的事情要做 */
 }
 
@@ -94,7 +96,7 @@ int oih_pal_random(void *buf, size_t len)
     return OIH_OK;
 }
 
-void *oih_pal_alloc_buffer(size_t size)
+void *oih_pal_buffer_heap_alloc(size_t size)
 {
 #if CONFIG_SPIRAM_USE_MALLOC
     /* 大于阈值的块只放外置 PSRAM。malloc() 在 PSRAM 不够时会退回片内，
@@ -105,6 +107,41 @@ void *oih_pal_alloc_buffer(size_t size)
     }
 #endif
     return malloc(size);
+}
+
+void oih_pal_buffer_heap_free(void *p)
+{
+    free(p);
+}
+
+bool oih_pal_buffer_poolable(size_t size)
+{
+#if CONFIG_SPIRAM_USE_MALLOC
+    /* 只复用落在外置 PSRAM 的大块。片内块马上归还，内存闸门才看得准。 */
+    if (size > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+        return true;
+    }
+#else
+    (void)size;
+#endif
+    return false;
+}
+
+size_t oih_pal_buffer_pool_budget(void)
+{
+#if CONFIG_SPIRAM_USE_MALLOC
+    size_t sz = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    if (sz == 0) {
+        return 0;
+    }
+    sz /= 8u;
+    if (sz > 512u * 1024u) {
+        sz = 512u * 1024u;
+    }
+    return sz;
+#else
+    return 0;
+#endif
 }
 
 /* ---------------- 线程 ---------------- */

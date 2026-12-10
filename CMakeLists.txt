@@ -115,6 +115,7 @@ else()
     find_package(Threads REQUIRED)
     set(OIH_PLATFORM_LIBS Threads::Threads)
 endif()
+list(APPEND OIH_PLATFORM_SOURCES src/platform/bufpool.c)
 
 # ---- 可裁剪能力的平台部分 ----
 # 网络接口枚举（netif_*.c）datagram 的链路本地发送和 mDNS 响应器都要用，始终编入。

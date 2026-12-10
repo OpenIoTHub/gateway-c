@@ -22,6 +22,8 @@
 
 #include "oih/oih_pal.h"
 
+#include "../bufpool.h"
+
 /* 等待分片：阻塞中的调用最迟这么久能发现套接字已被 shutdown */
 #define PAL_POLL_SLICE_MS 200
 #define PAL_DEFAULT_STACK (256 * 1024)
@@ -45,6 +47,7 @@ int oih_pal_init(void)
             return OIH_ERR;
         }
     }
+    oih_pal_buffer_pool_init();
     return OIH_OK;
 }
 
@@ -77,9 +80,24 @@ int oih_pal_random(void *buf, size_t len)
     return OIH_OK;
 }
 
-void *oih_pal_alloc_buffer(size_t size)
+void *oih_pal_buffer_heap_alloc(size_t size)
 {
     return malloc(size);
+}
+
+void oih_pal_buffer_heap_free(void *p)
+{
+    free(p);
+}
+
+bool oih_pal_buffer_poolable(size_t size)
+{
+    return size >= 4096u;
+}
+
+size_t oih_pal_buffer_pool_budget(void)
+{
+    return 512u * 1024u;
 }
 
 /* ---------------- 线程 ---------------- */

@@ -309,6 +309,10 @@ static size_t mem_buffer_charge(void *user, size_t bytes, bool *external_ok)
         return bytes;
     }
     free_ext = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    /* 池里已经有同样大小的一块时，这次分配不再向堆要。 */
+    if (oih_pal_pooled_buffer(bytes) >= bytes) {
+        bytes = 0;
+    }
     if (free_ext < bytes + s_ext_reserve) {
         *external_ok = false;
     }

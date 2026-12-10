@@ -99,6 +99,12 @@ static void log_stats(void)
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     }
 #endif
+    {
+        oih_buffer_pool_stats_t pool;
+        oih_pal_buffer_pool_stats(&pool);
+        ESP_LOGI(TAG, "缓冲池：命中 %u，新分配 %u，回收 %u，归还堆 %u，池中 %u 字节", (unsigned)pool.hits,
+                 (unsigned)pool.misses, (unsigned)pool.recycled, (unsigned)pool.released, (unsigned)pool.bytes);
+    }
     for (i = 0; i < n; i++) {
         ESP_LOGI(TAG, "线程栈 %u 字节：最小剩余 %u（已退出 %u 个，存活 %u 个）", (unsigned)stacks[i].stack_size,
                  (unsigned)stacks[i].min_free, (unsigned)stacks[i].samples, (unsigned)stacks[i].live);

@@ -405,7 +405,7 @@ static void stream_free(oih_yamux_stream_t *st)
     if (st->cond) {
         oih_cond_free(st->cond);
     }
-    free(st->ring);
+    oih_pal_free_buffer(st->ring, st->ring_size);
     free(st);
 }
 
@@ -692,7 +692,7 @@ static uint32_t ring_space_locked(oih_yamux_stream_t *st, uint32_t want, uint32_
     }
     memcpy(n, st->ring + st->ring_head, first);
     memcpy(n + first, st->ring, used - first);
-    free(st->ring);
+    oih_pal_free_buffer(st->ring, st->ring_size);
     st->ring = n;
     st->ring_size = nsize;
     st->ring_head = 0;
@@ -1152,8 +1152,8 @@ static void session_free(oih_yamux_t *s)
     free(s->streams);
     free(s->acceptq);
     free(s->ctl);
-    free(s->rxbuf);
-    free(s->txbuf);
+    oih_pal_free_buffer(s->rxbuf, s->cfg.read_buf);
+    oih_pal_free_buffer(s->txbuf, (size_t)YX_HDR + s->cfg.max_frame_payload);
     free(s);
 }
 

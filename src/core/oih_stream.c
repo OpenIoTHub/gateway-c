@@ -233,8 +233,8 @@ oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, siz
         OIH_LOGE(TAG, "pump thread create failed");
     }
     if (p) {
-        free(p->fwd.buf);
-        free(p->rev.buf);
+        oih_pal_free_buffer(p->fwd.buf, p->fwd.bufsz);
+        oih_pal_free_buffer(p->rev.buf, p->rev.bufsz);
         free(p);
     }
     a->close(a);
@@ -246,8 +246,8 @@ void oih_pump_run(oih_pump_t *p)
 {
     pump_one_direction(&p->fwd);
     oih_thread_join(p->th);
-    free(p->fwd.buf);
-    free(p->rev.buf);
+    oih_pal_free_buffer(p->fwd.buf, p->fwd.bufsz);
+    oih_pal_free_buffer(p->rev.buf, p->rev.bufsz);
     free(p);
 }
 

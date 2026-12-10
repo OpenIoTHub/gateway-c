@@ -20,6 +20,7 @@ set(srcs
     "${GWC_CORE}/oih_access_log.c"
     "${GWC_CORE}/oih_datagram.c"
     "${GWC_PLAT}/pal_esp.c"
+    "${GWC_ROOT}/src/platform/bufpool.c"
     "${GWC_PLAT}/sysinfo_esp.c"
     "${GWC_PLAT}/serial_esp.c"
     "${GWC_PLAT}/store_core.c"
