@@ -209,7 +209,7 @@ static esp_err_t status_get(httpd_req_t *req)
     oih_esp_stack_stat_t stacks[OIH_ESP_STACK_STAT_SLOTS];
     uint32_t cores[OIH_ESP_MAX_CORES];
     uint32_t alive = 0, peak = 0, failed = 0;
-    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *running = oih_esp_running_partition();
     cJSON *root = cJSON_CreateObject(), *arr, *o;
     net_link_info_t link;
     const char *methods[8];
@@ -386,7 +386,7 @@ static esp_err_t token_delete_post(httpd_req_t *req)
 static esp_err_t ota_page_get(httpd_req_t *req)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
-    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *running = oih_esp_running_partition();
     cJSON *o = cJSON_CreateObject();
     char *json;
     esp_err_t rc;
@@ -512,7 +512,7 @@ static esp_err_t ota_post(httpd_req_t *req)
     if (!authorized(req)) {
         return ESP_OK;
     }
-    upd = esp_ota_get_next_update_partition(NULL);
+    upd = oih_esp_next_update_partition();
     if (!upd) {
         return send_text(req, "500 Internal Server Error", "分区表里没有可用的 OTA 分区");
     }

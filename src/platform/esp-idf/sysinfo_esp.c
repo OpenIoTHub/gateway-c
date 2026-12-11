@@ -20,7 +20,6 @@
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "esp_image_format.h"
-#include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -153,7 +152,7 @@ int oih_pal_sysinfo(oih_sysinfo_t *out)
     out->n_cpus = i;
 
     /* ---- disks ---- */
-    running = esp_ota_get_running_partition();
+    running = oih_esp_running_partition();
     if (running) {
         char name[32];
         snprintf(name, sizeof(name), "app:%s", running->label);

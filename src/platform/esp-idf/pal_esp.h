@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "esp_partition.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -51,6 +53,12 @@ void oih_esp_internal_caller_start(void);
 bool oih_esp_internal_caller_ready(void);
 /* 在片内栈上执行 fn(arg) 并返回 fn 的返回值。调用方栈已在片内，或这颗线程还没建好时，直接执行。 */
 int oih_esp_call_internal(int (*fn)(void *), void *arg);
+
+/* 当前正在运行的 app 分区，以及下一次 OTA 要写入的分区。
+ * 第一次查询会把函数地址反查成 Flash 物理地址，期间冻结缓存。ESP32-C5 的指令和数据共用一块缓存，
+ * 任务栈在 PSRAM 时会断言 s_task_stack_is_sane_when_cache_frozen。这两次查询改到片内栈上做。 */
+const esp_partition_t *oih_esp_running_partition(void);
+const esp_partition_t *oih_esp_next_update_partition(void);
 
 /* 片内空闲内存（字节）。min_block 非 0 时还要求有一块不小于它的连续空闲块（放得下一个线程栈），
  * 没有则返回 0。 */

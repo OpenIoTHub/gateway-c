@@ -21,6 +21,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -250,6 +251,36 @@ int oih_esp_call_internal(int (*fn)(void *), void *arg)
         xSemaphoreGive(s_internal_busy);
         return rc;
     }
+}
+
+/* esp_ota_get_running_partition 第一次会 spi_flash_cache2phys()，进而冻结缓存。
+ * 参数在调用方栈上，只在缓存重新打开之后写回。 */
+static int running_part_job(void *p)
+{
+    const esp_partition_t **out = (const esp_partition_t **)p;
+    *out = esp_ota_get_running_partition();
+    return 0;
+}
+
+const esp_partition_t *oih_esp_running_partition(void)
+{
+    const esp_partition_t *part = NULL;
+    oih_esp_call_internal(running_part_job, &part);
+    return part;
+}
+
+static int next_part_job(void *p)
+{
+    const esp_partition_t **out = (const esp_partition_t **)p;
+    *out = esp_ota_get_next_update_partition(NULL);
+    return 0;
+}
+
+const esp_partition_t *oih_esp_next_update_partition(void)
+{
+    const esp_partition_t *part = NULL;
+    oih_esp_call_internal(next_part_job, &part);
+    return part;
 }
 
 bool oih_pal_thread_stack_external(void)
