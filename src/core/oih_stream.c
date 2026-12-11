@@ -279,6 +279,16 @@ oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, siz
         p->fwd.pump = p;
         p->rev.pump = p;
         p->idle_ms = oih_pal_socket_budget() > 0 ? PUMP_IDLE_MS : 0;
+        /* 写超时为 0 表示一直等窗口。两边都卡在写上时，读循环里的空闲判断不会再跑，
+         * 目标套接字就一直占着。有空闲上限时，写也最多等这么久。 */
+        if (p->idle_ms > 0) {
+            if (a->write_timeout_ms <= 0) {
+                a->write_timeout_ms = p->idle_ms;
+            }
+            if (b->write_timeout_ms <= 0) {
+                b->write_timeout_ms = p->idle_ms;
+            }
+        }
         pump_mark(p);
     }
     if (!p || !p->fwd.buf || !p->rev.buf) {

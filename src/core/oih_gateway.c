@@ -588,15 +588,40 @@ static void session_unregister(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_
     oih_mutex_unlock(gw->mx);
 }
 
+/* 工作连接只在访问端登录时由服务器现要（PROTOCOL §5.2），服务器不要求提前留着。
+ * 访问端自己的保活大约 120s 开一条 Ping 流。超过这个间隔还一条流都没有，就自己关掉。 */
+#define WORK_CONN_IDLE_MS 180000
+
 void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, int depth, oih_server_t *main_of)
 {
+    uint64_t empty_since = 0;
+
     if (session_register(gw, sess, main_of)) {
         for (;;) {
-            oih_yamux_stream_t *st = oih_yamux_accept(sess, -1);
+            int wait = depth > 0 ? 5000 : -1;
+            oih_yamux_stream_t *st = oih_yamux_accept(sess, wait);
             oih_mem_resv_t resv;
             if (!st) {
-                break; /* 会话已关闭 */
+                if (oih_yamux_is_closed(sess)) {
+                    break;
+                }
+                /* 登录用的主会话要一直留着。工作连接上空了就收回那条到服务器的 TCP。 */
+                if (depth > 0 && oih_yamux_num_streams(sess) == 0) {
+                    uint64_t now = oih_pal_now_ms();
+                    if (empty_since == 0) {
+                        empty_since = now;
+                    }
+                    if (now - empty_since >= WORK_CONN_IDLE_MS) {
+                        OIH_LOGI(TAG, "工作连接上没有流，关闭");
+                        oih_yamux_shutdown(sess);
+                        break;
+                    }
+                } else {
+                    empty_since = 0;
+                }
+                continue;
             }
+            empty_since = 0;
             /* 内存闸门：不够开工就在这里等。等的时候本会话后面的新流留在 accept 队列里，按先后顺序来 */
             if (!oih_gw_mem_admit(gw, st, &resv)) {
                 oih_stream_destroy(oih_yamux_stream_io(st)); /* 访问端读到 EOF */
