@@ -221,6 +221,7 @@ void app_main(void)
         uint32_t gen;
         vTaskDelay(pdMS_TO_TICKS(2000));
         ticks += 2;
+        net_maintain();
         gen = app_gateway_generation();
         if (gen != mdns_gen) {
             mdns_gen = gen;

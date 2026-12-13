@@ -20,6 +20,11 @@ esp_err_t net_eth_start(void);
 /* 等到取得 IPv4 地址。timeout_ms < 0 一直等。 */
 bool net_wait_ip(int timeout_ms);
 bool net_has_ip(void);
+/* 主循环里大约每 2 秒调用一次。
+ * 本机地址、掩码、网关或 DNS 变了，就拆掉到服务器的连接并马上重连。
+ * 路由器换了 LAN 地址、出口不通、Wi-Fi 还连着但一直没有 IP，或连上之后 TCP 半开着下不去，
+ * 会重新要一次 DHCP；仍然不行就重连 Wi-Fi。云端本来就通着时不动链路。 */
+void net_maintain(void);
 /* 当前的 IPv4 地址文本；没有地址时为空串。 */
 void net_ip_str(char *buf, size_t cap);
 

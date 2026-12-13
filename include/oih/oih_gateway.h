@@ -157,10 +157,17 @@ int oih_gateway_add_server(oih_gateway_t *gw, const char *token, char *run_id_ou
 /* 停止并移除 RunId 对应的会话。0 成功，OIH_ERR 表示不存在。 */
 int oih_gateway_del_server(oih_gateway_t *gw, const char *run_id);
 
+/* 立刻拆掉全部会话（主连接、工作连接、子会话），登录线程马上重连，不等保活超时，
+ * 也不走断线退避。本机地址、网关、DNS 变了，或旧 TCP 已经不可能再通时调用。
+ * 没有会话时只是叫醒正在退避的登录。可以在任意线程调用；gw 为 NULL 或正在停止时什么也不做。 */
+void oih_gateway_reconnect(oih_gateway_t *gw);
+
 /* 是否添加过服务器会话（与 gateway-go 的 Loged() 语义一致）。 */
 bool oih_gateway_logged(oih_gateway_t *gw);
 /* 指定 RunId 的主会话当前是否在线。 */
 bool oih_gateway_is_online(oih_gateway_t *gw, const char *run_id);
+/* 任一未删除的服务器主会话当前是否在线。 */
+bool oih_gateway_any_online(oih_gateway_t *gw);
 /* 第一个会话的 RunId 与服务器地址。0 成功。 */
 int oih_gateway_login_info(oih_gateway_t *gw, char *run_id, size_t run_id_cap, char *host, size_t host_cap);
 

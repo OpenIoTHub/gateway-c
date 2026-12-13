@@ -54,6 +54,9 @@ struct oih_gateway {
 
     oih_server_t *servers;
     bool stopping;
+    /* oih_gateway_reconnect 每次加一。登录线程拿它和拨号前的值比较：
+     * 变了就丢掉还绑在旧路径上的连接，并且不等断线退避。 */
+    uint32_t net_kick;
     int n_threads; /* 存活的服务器线程与处理线程数 */
 
     /* 存活的 yamux 会话注册表：停止时逐个 shutdown */

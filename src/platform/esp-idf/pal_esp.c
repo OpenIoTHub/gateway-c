@@ -1371,12 +1371,26 @@ static void set_err(char *err, size_t errcap, const char *what, int code)
     }
 }
 
+/* 出口地址一变，旧 TCP 经常既不断开也不报错（NAT 表被清掉、对端收不到 RST）。
+ * 协议层的 yamux 保活负责主连接；这里再让协议栈自己探测，写线程卡在发送缓冲里时也能把套接字判死。
+ * 空闲 30 秒后每 10 秒探一次，3 次无应答就放弃，大约一分钟。对端还在的话这些探测会被确认，连接继续留着。 */
+static void tune_tcp(int fd)
+{
+    int one = 1, idle = 30, intvl = 10, cnt = 3;
+
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+}
+
 oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *err, size_t errcap)
 {
     struct sockaddr_storage ss;
     socklen_t slen = to_sockaddr(addr, &ss);
     oih_sock_t *s;
-    int fd, rc, one = 1, soerr = 0;
+    int fd, rc, soerr = 0;
     socklen_t elen = sizeof(soerr);
     uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
 
@@ -1431,8 +1445,7 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
         }
     }
     set_nonblocking(fd);
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    tune_tcp(fd);
     s = sock_wrap(fd, 0, PAL_SLICE_MS); /* 连接建立前 shutdown 不保证能唤醒 */
     if (!s) {
         set_err(err, errcap, "out of memory", 0);
@@ -1535,7 +1548,7 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
     for (;;) {
         struct sockaddr_storage ss;
         socklen_t slen = sizeof(ss);
-        int t = -1, rc, fd, one = 1;
+        int t = -1, rc, fd;
 
         if (timeout_ms >= 0) {
             uint64_t now = oih_pal_now_ms();
@@ -1564,7 +1577,7 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
             return NULL;
         }
         set_nonblocking(fd);
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        tune_tcp(fd);
         if (!slot_claim(0, "接受 TCP 连接")) {
             /* 名额留给已经在进行的连接。这个已接受的描述符还没入账，直接关掉。 */
             closesocket(fd);

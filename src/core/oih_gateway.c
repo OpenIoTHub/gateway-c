@@ -679,24 +679,48 @@ static oih_yamux_t *login_server(oih_server_t *srv)
     return sess;
 }
 
-/* 等待 ms 毫秒或被要求停止。返回 true 表示应当停止。 */
-static bool server_wait(oih_server_t *srv, int ms)
+/* 等待 ms 毫秒、被要求停止，或 oih_gateway_reconnect 把 net_kick 往前拨。
+ * 返回 true 表示应当停止。kicked 非 NULL 时，写出这次等待是不是被网络变化打断的。 */
+static bool server_wait(oih_server_t *srv, int ms, bool *kicked)
 {
     oih_gateway_t *gw = srv->gw;
     uint64_t deadline = oih_pal_now_ms() + (uint64_t)ms;
+    uint32_t kick;
     bool stop;
 
     oih_mutex_lock(gw->mx);
-    while (!srv->stop && !gw->stopping) {
+    kick = gw->net_kick;
+    while (!srv->stop && !gw->stopping && gw->net_kick == kick) {
         uint64_t now = oih_pal_now_ms();
         if (now >= deadline) {
             break;
         }
         oih_cond_timedwait(gw->cond, gw->mx, (uint32_t)(deadline - now));
     }
+    if (kicked) {
+        *kicked = gw->net_kick != kick;
+    }
     stop = srv->stop || gw->stopping;
     oih_mutex_unlock(gw->mx);
     return stop;
+}
+
+static bool server_stopped(oih_server_t *srv)
+{
+    bool stop;
+    oih_mutex_lock(srv->gw->mx);
+    stop = srv->stop || srv->gw->stopping;
+    oih_mutex_unlock(srv->gw->mx);
+    return stop;
+}
+
+static bool server_kicked(oih_gateway_t *gw, uint32_t kick)
+{
+    bool kicked;
+    oih_mutex_lock(gw->mx);
+    kicked = gw->net_kick != kick;
+    oih_mutex_unlock(gw->mx);
+    return kicked;
 }
 
 static void server_main(void *arg)
@@ -708,13 +732,32 @@ static void server_main(void *arg)
     for (;;) {
         oih_yamux_t *sess;
         uint64_t started;
+        uint32_t kick;
+        bool kicked = false;
 
-        if (server_wait(srv, 0)) {
+        if (server_wait(srv, 0, NULL)) {
             break;
         }
+        oih_mutex_lock(gw->mx);
+        kick = gw->net_kick;
+        oih_mutex_unlock(gw->mx);
         OIH_LOGI(TAG, "开始(重新)连接: %s @ %s", srv->claims.run_id, srv->claims.host);
         started = oih_pal_now_ms();
         sess = login_server(srv);
+        if (server_stopped(srv)) {
+            if (sess) {
+                oih_yamux_destroy(sess); /* 还没登记进网关，停止流程不会替我们关 */
+            }
+            break;
+        }
+        if (server_kicked(gw, kick)) {
+            /* 拨号期间地址或出口变了。这条 TCP 还绑在旧路径上，丢掉，马上再连。 */
+            if (sess) {
+                oih_yamux_destroy(sess);
+            }
+            backoff = gw->cfg.reconnect_min_ms;
+            continue;
+        }
         if (sess) {
             OIH_LOGI(TAG, "login OK! (%s @ %s:%d)", srv->claims.run_id, srv->claims.host, srv->claims.tcp_port);
             oih_serve_session(gw, srv, sess, 0, srv);
@@ -722,9 +765,17 @@ static void server_main(void *arg)
             if (oih_pal_now_ms() - started > 60000u) {
                 backoff = gw->cfg.reconnect_min_ms; /* 稳定运行过，重置退避 */
             }
+            if (server_kicked(gw, kick)) {
+                backoff = gw->cfg.reconnect_min_ms;
+                continue;
+            }
         }
-        if (server_wait(srv, backoff)) {
+        if (server_wait(srv, backoff, &kicked)) {
             break;
+        }
+        if (kicked) {
+            backoff = gw->cfg.reconnect_min_ms;
+            continue;
         }
         backoff *= 2;
         if (backoff > gw->cfg.reconnect_max_ms) {
@@ -805,6 +856,28 @@ int oih_gateway_del_server(oih_gateway_t *gw, const char *run_id)
     return rc;
 }
 
+void oih_gateway_reconnect(oih_gateway_t *gw)
+{
+    int i;
+
+    if (!gw) {
+        return;
+    }
+    oih_mutex_lock(gw->mx);
+    if (gw->stopping) {
+        oih_mutex_unlock(gw->mx);
+        return;
+    }
+    gw->net_kick++;
+    /* 持着网关锁调用 shutdown：登录线程要等这把锁才能把会话从链表里摘掉再销毁，
+     * 所以这里看到的指针都还活着。shutdown 等发送线程的时候会放开会话自己的锁。 */
+    for (i = 0; i < gw->n_sessions; i++) {
+        oih_yamux_shutdown(gw->sessions[i]);
+    }
+    oih_cond_broadcast(gw->cond);
+    oih_mutex_unlock(gw->mx);
+}
+
 bool oih_gateway_logged(oih_gateway_t *gw)
 {
     oih_server_t *it;
@@ -828,6 +901,25 @@ bool oih_gateway_is_online(oih_gateway_t *gw, const char *run_id)
     for (it = gw->servers; it; it = it->next) {
         if (!it->removed && strcmp(it->claims.run_id, run_id) == 0) {
             online = it->online;
+            break;
+        }
+    }
+    oih_mutex_unlock(gw->mx);
+    return online;
+}
+
+bool oih_gateway_any_online(oih_gateway_t *gw)
+{
+    oih_server_t *it;
+    bool online = false;
+
+    if (!gw) {
+        return false;
+    }
+    oih_mutex_lock(gw->mx);
+    for (it = gw->servers; it; it = it->next) {
+        if (!it->removed && it->online) {
+            online = true;
             break;
         }
     }

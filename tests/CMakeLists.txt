@@ -28,6 +28,7 @@ oih_add_test(test_ble ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/oih_ble.c)
 target_include_directories(test_ble PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
 target_compile_definitions(test_ble PRIVATE OIH_ENABLE_BLE=1)
 oih_add_test(test_gateway pty_helper.c)  # 网关核心端到端（进程内假服务器）
+target_include_directories(test_gateway PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
 oih_add_test(test_access_log)  # 访问日志：环形缓冲、target 整理、JSON 转义、/api/access-log
 
 # ESP-IDF 固件里与芯片无关的部分：蓝牙配网的报文逻辑

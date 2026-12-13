@@ -8,6 +8,7 @@
 #include "oih/oih_gateway.h"
 #include "oih/oih_msg.h"
 #include "oih/oih_net.h"
+#include "oih_internal.h"
 #include "pty_helper.h"
 #include "test_common.h"
 
@@ -2003,6 +2004,30 @@ int main(void)
         oih_pal_sleep_ms(10);
     }
     CHECK(oih_gateway_is_online(gw, g_run_id));
+
+    /* 路由器换地址时要马上拆掉旧会话。退避被故意拉到 30 秒：若没跳过它，5 秒内等不到新登录。 */
+    fprintf(stderr, "[ RUN ] reconnect on path change\n");
+    {
+        int saved_min = gw->cfg.reconnect_min_ms;
+        int saved_max = gw->cfg.reconnect_max_ms;
+        uint64_t t0;
+
+        gw->cfg.reconnect_min_ms = 30000;
+        gw->cfg.reconnect_max_ms = 30000;
+        t0 = oih_pal_now_ms();
+        oih_gateway_reconnect(gw);
+        oih_yamux_destroy(mux);
+        mux = accept_login(5000);
+        CHECK(oih_pal_now_ms() - t0 < 6000);
+        REQUIRE(mux != NULL);
+        for (i = 0; i < 100 && !oih_gateway_is_online(gw, g_run_id); i++) {
+            oih_pal_sleep_ms(10);
+        }
+        CHECK(oih_gateway_is_online(gw, g_run_id));
+        CHECK(oih_gateway_any_online(gw));
+        gw->cfg.reconnect_min_ms = saved_min;
+        gw->cfg.reconnect_max_ms = saved_max;
+    }
 
     fprintf(stderr, "[ RUN ] forwarding\n");
     test_forwarding(mux);
