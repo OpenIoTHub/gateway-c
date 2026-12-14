@@ -1,21 +1,25 @@
 /*
  * 转发缓冲和 KCP 段共用的池。
  *
- * 转发缓冲（接收环、数据泵）每种大小最多留两块。KCP 的段反复按同一尺寸申请、释放，
- * ikcp 归还时不带大小，所以分配时在块头记下尺寸；这种小块在字节预算里能留多少留多少。
+ * 转发缓冲（接收环、数据泵）每种大小最多留几块。KCP 的段反复申请、释放，
+ * ikcp 归还时不带大小，所以分配时在块头记下尺寸；段的长度随收到的数据变化，
+ * 能进池时按 QGRAIN 取整，好让不同长度的段落进同一种尺寸。这种小块在字节预算里能留多少留多少。
  * 链结存在空闲块自己的开头，片内只留每种尺寸一个表头。
  *
  * 大于等于 4 KiB 的块槽位不够时，更大的块挤掉最小的那一种。留多少字节由
- * oih_pal_buffer_pool_budget 决定。不该复用的片内小块直接归还堆。
+ * oih_pal_buffer_pool_budget 决定。不该复用的片内块直接归还堆。
+ * 向堆要不到内存时先把池里的块全部还掉再要一次，池不和新流抢内存。
  */
 #include "bufpool.h"
 
 #include "oih/oih_pal.h"
 
-#define BUFPOOL_CLASSES 16
+#define BUFPOOL_CLASSES 24
 #define BUFPOOL_LARGE 4096u
-#define BUFPOOL_LARGE_MAX 2
+/* 浏览器一次开六条连接，一起关掉、再一起打开时都能从池里拿 */
+#define BUFPOOL_LARGE_MAX 8
 #define QHDR 16u
+#define QGRAIN 256u
 #define QMAGIC 0x514B4350u /* 'PKCQ' */
 
 typedef struct {
@@ -28,12 +32,26 @@ static pool_class_t classes[BUFPOOL_CLASSES];
 static size_t pooled_bytes;
 static oih_mutex_t *mx;
 static uint32_t hits, misses, recycled, released;
+/* 预算为 0 的平台段不进池，也就不取整，免得白占片内内存 */
+static int queue_round;
 
 void oih_pal_buffer_pool_init(void)
 {
     if (!mx) {
         mx = oih_mutex_new();
+        queue_round = oih_pal_buffer_pool_budget() > 0;
     }
+}
+
+static void count(uint32_t *c, uint32_t n)
+{
+    if (!mx) {
+        *c += n;
+        return;
+    }
+    oih_mutex_lock(mx);
+    *c += n;
+    oih_mutex_unlock(mx);
 }
 
 static void *pop_exact(size_t size)
@@ -132,26 +150,47 @@ static void chain_free(void *head)
     }
 }
 
-static void *pool_get(size_t size, int poolable, void *(*alloc)(size_t))
+/* 池里有没有这种大小的块：有就拿走。没有时记一次新分配，由调用者向堆要。 */
+static void *pool_take(size_t size, int poolable)
 {
     void *p = NULL;
 
-    if (size == 0) {
+    if (!mx) {
+        misses++;
         return NULL;
     }
-    if (mx && poolable) {
-        oih_mutex_lock(mx);
+    oih_mutex_lock(mx);
+    if (poolable) {
         p = pop_exact(size);
-        if (p) {
-            hits++;
-        }
-        oih_mutex_unlock(mx);
     }
     if (p) {
-        return p;
+        hits++;
+    } else {
+        misses++;
     }
-    misses++;
-    return alloc(size);
+    oih_mutex_unlock(mx);
+    return p;
+}
+
+/* 池里的块全部归还堆。归还了东西返回 1。 */
+static int pool_drain(void)
+{
+    void *doomed = NULL;
+    int i, any;
+
+    if (!mx) {
+        return 0;
+    }
+    oih_mutex_lock(mx);
+    for (i = 0; i < BUFPOOL_CLASSES; i++) {
+        if (classes[i].count > 0) {
+            doomed = chain_cat(doomed, detach_class(i));
+        }
+    }
+    oih_mutex_unlock(mx);
+    any = doomed != NULL;
+    chain_free(doomed);
+    return any;
 }
 
 /* 放进池里返回 NULL；放不下则原样返回，由调用者归还堆。*doomed 是为了腾地方摘下的链。 */
@@ -161,10 +200,11 @@ static void *pool_put(void *p, size_t size, int poolable, void **doomed)
     int idx, small;
 
     *doomed = NULL;
-    if (!p || !mx || size == 0 || !poolable) {
-        if (p) {
-            released++;
-        }
+    if (!p) {
+        return NULL;
+    }
+    if (!mx || size == 0 || !poolable) {
+        count(&released, 1);
         return p;
     }
     oih_mutex_lock(mx);
@@ -216,7 +256,20 @@ static void *pool_put(void *p, size_t size, int poolable, void **doomed)
 
 void *oih_pal_alloc_buffer(size_t size)
 {
-    return pool_get(size, oih_pal_buffer_poolable(size), oih_pal_buffer_heap_alloc);
+    void *p;
+
+    if (size == 0) {
+        return NULL;
+    }
+    p = pool_take(size, oih_pal_buffer_poolable(size));
+    if (p) {
+        return p;
+    }
+    p = oih_pal_buffer_heap_alloc(size);
+    if (!p && pool_drain()) {
+        p = oih_pal_buffer_heap_alloc(size);
+    }
+    return p;
 }
 
 void oih_pal_free_buffer(void *p, size_t size)
@@ -233,20 +286,22 @@ void oih_pal_free_buffer(void *p, size_t size)
     }
 }
 
-static void qhdr_write(void *raw, size_t user)
+/* 块头：魔数、调用者要的字节、整块字节（取整之后，进池按它归类） */
+static void qhdr_write(void *raw, size_t user, size_t rawsz)
 {
     uint32_t *w = (uint32_t *)raw;
     w[0] = QMAGIC;
     w[1] = (uint32_t)user;
+    w[2] = (uint32_t)rawsz;
 }
 
-static int qhdr_read(void *user_ptr, size_t *user)
+static int qhdr_read(void *user_ptr, size_t *rawsz)
 {
     uint32_t *w = (uint32_t *)((uint8_t *)user_ptr - QHDR);
-    if (w[0] != QMAGIC) {
+    if (w[0] != QMAGIC || w[2] < QHDR + w[1]) {
         return 0;
     }
-    *user = w[1];
+    *rawsz = w[2];
     return 1;
 }
 
@@ -255,36 +310,48 @@ void *oih_pal_alloc_queue(size_t size)
     size_t raw;
     void *p;
 
-    if (size == 0 || size > 0xffffffffu - QHDR) {
+    if (size == 0 || size > 0xffffffffu - QHDR - QGRAIN) {
         return NULL;
     }
     raw = QHDR + size;
-    /* 段都尝试进池。没有 PSRAM 的 ESP32 预算是 0，放不进去，仍归还片内堆。 */
-    p = pool_get(raw, 1, oih_pal_queue_heap_alloc);
-    if (!p) {
-        return NULL;
+    if (queue_round) {
+        raw = (raw + QGRAIN - 1u) / QGRAIN * QGRAIN;
     }
-    qhdr_write(p, size);
+    p = pool_take(raw, 1);
+    if (!p) {
+        /* 外置内存不够时先腾出池里的块，最后才退回片内 */
+        p = oih_pal_queue_heap_alloc(raw, false);
+        if (!p && pool_drain()) {
+            p = oih_pal_queue_heap_alloc(raw, false);
+        }
+        if (!p) {
+            p = oih_pal_queue_heap_alloc(raw, true);
+        }
+        if (!p) {
+            return NULL;
+        }
+    }
+    qhdr_write(p, size, raw);
     return (uint8_t *)p + QHDR;
 }
 
 void oih_pal_free_queue(void *p)
 {
-    size_t user, raw;
+    size_t raw;
     void *rawp;
     void *doomed = NULL;
 
     if (!p) {
         return;
     }
-    if (!qhdr_read(p, &user)) {
+    if (!qhdr_read(p, &raw)) {
         oih_pal_queue_heap_free(p);
         return;
     }
     rawp = (uint8_t *)p - QHDR;
-    raw = QHDR + user;
     ((uint32_t *)rawp)[0] = 0;
-    rawp = pool_put(rawp, raw, 1, &doomed);
+    /* 没有 PSRAM 的 ESP32 预算是 0；外置内存不够时退回片内的段也不进池 */
+    rawp = pool_put(rawp, raw, oih_pal_queue_poolable(rawp), &doomed);
     chain_free(doomed);
     if (rawp) {
         oih_pal_queue_heap_free(rawp);
@@ -343,18 +410,5 @@ void oih_pal_buffer_pool_stats_reset(void)
 
 void oih_pal_buffer_pool_flush(void)
 {
-    void *doomed = NULL;
-    int i;
-
-    if (!mx) {
-        return;
-    }
-    oih_mutex_lock(mx);
-    for (i = 0; i < BUFPOOL_CLASSES; i++) {
-        if (classes[i].count > 0) {
-            doomed = chain_cat(doomed, detach_class(i));
-        }
-    }
-    oih_mutex_unlock(mx);
-    chain_free(doomed);
+    (void)pool_drain();
 }

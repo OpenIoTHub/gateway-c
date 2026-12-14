@@ -21,6 +21,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_memory_utils.h"
 #include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_timer.h"
@@ -106,13 +107,25 @@ int oih_pal_random(void *buf, size_t len)
     return OIH_OK;
 }
 
+#if CONFIG_SPIRAM_USE_MALLOC
+/* 堆里的 SPIRAM 字节数。用它判断颗粒是否已经加入分配器，这样不必依赖 esp_psram 组件。
+ * PSRAM 在进 app_main 之前就加进堆了，结果不会再变；每次分配、归还都要问，所以只算一次。 */
+static size_t ext_heap_total(void)
+{
+    static size_t cached = (size_t)-1;
+    if (cached == (size_t)-1) {
+        cached = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
+    }
+    return cached;
+}
+#endif
+
 void *oih_pal_buffer_heap_alloc(size_t size)
 {
 #if CONFIG_SPIRAM_USE_MALLOC
     /* 大于阈值的块只放外置 PSRAM。malloc() 在 PSRAM 不够时会退回片内，
-     * 一条流的接收环或泵缓冲（几十 KB）退回去就能把 Wi-Fi 的内存挤光。
-     * 用堆里有没有 SPIRAM 来判断颗粒是否已经加入分配器，这样不必依赖 esp_psram 组件。 */
-    if (size > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+     * 一条流的接收环或泵缓冲（几十 KB）退回去就能把 Wi-Fi 的内存挤光。 */
+    if (size > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL && ext_heap_total() > 0) {
         return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
 #endif
@@ -128,7 +141,7 @@ bool oih_pal_buffer_poolable(size_t size)
 {
 #if CONFIG_SPIRAM_USE_MALLOC
     /* 只复用落在外置 PSRAM 的大块。片内块马上归还，内存闸门才看得准。 */
-    if (size > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0) {
+    if (size > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL && ext_heap_total() > 0) {
         return true;
     }
 #else
@@ -140,12 +153,8 @@ bool oih_pal_buffer_poolable(size_t size)
 size_t oih_pal_buffer_pool_budget(void)
 {
 #if CONFIG_SPIRAM_USE_MALLOC
-    size_t sz = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
-    if (sz == 0) {
-        return 0;
-    }
     /* 外置内存上主要就是这些转发缓冲。最多留一半，另一半给 lwIP 和临时分配。 */
-    return sz / 2u;
+    return ext_heap_total() / 2u;
 #else
     return 0;
 #endif
@@ -154,12 +163,7 @@ size_t oih_pal_buffer_pool_budget(void)
 bool oih_pal_queue_external(void)
 {
 #if CONFIG_SPIRAM_USE_MALLOC
-    /* PSRAM 在进 app_main 之前就加进堆了，结果不会再变。KCP 每收一段都来问。 */
-    static int cached = -1;
-    if (cached < 0) {
-        cached = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0 ? 1 : 0;
-    }
-    return cached != 0;
+    return ext_heap_total() > 0;
 #else
     return false;
 #endif
@@ -301,15 +305,17 @@ size_t oih_pal_external_free(void)
     return 0;
 }
 
-void *oih_pal_queue_heap_alloc(size_t size)
+void *oih_pal_queue_heap_alloc(size_t size, bool internal)
 {
 #if CONFIG_SPIRAM_USE_MALLOC
     if (oih_pal_queue_external()) {
         void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (p || size == 0) {
+        if (p || size == 0 || !internal) {
             return p;
         }
     }
+#else
+    (void)internal;
 #endif
     return malloc(size);
 }
@@ -317,6 +323,16 @@ void *oih_pal_queue_heap_alloc(size_t size)
 void oih_pal_queue_heap_free(void *p)
 {
     free(p);
+}
+
+bool oih_pal_queue_poolable(const void *p)
+{
+#if CONFIG_SPIRAM_USE_MALLOC
+    return esp_ptr_external_ram(p);
+#else
+    (void)p;
+    return false;
+#endif
 }
 
 /* ---------------- 线程 ---------------- */

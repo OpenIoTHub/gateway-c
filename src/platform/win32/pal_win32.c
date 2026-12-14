@@ -137,14 +137,21 @@ size_t oih_pal_external_free(void)
     return 0;
 }
 
-void *oih_pal_queue_heap_alloc(size_t size)
+void *oih_pal_queue_heap_alloc(size_t size, bool internal)
 {
+    (void)internal;
     return malloc(size);
 }
 
 void oih_pal_queue_heap_free(void *p)
 {
     free(p);
+}
+
+bool oih_pal_queue_poolable(const void *p)
+{
+    (void)p;
+    return true;
 }
 
 /* ---------------- 线程 ---------------- */

@@ -43,6 +43,7 @@ int oih_pal_random(void *buf, size_t len);
 /* 转发用的大块缓冲（yamux 接收环、会话读写缓冲、数据泵）。
  * 用 oih_pal_free_buffer 释放，大小必须与分配时相同。
  * 够大、且平台允许复用的块会进一个小池：下一次同样大小的分配直接拿走，不再走堆。
+ * 向堆要不到时先把池里的块全部归还再要一次，所以池不会让分配失败。
  * 桌面与路由器上，堆分配等同 malloc。
  * ESP32 上大于片内阈值的块只从外置 PSRAM 分配：PSRAM 不够就返回 NULL，
  * 不退回片内（退回去会挤占 Wi-Fi 和线程栈）。没有外置内存时仍是 malloc，
@@ -67,8 +68,8 @@ void oih_pal_buffer_pool_flush(void);
 
 /* KCP 的段和发送缓冲。有外置 PSRAM 时放在那边：一段只有一千多字节，
  * 按普通 malloc 会落在片内，两条 P2P 会话的保底队列就能把片内预留占满。
- * 归还走缓冲池：同样大小的段下次直接复用。ikcp 归还时不带长度，块头里记着。
- * 没有 PSRAM 的 ESP32 池预算是 0，这种小块仍马上归还片内。 */
+ * 归还走缓冲池：段长按 256 字节取整，长度相近的段下次直接复用。ikcp 归还时不带长度，块头里记着。
+ * PSRAM 不够时先腾空池，最后才退回片内；退回片内的段和没有 PSRAM 的 ESP32 上的段都马上归还片内。 */
 bool oih_pal_queue_external(void);
 size_t oih_pal_external_free(void);
 /* 网关线程的栈是否在片外。是的话内存闸门不再把栈算进片内用量。

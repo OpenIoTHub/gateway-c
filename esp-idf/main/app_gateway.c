@@ -317,6 +317,15 @@ static size_t mem_buffer_charge(void *user, size_t bytes, bool *external_ok)
         bytes = 0;
     }
     if (free_ext < bytes + s_ext_reserve) {
+        /* 池里别的尺寸的块也算 PSRAM 用量：先还给堆再看够不够 */
+        oih_buffer_pool_stats_t pool;
+        oih_pal_buffer_pool_stats(&pool);
+        if (pool.bytes > 0) {
+            oih_pal_buffer_pool_flush();
+            free_ext = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        }
+    }
+    if (free_ext < bytes + s_ext_reserve) {
         *external_ok = false;
     }
     return 1024u;

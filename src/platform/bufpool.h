@@ -14,9 +14,12 @@ void oih_pal_buffer_pool_init(void);
 void *oih_pal_buffer_heap_alloc(size_t size);
 void oih_pal_buffer_heap_free(void *p);
 
-/* KCP 段的堆分配。有外置 PSRAM 时从那边拿，池满或不能复用时才走到这里。 */
-void *oih_pal_queue_heap_alloc(size_t size);
+/* KCP 段的堆分配，池里没有时才走到这里。有外置 PSRAM 时从那边拿；
+ * 那边不够时 internal 为 false 返回 NULL，为 true 退回片内堆。 */
+void *oih_pal_queue_heap_alloc(size_t size, bool internal);
 void oih_pal_queue_heap_free(void *p);
+/* 这块段（oih_pal_queue_heap_alloc 给的）归还时能不能进池。片内的不进。 */
+bool oih_pal_queue_poolable(const void *p);
 
 /* 回收时放进池里复用，而不是立刻归还堆。 */
 bool oih_pal_buffer_poolable(size_t size);
