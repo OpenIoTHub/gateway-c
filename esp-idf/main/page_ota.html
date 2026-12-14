@@ -41,6 +41,7 @@ button:disabled{opacity:.55}
 <div id="fw-mask-bar" hidden><div id="fw-mask-fill"></div></div>
 <p id="fw-mask-status"></p>
 <p class="bad" id="fw-mask-warn"></p>
+<button id="fw-mask-back" type="button" hidden onclick="fwDismiss()">Back</button>
 </div>
 </div>
 <p><a id="back" href="/">Back</a></p>
@@ -68,6 +69,7 @@ var fwBusy = false;
 var fwPhase = null;
 var fwHold = null;
 var fwRaw = "";
+var fwWaitGen = 0;
 function fwStatusText(o) {
   if (!o || o.phase === "check") return L("fwChecking");
   if (o.phase === "download") return OIH_WEB.fmt("fwDlPct", { n: o.pct != null ? o.pct : 0 });
@@ -78,7 +80,8 @@ function fwStatusText(o) {
   return L("fwDownloading");
 }
 function maskStatus() {
-  if (fwHold === "dropped") return L("otaDropped");
+  if (fwHold === "back") return L("fwSuccess");
+  if (fwHold === "reconnecting") return (fwPhase && fwPhase.phase === "done") ? L("fwDone") : L("fwReconnecting");
   if (fwHold === "uploading") return L("otaUploading");
   if (fwHold === "raw") return OIH_WEB.tr(fwRaw || "");
   return fwStatusText(fwPhase);
@@ -87,6 +90,8 @@ function paintMask() {
   var mask = document.getElementById("fw-mask");
   var bar = document.getElementById("fw-mask-bar");
   var fill = document.getElementById("fw-mask-fill");
+  var warn = document.getElementById("fw-mask-warn");
+  var back = document.getElementById("fw-mask-back");
   var pct = null;
   if (!mask) return;
   document.body.style.overflow = fwBusy ? "hidden" : "";
@@ -94,13 +99,54 @@ function paintMask() {
   mask.hidden = false;
   document.getElementById("fw-mask-title").textContent = L("otaTitle");
   document.getElementById("fw-mask-status").textContent = maskStatus();
-  document.getElementById("fw-mask-warn").textContent = L("fwWarn");
-  if (fwHold === "uploading" || fwHold === "raw") pct = 100;
-  else if (fwHold !== "dropped" && fwPhase && fwPhase.phase === "download") pct = fwPhase.pct != null ? fwPhase.pct : 0;
-  else if (fwHold !== "dropped" && fwPhase && (fwPhase.phase === "downloaded" || fwPhase.phase === "write" || fwPhase.phase === "done")) pct = 100;
+  if (warn) {
+    warn.hidden = fwHold === "back";
+    warn.textContent = L("fwWarn");
+  }
+  if (back) {
+    back.hidden = fwHold !== "back";
+    back.textContent = L("fwBack");
+  }
+  if (fwHold === "uploading" || fwHold === "raw" || fwHold === "reconnecting" || fwHold === "back") pct = 100;
+  else if (fwPhase && fwPhase.phase === "download") pct = fwPhase.pct != null ? fwPhase.pct : 0;
+  else if (fwPhase && (fwPhase.phase === "downloaded" || fwPhase.phase === "write" || fwPhase.phase === "done")) pct = 100;
   if (!bar || !fill) return;
   if (pct == null) bar.hidden = true;
   else { bar.hidden = false; fill.style.width = Math.max(0, Math.min(100, pct)) + "%"; }
+}
+function fwWaitBack() {
+  var gen = ++fwWaitGen;
+  function attempt() {
+    if (gen !== fwWaitGen || !fwBusy || fwHold === "back") return;
+    fetch("/status", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("status");
+      return r.text();
+    }).then(function () {
+      if (gen !== fwWaitGen || !fwBusy) return;
+      fwHold = "back";
+      renderNet();
+    }).catch(function () {
+      if (gen !== fwWaitGen || !fwBusy || fwHold === "back") return;
+      setTimeout(attempt, 2000);
+    });
+  }
+  setTimeout(attempt, 1500);
+}
+function fwBeginReconnect() {
+  if (!fwBusy || fwHold === "back" || fwHold === "reconnecting") return;
+  fwHold = "reconnecting";
+  renderNet();
+  fwWaitBack();
+}
+function fwDismiss() {
+  if (fwHold !== "back") return;
+  fwWaitGen++;
+  fwBusy = false;
+  fwHold = null;
+  fwPhase = null;
+  fwRaw = "";
+  renderNet();
+  checkFw();
 }
 function renderNet() {
   var msg = document.getElementById("netmsg");
@@ -198,14 +244,17 @@ function fwUpdate() {
       var o;
       try { o = JSON.parse(line); } catch (e) { o = { phase: "error", msg: line }; }
       fwPhase = o;
-      fwHold = null;
-      if (o.phase === "error") fwBusy = false;
-      renderNet();
+      if (o.phase === "error") {
+        fwBusy = false;
+        fwHold = null;
+        renderNet();
+        return;
+      }
+      if (o.phase === "done") fwBeginReconnect();
+      else { fwHold = null; renderNet(); }
     });
   }).catch(function () {
-    if (fwPhase && fwPhase.phase === "done") return;
-    fwHold = "dropped";
-    renderNet();
+    fwBeginReconnect();
   });
 }
 function up() {
@@ -220,9 +269,8 @@ function up() {
     return r.text().then(function (t) { return { ok: r.ok, t: t }; });
   }).then(function (x) {
     if (x.ok) {
-      fwHold = "raw";
-      fwRaw = x.t;
-      renderNet();
+      fwPhase = { phase: "done" };
+      fwBeginReconnect();
     } else {
       fwBusy = false;
       fwHold = null;
@@ -230,8 +278,7 @@ function up() {
       renderNet();
     }
   }).catch(function () {
-    fwHold = "dropped";
-    renderNet();
+    fwBeginReconnect();
   });
 }
 function rst() {
