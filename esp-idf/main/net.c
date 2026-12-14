@@ -352,7 +352,8 @@ char *net_wifi_scan_json(int max_ap, int keep_link)
  *   - 已关联但一直没有 IPv4，或默认网关不再应答 ARP：重新 DHCP，下一次改重连 Wi-Fi；
  *   - 局域网还在、到服务器却一直连不上：多半是出口 NAT 或协议栈卡住，重连一次 Wi-Fi；
  *   - 根本没关联上：断开事件里已经会重连；仍连不上就先断开再连，多次失败则重启 Wi-Fi；
- *   - 局域网连续十几分钟恢复不了：重启。服务器本身宕机时不重启。
+ *   - 曾经连上过服务器，之后几秒内没再连上：重启。协议栈和 Wi-Fi 驱动一起回到干净状态，
+ *     开机流程会重新关联并登录。还没第一次登录成功时不重启，避免上电就复位。
  */
 
 #define NET_NOADDR_MS       20000u  /* 已关联，但这么久还没有 IPv4 */
@@ -363,7 +364,7 @@ char *net_wifi_scan_json(int max_ap, int keep_link)
 #define NET_RECYCLE_MAX_MS  600000u
 #define NET_ARP_PAUSE_MS    60000u /* 局域网正常时，不要连着清 ARP */
 #define NET_RX_STALE_MS     60000u /* 在线标记还在，但这么久没收到服务器的帧 */
-#define NET_REBOOT_MS       (15u * 60u * 1000u)
+#define NET_REBOOT_OFFLINE_MS 5000u /* 掉线后这么久还没回到服务器就重启 */
 #define NET_IP6_MAX         4
 
 typedef struct {
@@ -387,7 +388,8 @@ static uint32_t s_recycle_gap_ms = NET_RECYCLE_MIN_MS;
 static int s_recycle_phase; /* 偶数先 DHCP，奇数再重连链路 */
 static bool s_wan_recycled; /* 局域网正常时，整次离线只重连一次 Wi-Fi */
 static int s_link_nudges;
-static uint64_t s_lan_bad_since;
+static bool s_seen_online; /* 这次开机已经连上过服务器 */
+static uint64_t s_down_since;
 
 static bool net_id_eq(const net_id_t *a, const net_id_t *b)
 {
@@ -707,14 +709,24 @@ static void do_recycle(uint64_t now, bool lan_bad, const char *why)
     arm_recycle(now);
 }
 
-static void note_lan_bad(uint64_t now)
+/* 曾经在线、现在不在线。满几秒还没回来就重启，让 Wi-Fi 和登录从头走一遍。 */
+static void watch_server(uint64_t now, bool healthy)
 {
-    if (s_lan_bad_since == 0) {
-        s_lan_bad_since = now;
+    if (healthy) {
+        s_seen_online = true;
+        s_down_since = 0;
         return;
     }
-    if (s_last_nonzero.ip != 0 && now - s_lan_bad_since >= NET_REBOOT_MS) {
-        ESP_LOGE(TAG, "局域网持续 %u 分钟恢复不了，重启", (unsigned)(NET_REBOOT_MS / 60000u));
+    if (!s_seen_online) {
+        return;
+    }
+    if (s_down_since == 0) {
+        s_down_since = now;
+        ESP_LOGW(TAG, "与服务器断开，%u 秒内重连不上就重启", (unsigned)(NET_REBOOT_OFFLINE_MS / 1000u));
+        return;
+    }
+    if (now - s_down_since >= NET_REBOOT_OFFLINE_MS) {
+        ESP_LOGE(TAG, "与服务器断开 %u 秒还没重连上，重启", (unsigned)((now - s_down_since) / 1000u));
         esp_restart();
     }
 }
@@ -747,7 +759,7 @@ void net_maintain(void)
         return;
     }
     if (!s_have_id) {
-        ESP_LOGI(TAG, "网络监视已开：地址或 IPv6 变化、60 秒无数据会重连；局域网持续不可用 15 分钟会重启");
+        ESP_LOGI(TAG, "网络监视已开：掉线 %u 秒还没回到服务器就重启", (unsigned)(NET_REBOOT_OFFLINE_MS / 1000u));
     }
     now = oih_pal_now_ms();
     read_id(&id);
@@ -769,10 +781,27 @@ void net_maintain(void)
     }
 
     watch_link(now);
-    if (!associated()) {
-        if (s_link_down_since != 0 && now - s_link_down_since >= NET_NOADDR_MS) {
-            note_lan_bad(now);
+    gw = app_gateway();
+    if (gw && oih_gateway_logged(gw)) {
+        bool healthy = false;
+        if (associated() && id.ip != 0 && oih_gateway_any_online(gw) &&
+            oih_gateway_rx_age_ms(gw) < NET_RX_STALE_MS) {
+            healthy = true;
+        } else if (associated() && id.ip != 0 && oih_gateway_any_online(gw)) {
+            /* 外网地址变了之后，本机 IPv4 往往不变，旧 TCP 仍被当成在线。 */
+            if (s_down_since == 0) {
+                ESP_LOGW(TAG, "主连接 %u 秒没有收到服务器的数据，重新连接",
+                         (unsigned)(oih_gateway_rx_age_ms(gw) / 1000u));
+            }
+            oih_gateway_reconnect(gw);
         }
+        watch_server(now, healthy);
+        if (healthy) {
+            reset_when_online();
+            return;
+        }
+    }
+    if (!associated()) {
         return;
     }
     if (id.ip == 0) {
@@ -780,31 +809,14 @@ void net_maintain(void)
             s_noaddr_since = now;
         }
         if (now - s_noaddr_since >= NET_NOADDR_MS) {
-            note_lan_bad(now);
             do_recycle(now, true, "已连上路由器但没有 IP");
         }
         return;
     }
     s_noaddr_since = 0;
 
-    gw = app_gateway();
     if (!gw || !oih_gateway_logged(gw)) {
-        s_lan_bad_since = 0;
         return;
-    }
-    if (oih_gateway_any_online(gw)) {
-        uint64_t age = oih_gateway_rx_age_ms(gw);
-        if (age < NET_RX_STALE_MS) {
-            s_lan_bad_since = 0;
-            reset_when_online();
-            return;
-        }
-        /* 外网地址变了之后，本机 IPv4 往往不变，旧 TCP 仍被当成在线。
-         * 保活线程若卡在写上，就靠这里从主任务把会话拆掉。 */
-        if (s_offline_since == 0) {
-            ESP_LOGW(TAG, "主连接 %u 秒没有收到服务器的数据，重新连接", (unsigned)(age / 1000u));
-        }
-        oih_gateway_reconnect(gw);
     }
     if (s_offline_since == 0) {
         s_offline_since = now;
@@ -817,7 +829,6 @@ void net_maintain(void)
         return;
     }
     if (id.gw != 0 && gateway_reachable(id.gw)) {
-        s_lan_bad_since = 0;
         if (!s_wan_recycled && now - s_offline_since >= NET_WAN_STUCK_MS) {
             do_recycle(now, false, "到服务器一直连不上");
         } else {
@@ -827,6 +838,5 @@ void net_maintain(void)
         }
         return;
     }
-    note_lan_bad(now);
     do_recycle(now, true, id.gw == 0 ? "没有默认网关" : "路由器不可达");
 }
