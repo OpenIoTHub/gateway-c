@@ -1,17 +1,16 @@
 # third_party
 
-本目录下的代码原样引入（vendored），各自保留原始许可声明。
+[简体中文](README.zh-CN.md)
 
-| 目录 | 来源 | 版本 | 许可 | 用途 |
+The code under this directory is vendored as-is. Each tree keeps its original license notice.
+
+| Directory | Source | Version | License | Purpose |
 | --- | --- | --- | --- | --- |
-| `cjson/` | https://github.com/DaveGamble/cJSON | v1.7.19 | MIT（`cjson/LICENSE`） | 控制消息与子服务的 JSON 编解码 |
-| `qrcodegen/` | https://github.com/nayuki/QR-Code-generator （C 版） | 随 reference/espgateway 引入的快照 | MIT（见源文件头部） | 终端与 HTTP 页面的二维码 |
-| `ikcp/` | https://github.com/skywind3000/kcp | master@b1a7a21 | MIT（`ikcp/LICENSE`） | P2P 的 KCP ARQ |
+| `cjson/` | https://github.com/DaveGamble/cJSON | v1.7.19 | MIT (`cjson/LICENSE`) | JSON encoding and decoding for control messages and subservices |
+| `qrcodegen/` | https://github.com/nayuki/QR-Code-generator (C version) | the snapshot brought in with reference/espgateway | MIT (see the header of the source file) | QR codes for the terminal and the HTTP page |
+| `ikcp/` | https://github.com/skywind3000/kcp | master@b1a7a21 | MIT (`ikcp/LICENSE`) | KCP ARQ for P2P |
 
-## 本地改动
+## Local changes
 
-- `cjson/cJSON.c`：`cJSON_ParseWithLengthOpts` 中对全局错误指针 `global_error` 的两处写入用
-  `#ifndef CJSON_NO_GLOBAL_ERROR` 包了起来。该全局变量不是线程安全的（多个线程同时解析会产生数据竞争），
-  gateway-c 的构建定义了 `CJSON_NO_GLOBAL_ERROR`，因此 `cJSON_GetErrorPtr()` 恒返回空指针位置，本工程不使用它。
-  未定义该宏时行为与上游完全一致。
-- 其余文件未改动。构建时另通过编译定义把 `CJSON_NESTING_LIMIT` 收紧为 64。
+- `cjson/cJSON.c`: the two writes to the global error pointer `global_error` inside `cJSON_ParseWithLengthOpts` are wrapped in `#ifndef CJSON_NO_GLOBAL_ERROR`. That global is not thread-safe (parsing on several threads at once races on it). The gateway-c build defines `CJSON_NO_GLOBAL_ERROR`, so `cJSON_GetErrorPtr()` always returns a null pointer. This project does not use it. When that macro is not defined, the behavior matches upstream exactly.
+- The other files are unchanged. The build also tightens `CJSON_NESTING_LIMIT` to 64 through a compile definition.

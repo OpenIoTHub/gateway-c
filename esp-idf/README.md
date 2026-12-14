@@ -1,178 +1,180 @@
-# gateway-c 的 ESP-IDF 固件
+# ESP-IDF firmware for gateway-c
 
-ESP32 系列上的 OpenIoTHub 网关。协议核心是仓库里的 `gateway/gateway-c/src/core`（与桌面版同一份），本目录是它的宿主：Wi-Fi 或 QEMU 以太网、NVS 里的 token、状态网页、mDNS、网页 OTA。
+[简体中文](README.zh-CN.md)
 
-工具链用本机的 ESP-IDF v5.5.3。`tools/idf-env.sh` 会把 `idf.py` 放进当前 shell。
+The OpenIoTHub gateway on the ESP32 family. The protocol core is `gateway/gateway-c/src/core` in the repository (the same one as the desktop build). This directory is its host: Wi-Fi or QEMU Ethernet, the token in NVS, the status web page, mDNS, and web OTA.
 
-## 构建
+The toolchain is the local ESP-IDF v5.5.3. `tools/idf-env.sh` puts `idf.py` on the current shell.
 
-缺省是 Wi-Fi STA。没有凭据、按键要求、或连不上已保存的网络时进入配网。芯片靠 `IDF_TARGET` 选。`scripts/release/build-esp32.sh` 会在 `sdkconfig.defaults` 之后附上 `sdkconfig.defaults.<芯片>`（若存在）；esp32s3、esp32c3、esp32c6、esp32c5 再附上 `sdkconfig.defaults.ble`。初代 esp32 不附带蓝牙，DRAM 较紧。
+## Build
+
+The default is Wi-Fi STA. It enters provisioning when there are no credentials, when the button asks for it, or when it cannot join a saved network. The chip is selected with `IDF_TARGET`. `scripts/release/build-esp32.sh` appends `sdkconfig.defaults.<chip>` after `sdkconfig.defaults` if that file exists. esp32s3, esp32c3, esp32c6, and esp32c5 also get `sdkconfig.defaults.ble`. The original ESP32 does not include Bluetooth; its DRAM is tighter.
 
 ```sh
 . tools/idf-env.sh
-idf.py -B build-<芯片> -D IDF_TARGET=<芯片> -D SDKCONFIG=build-<芯片>/sdkconfig \
+idf.py -B build-<chip> -D IDF_TARGET=<chip> -D SDKCONFIG=build-<chip>/sdkconfig \
     -D SDKCONFIG_DEFAULTS=sdkconfig.defaults build
 ```
 
-QEMU 测试用 `tools/qemu-e2e.sh`。它在芯片 defaults 之后叠上 `sdkconfig.defaults.qemu`（仿真以太网代替 Wi-Fi，没有按键，并关掉蓝牙）。
+QEMU tests use `tools/qemu-e2e.sh`. After the chip defaults it layers on `sdkconfig.defaults.qemu` (simulated Ethernet instead of Wi-Fi, no button, and Bluetooth turned off).
 
-## 配网与管理页
+## Provisioning and the management page
 
-热点名是 `OIH-Gateway-` 加上 SoftAP MAC 的末两字节，开放网络，页面在 `http://192.168.4.1/`。手机连上后 DNS 被指到本机，系统的联网探测会打开这个页面。
+The hotspot name is `OIH-Gateway-` plus the last two bytes of the SoftAP MAC. It is an open network, and the page is at `http://192.168.4.1/`. After a phone connects, DNS is pointed at this device, and the operating system's connectivity check opens this page.
 
-同时能开的方式取决于芯片和 Kconfig：
+Which of these can be on at the same time depends on the chip and on Kconfig:
 
-| 方式 | 条件 | 用法 |
+| Method | Condition | How to use it |
 | --- | --- | --- |
-| SoftAP 网页 | 有 Wi-Fi | 选择附近的网络，可以一并粘贴网关 token |
-| AirKiss | `OIH_APP_PROV_SMARTCONFIG`（缺省开） | 手机先连目标 **2.4 GHz** Wi-Fi，用云亿连或 OpenIoTHub 的「设备配网」 |
-| ESP-Touch | 同上，和 AirKiss 一起听 | 乐鑫 ESP-Touch |
-| WPS | `OIH_APP_PROV_WPS`（缺省开） | 先点配网页上的按钮，再按路由器的 WPS 键 |
-| 蓝牙 | NimBLE，见 `sdkconfig.defaults.ble` | 云亿连应用的「添加网关 → 蓝牙配网」；约定见下文 |
+| SoftAP web page | has Wi-Fi | pick a nearby network; a gateway token can be pasted in at the same time |
+| AirKiss | `OIH_APP_PROV_SMARTCONFIG` (on by default) | the phone first joins the target **2.4 GHz** Wi-Fi, then use OpenIoTHub's "Device WiFi config" |
+| ESP-Touch | the same, listening together with AirKiss | Espressif ESP-Touch |
+| WPS | `OIH_APP_PROV_WPS` (on by default) | press the button on the provisioning page first, then press the router's WPS button |
+| Bluetooth | NimBLE; see `sdkconfig.defaults.ble` | OpenIoTHub's "Gateway → Set up over Bluetooth". The convention is below |
 
-ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，连上路由器后的管理页扫描能看到 5 GHz。配网热点上有手机时只扫 2.4 GHz，并在每个信道之间回到热点信道，否则全频段扫描会让热点从手机上消失；5 GHz 的名称在配网页里手动输入。有手机连着热点时会暂停 AirKiss / ESP-Touch，手机离开后再听。这两种一键配网仍然只能收 2.4 GHz 上的广播。
+After Wi-Fi starts, the ESP32-C5 sets the radio to 2.4 GHz + 5 GHz, so a scan from the management page after it has joined the router can see 5 GHz. While a phone is on the provisioning hotspot it scans only 2.4 GHz, and it returns to the hotspot channel between channels; otherwise a full-band scan makes the hotspot disappear from the phone. A 5 GHz name is typed in by hand on the provisioning page. While a phone is associated with the hotspot, AirKiss / ESP-Touch are paused, and they listen again after the phone leaves. Those two one-touch provisioning methods can still only receive broadcasts on 2.4 GHz.
 
-连上路由器之后，管理页在 `http://<设备IP>:34323/`（NVS 里改过端口就以 NVS 为准）。管理页、配网页和固件升级页跟随浏览器语言（英、简体中文、繁体中文、日、韩），对不上显示英文。mDNS 主机名是 `oih-gateway-<uuid 前 8 位>.local`。页上可以看在线状态和扫码、从管理后端领取配置、在已保存的配置之间切换登录、改 Wi-Fi、重新进入配网、重启、升级固件、恢复出厂。开机不会自动向服务器申请 token，只登录上次选中的那一份；其余配置留在列表里。设置了 `OIH_APP_WEB_PASSWORD` 时，写操作要 HTTP Basic，用户名 `admin`。
+After it joins the router, the management page is at `http://<device IP>:34323/` (if the port was changed in NVS, NVS wins). The management page, the provisioning page, and the firmware-update page follow the browser language (English, Simplified Chinese, Traditional Chinese, Japanese, Korean). If none matches, they show English. The mDNS hostname is `oih-gateway-<first 8 characters of the uuid>.local`. On the page you can see the online status and the QR code, fetch a configuration from the manager backend, switch which saved configuration is logged in, change the Wi-Fi, enter provisioning again, reboot, update the firmware, and factory-reset. It does not automatically request a token from the server at boot. It only logs in with the configuration selected last time. The other configurations stay in the list. When `OIH_APP_WEB_PASSWORD` is set, write operations require HTTP Basic, with username `admin`.
 
-管理页会读取 `https://flash-gateway.pages.dev/firmware/index.json`（Kconfig 的 `OIH_APP_FW_INDEX_URL`）。发布构建把版本写成提交的 UTC 日期加短提交号（`YYYYMMDD-` 加 7 位，如 `20261214-abcdef0`），和这份清单里的 `version` 是同一串；直接 `idf.py build` 时仍是 `oih_config.h` 的 `0.1.0`。版本不同（本机日期比站点更晚时除外）就在页首提示可以更新。确认后设备用 HTTPS 下载本芯片的 `gateway-c-<芯片>-app.bin`（根证书包校验，不跟随重定向），写入另一 OTA 分区。升级页始终提示不要断电；确认框和写入过程中会再提示一次。写完并设好启动分区后重启。新固件若没能联网并起服务，引导程序会回滚到升级前的固件。
+The management page reads `https://flash-gateway.pages.dev/firmware/index.json` (Kconfig `OIH_APP_FW_INDEX_URL`). A release build writes the version as the commit's UTC date plus the short commit id (`YYYYMMDD-` plus 7 characters, for example `20261214-abcdef0`), and that is the same string as `version` in this manifest. A plain `idf.py build` is still `0.1.0` from `oih_config.h`. If the versions differ (except when the local date is later than the site's), the top of the page says an update is available. After confirmation the device downloads this chip's `gateway-c-<chip>-app.bin` over HTTPS (checked against the root certificate bundle; redirects are not followed) and writes it to the other OTA partition. The update page always says not to power off. The confirmation dialog and the write itself prompt once more. After the write finishes and the boot partition is set, it reboots. If the new firmware cannot get on the network and start the service, the bootloader rolls back to the firmware from before the update.
 
-按键缺省是开发板的 BOOT。按住 2 秒松开进入配网，已保存的 Wi-Fi 和 token 都还在，断电再开机会继续连原来的网络。按住 5 秒恢复出厂。连不上已保存的 Wi-Fi 时会自己进入配网，缺省 300 秒内没人提交就重启再试。
+The button defaults to the board's BOOT. Hold it for 2 seconds and release to enter provisioning. The saved Wi-Fi and the token are still there, and powering off and on again keeps joining the original network. Hold it for 5 seconds to factory-reset. If it cannot join a saved Wi-Fi, it enters provisioning on its own. By default, if nobody submits within 300 seconds, it reboots and tries again.
 
-蓝牙配网只在配网模式里初始化 NimBLE（外围设备）。配网模式不启动网关核心，收下凭据就重启，所以配网和网关的 `ble` 能力不会在同一次开机里同时用 NimBLE。正常联网时：打开 `OIH_BLE`（带蓝牙的构建缺省打开）时 BLE 控制器留给网关，由网关在创建时初始化 NimBLE（中心设备 + 观察者），见下文「蓝牙代理」；关掉它则和以前一样，进入正常联网之前调用 `esp_bt_mem_release()`，把控制器占用的内存还给网关。配网用的静态缓冲仍然留在固件里，大约三四千字节；分片重组和 token 的缓冲在堆上。
+Bluetooth provisioning initializes NimBLE (as a peripheral) only in provisioning mode. Provisioning mode does not start the gateway core. Once it accepts credentials it reboots, so provisioning and the gateway's `ble` capability never use NimBLE in the same boot. During normal networking: when `OIH_BLE` is on (on by default in a build that includes Bluetooth), the BLE controller is left for the gateway, and the gateway initializes NimBLE when it is created (central + observer); see "Bluetooth proxy" below. When it is off, the behavior is as before: `esp_bt_mem_release()` is called before entering normal networking, and the memory the controller occupied is given back to the gateway. The static buffers used for provisioning stay in the firmware, about three to four thousand bytes. The fragment-reassembly buffer and the token buffer are on the heap.
 
-### 蓝牙配网的约定
+### Bluetooth provisioning convention
 
-设备名与配网热点同名（`OIH-Gateway-XXXX`），广播里带服务 UUID `4f494801-b5a3-4f91-a259-8e8389d10c01`。服务下四个特征，UUID 只有第四个字节不同（报文逻辑在 `main/prov_ble_proto.c`，主机上由 `tests/test_prov_ble.c` 测）：
+The device name is the same as the provisioning hotspot (`OIH-Gateway-XXXX`). The advertisement carries the service UUID `4f494801-b5a3-4f91-a259-8e8389d10c01`. The service has four characteristics, and their UUIDs differ only in the fourth byte (the message logic is in `main/prov_ble_proto.c`, and on the host it is tested by `tests/test_prov_ble.c`):
 
-| 特征 | 读写 | 内容 |
+| Characteristic | Read/write | Contents |
 | --- | --- | --- |
-| `…4802…` 凭据 | 写 | JSON `{"ssid","pass","token"}`，`pass`、`token` 可省略。带 token 时超过 ATT 属性的 512 字节上限，要分片：每次写入的第一个字节是标志（bit0 第一片，bit1 最后一片），后面是 JSON 的一段。第一个字节大于 3 的写入按整条 JSON 处理（旧约定） |
-| `…4803…` 状态 | 读 | `idle`、`receiving`（分片没收完）、`ok`（已收下，约 1.5 秒后重启），或一句失败原因 |
-| `…4804…` 信息 | 读 | `{"v":2,"name","uuid","fw","target","band","run_id","server","frames":true,"scan":true}`。`run_id` / `server` 是已保存、联网后会登录的那份配置，没有则为空串：应用据此决定是新建连接还是按 RunId 添加 |
-| `…4805…` Wi-Fi 列表 | 读写 | 写任意内容开始扫描；读得到 `{"state":"idle|scanning|done","aps":[{"s":名称,"r":信号,"o":是否开放}]}`，按信号从强到弱，放不下 500 字节的从末尾丢掉 |
+| `…4802…` credentials | write | JSON `{"ssid","pass","token"}`. `pass` and `token` may be omitted. With a token it exceeds the ATT attribute's 512-byte limit and has to be fragmented: the first byte of each write is flags (bit0 is the first fragment, bit1 is the last fragment), and what follows is a piece of the JSON. A write whose first byte is greater than 3 is treated as one whole JSON document (the old convention) |
+| `…4803…` status | read | `idle`, `receiving` (the fragments are not all in yet), `ok` (accepted; it reboots in about 1.5 seconds), or one sentence giving the failure reason |
+| `…4804…` info | read | `{"v":2,"name","uuid","fw","target","band","run_id","server","frames":true,"scan":true}`. `run_id` / `server` are the saved configuration that will be logged in once it is on the network. If there is none, they are empty strings. The app uses them to decide whether to create a new connection or to add by RunId |
+| `…4805…` Wi-Fi list | read/write | writing anything starts a scan. A read returns `{"state":"idle|scanning|done","aps":[{"s":name,"r":signal,"o":whether open}]}`, strongest signal first. Entries that do not fit in 500 bytes are dropped from the end |
 
-网关收下凭据后不验证 Wi-Fi 密码就重启。密码不对时连不上，`OIH_APP_WIFI_FALLBACK_SEC`（缺省 120 秒）后回到配网模式。随凭据写入的 token 会成为当前使用的配置。旧固件只有前两个特征，也不认分片：应用对它只写 Wi-Fi，联网后再经局域网添加。
+After the gateway accepts the credentials it reboots without checking the Wi-Fi password. If the password is wrong it cannot connect, and after `OIH_APP_WIFI_FALLBACK_SEC` (120 seconds by default) it returns to provisioning mode. A token written along with the credentials becomes the configuration currently in use. Old firmware has only the first two characteristics and does not understand fragments: the app writes only Wi-Fi to it, and adds it over the LAN after it is online.
 
-ESP32、S2、S3、C5、C61、P4 的构建会打开外置 PSRAM（`sdkconfig.defaults.psram`）。板上颗粒不少于 512 KB 时，大于 4 KB 的转发缓冲只从 PSRAM 分配（不够就维持较小的缓冲，不退回片内）：每条流的接收上限大约是 PSRAM 的 1/16，向 yamux 窗口 256 KB 靠；数据泵大约是 1/64，最多 96 KB。1 MB 颗粒是接收 64 KB、泵 16 KB，2 MB 是 128 KB / 32 KB，4 MB 及以上接收上限到 256 KB。扩容前先看 PSRAM 还剩多少，留出余量给 lwIP。没有颗粒，或片内紧时，保持 Kconfig 的小缓冲（接收上限 4 KB，每个方向的泵 1428 字节）；片内空闲在两条流和余量之外还有富余时，接收上限最多提到 32 KB、泵最多 8 KB。单流吞吐大约是「接收上限 / 往返时延」。流转发结束时，落在 PSRAM 里的这些缓冲放回一个小池（每种大小最多两块，总共不超过 PSRAM 的一半），下一条同样大小的流直接复用，不再向堆申请和释放。片内的小缓冲仍然马上归还。芯片允许把任务栈放在片外时（S3、S2、C5、C61、P4；初代 ESP32 不行，栈在片外时不能调用 Wi-Fi 和 ROM），网关线程和内置网页的栈也在 PSRAM，任务控制块仍在片内。NVS 和写 Flash 会关掉缓存，这两件事改到一颗 8 KB 的片内栈线程上做，避免片外栈在关缓存时被碰到。S3 同一份固件先试八线、不应答再试四线，时钟是 40 MHz（`sdkconfig.defaults.esp32s3`）：这个速度不用按线宽做时序扫描，两种接法都能初始化。C5、初代 ESP32、S2、C61 的控制器只有四线，P4 是十六线，都没有第二种接法要选。C3 和 C6 的 ESP-IDF 没有外置 PSRAM 驱动。
+Builds for the ESP32, S2, S3, C5, C61, and P4 turn on external PSRAM (`sdkconfig.defaults.psram`). When the on-board PSRAM is at least 512 KB, forwarding buffers larger than 4 KB are allocated only from PSRAM (if there is not enough, the smaller buffer is kept, and it does not fall back to internal RAM): each stream's receive limit is about 1/16 of the PSRAM, toward the yamux window of 256 KB, and the data pump is about 1/64, at most 96 KB. A 1 MB part is a 64 KB receive buffer and a 16 KB pump; 2 MB is 128 KB / 32 KB; at 4 MB and above the receive limit goes up to 256 KB. Before growing, it looks at how much PSRAM is left and leaves a margin for lwIP. With no PSRAM part, or when internal RAM is tight, it keeps Kconfig's small buffers (a receive limit of 4 KB, and a pump of 1428 bytes in each direction). When free internal memory still has room beyond two streams and the reserve, the receive limit is raised to at most 32 KB and the pump to at most 8 KB. Single-stream throughput is about "receive limit / round-trip time". When stream forwarding ends, these buffers that live in PSRAM go back to a small pool (at most two blocks of each size, and altogether no more than half of PSRAM). The next stream of the same size reuses them directly, instead of allocating from the heap and freeing. Small internal buffers are still returned immediately. When the chip allows task stacks in external RAM (S3, S2, C5, C61, and P4; the original ESP32 does not, because a stack in external RAM must not call Wi-Fi or ROM), the gateway threads' stacks and the built-in web page's stack are also in PSRAM, while the task control blocks stay in internal RAM. NVS and Flash writes turn the cache off, so those two are done on a thread with an 8 KB internal stack, and an external stack is not touched while the cache is off. The same S3 firmware tries octal first and, if there is no response, tries quad. The clock is 40 MHz (`sdkconfig.defaults.esp32s3`): at this speed there is no need to run a timing scan for each bus width, and both wirings can initialize. The controllers on the C5, the original ESP32, the S2, and the C61 are quad only, and the P4 is 16-line. None of them has a second wiring to choose. ESP-IDF for the C3 and the C6 has no external-PSRAM driver.
 
-分区表是 4 MB Flash、两个 1920 KB 的 OTA 分区（`partitions.csv`）。下面的体积是 `idf.py size` 的静态数字，优化是体积优先（`-Os`）。运行时堆只在 QEMU 的 esp32c3 上量过。
+The partition table is 4 MB of Flash and two 1920 KB OTA partitions (`partitions.csv`). The sizes below are the static numbers from `idf.py size`. The optimization is size first (`-Os`). The runtime heap was measured only on QEMU's esp32c3.
 
-| 构建 | 镜像 (.bin) | Flash 代码 | Flash 只读数据 | 静态 DRAM | DRAM 总量 | 分区剩余 |
+| Build | Image (.bin) | Flash code | Flash read-only data | Static DRAM | DRAM total | Partition free |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| esp32c3，Wi-Fi + NimBLE（配网 + `ble`），2026-12-08 | 1,454,208 | 1,025,436 | 319,668 | 133,910 (42%) | 321,296 | 26% |
-| esp32s3，Wi-Fi + NimBLE（配网 + `ble`），2026-12-08 | 1,358,624 | 913,704 | 316,556 | 135,263 (40%) | 341,760 | 31% |
-| esp32，Wi-Fi（无蓝牙），2026-12-08 | 1,177,504 | 768,680 | 288,240 | 39,296 (22%) | 180,736 | 40% |
-| esp32 + NimBLE（`ble`，不是缺省），2026-12-08 | 1,400,368 | 955,236 | 313,672 | 51,440 (41%) | 124,580 | 29% |
-| esp32c3，Wi-Fi + NimBLE | 1,321,664 | 962,164 | 250,252 | 131,808 (41%) | 321,296 | 33% |
-| esp32，Wi-Fi（无蓝牙） | 1,053,152 | 727,344 | 217,272 | 38,880 (22%) | 180,736 | 46% |
-| esp32c3，QEMU 以太网 | 704,608 | 462,766 | 187,848 | 63,208 (20%) | 321,296 | 64% |
+| esp32c3, Wi-Fi + NimBLE (provisioning + `ble`), 2026-12-08 | 1,454,208 | 1,025,436 | 319,668 | 133,910 (42%) | 321,296 | 26% |
+| esp32s3, Wi-Fi + NimBLE (provisioning + `ble`), 2026-12-08 | 1,358,624 | 913,704 | 316,556 | 135,263 (40%) | 341,760 | 31% |
+| esp32, Wi-Fi (no Bluetooth), 2026-12-08 | 1,177,504 | 768,680 | 288,240 | 39,296 (22%) | 180,736 | 40% |
+| esp32 + NimBLE (`ble`, not the default), 2026-12-08 | 1,400,368 | 955,236 | 313,672 | 51,440 (41%) | 124,580 | 29% |
+| esp32c3, Wi-Fi + NimBLE | 1,321,664 | 962,164 | 250,252 | 131,808 (41%) | 321,296 | 33% |
+| esp32, Wi-Fi (no Bluetooth) | 1,053,152 | 727,344 | 217,272 | 38,880 (22%) | 180,736 | 46% |
+| esp32c3, QEMU Ethernet | 704,608 | 462,766 | 187,848 | 63,208 (20%) | 321,296 | 64% |
 
-2026-12-08 那几行是加入 `serialList` 与 `ble` 之后量的；同一天只加 `serialList`、还没编进 NimBLE 中心角色时，esp32c3 是 1,419,952 / 995,520 / 315,332 / 133,068，esp32s3 是 1,329,856 / 889,012 / 312,484 / 134,399。也就是说 `ble`（NimBLE 的中心与观察者角色、GATT 客户端、核心的 `oih_ble.c` 和平台层）让 C3 的镜像大了 34,256 字节、静态 DRAM 多 842 字节，S3 大了 28,768 字节、多 864 字节。更早的几行是此前的记录，留作对照。
+The 2026-12-08 rows were measured after `serialList` and `ble` were added. Earlier the same day, with only `serialList` added and the NimBLE central role not yet compiled in, esp32c3 was 1,419,952 / 995,520 / 315,332 / 133,068, and esp32s3 was 1,329,856 / 889,012 / 312,484 / 134,399. That is, `ble` (NimBLE's central and observer roles, the GATT client, the core's `oih_ble.c`, and the platform layer) made the C3 image 34,256 bytes larger and static DRAM 842 bytes larger, and the S3 28,768 bytes larger and 864 bytes more. The earlier rows are the previous records, kept for comparison.
 
-C3 的静态 DRAM 把 NimBLE 算了进去。关掉 `OIH_BLE` 时，正常联网前 `esp_bt_mem_release()` 会把控制器那一块还回堆，网关转发时不再占着；打开时它一直留着（见「蓝牙代理」）。初代 esp32 的静态 DRAM 几乎没变。esp32 的引导程序是 26,240 字节，引导分区只剩约 8%。同一套配网代码在 esp32s3、esp32c6、esp32c5 上也能编过（另加 `sdkconfig.defaults.ble`）：镜像大约 1.23 MB、1.51 MB、1.54 MB，OTA 分区分别剩 38%、23%、22%。
+C3's static DRAM includes NimBLE. When `OIH_BLE` is off, `esp_bt_mem_release()` before normal networking returns the controller's block to the heap, and gateway forwarding no longer holds it. When it is on, that memory stays (see "Bluetooth proxy"). The original ESP32's static DRAM barely changed. The esp32 bootloader is 26,240 bytes, and the bootloader partition has only about 8% left. The same provisioning code also builds on esp32s3, esp32c6, and esp32c5 (with `sdkconfig.defaults.ble` added): the images are about 1.23 MB, 1.51 MB, and 1.54 MB, and the OTA partitions have 38%, 23%, and 22% left.
 
-QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention + 10 KiB + 7 KiB RTC。初始化结束时空闲约 159 KiB。一次成功的 8 MiB 回显期间历史最低约 85 KiB，结束后空闲约 140 KiB。
+After QEMU's esp32c3 starts, the heap is about 193 KiB of ordinary RAM + 113 KiB of retention + 10 KiB + 7 KiB of RTC. When initialization finishes, about 159 KiB is free. During one successful 8 MiB echo the lowest free memory seen was about 85 KiB, and afterwards about 140 KiB was free.
 
-线程栈（Kconfig 缺省，单位是字节）：普通线程 4096，流转发与登录 8192，yamux 读写 3584，TLS 握手 10240（用完即退出）。有外置 PSRAM 且芯片允许时，这些栈在片外，不占片内内存。没有外置 PSRAM 时每个 yamux 会话最多 8 条流；有外置 PSRAM 时提到 24 条，未接手的新流可排 16 条。没有外置 PSRAM、片内也紧时，每条流的接收缓冲上限 4 KiB，每个方向的转发缓冲 1428 字节；片内宽裕时按上面的规则放大，内存闸门按放大后的用量算。16 条流同时各传 256 KiB 超出小缓冲时的预算。
+Thread stacks (Kconfig defaults, in bytes): ordinary threads 4096, stream forwarding and login 8192, yamux read and write 3584, TLS handshake 10240 (the thread exits as soon as it is done). When there is external PSRAM and the chip allows it, these stacks are off-chip and do not occupy internal memory. Without external PSRAM, each yamux session accepts at most 8 streams. With external PSRAM that is raised to 24, and up to 16 new streams that have not been accepted can wait in a queue. Without external PSRAM, and when internal RAM is also tight, each stream's receive-buffer limit is 4 KiB and the forwarding buffer in each direction is 1428 bytes. When internal RAM is plentiful they grow by the rules above, and the memory gate accounts for the grown sizes. 16 streams each transferring 256 KiB at the same time is beyond what the small buffers were budgeted for.
 
-## 蓝牙代理（扩展能力 ble）
+## Bluetooth proxy (extended capability ble)
 
-访问端经网关扫描蓝牙广播、连接设备、读写特征、订阅通知（[PROTOCOL §6.6](../../../docs/PROTOCOL.md)），形状同 Home Assistant 的蓝牙代理。网关不认识设备，不配对、不绑定、不保存密钥。核心在 `src/core/oih_ble.c`（与桌面版同一份），NimBLE 实现的平台层在 `src/platform/esp-idf/ble_nimble.c`。
+The access client scans Bluetooth advertisements, connects to devices, reads and writes characteristics, and subscribes to notifications through the gateway ([PROTOCOL §6.6](../../../docs/PROTOCOL.md)), in the same shape as Home Assistant's Bluetooth proxy. The gateway does not recognize the devices. It does not pair, does not bond, and does not store keys. The core is `src/core/oih_ble.c` (the same file as the desktop build). The NimBLE platform layer is `src/platform/esp-idf/ble_nimble.c`.
 
-- **开关**：Kconfig 的 `OIH_BLE`（Component config → OpenIoTHub gateway → Features），依赖 NimBLE 的中心与观察者角色，缺省打开。`sdkconfig.defaults.ble` 打开 NimBLE 与这两个角色，所以 esp32s3、esp32c3、esp32c6、esp32c5 的发布构建带 `ble`；初代 esp32 缺省不带蓝牙（见下面的内存）。运行期不想提供可以把 `ble` 写进 `OIH_DISABLED_CAPABILITIES`（这时不初始化 NimBLE，但控制器内存也不还，要还就关掉 `OIH_BLE`）。
-- **与蓝牙配网共存**：配网期间不提供 `ble`。配网模式不启动网关核心，收下凭据就重启；正常联网时才由网关在创建时初始化 NimBLE（中心 + 观察者），这时不注册配网的 GATT 服务，也不广播。两者用同一份 NimBLE 配置，同一次开机里只有一方，不需要共用主机、也不会抢连接。要重新配网仍是按键或管理页，重启进入配网模式。
-- **能力参数**：`connections` 取 `BT_NIMBLE_MAX_CONNECTIONS`（`sdkconfig.defaults.ble` 设为 3，与 ESPHome 蓝牙代理的缺省相同）；`active` 为 `true`；`raw` 为 `true`（`data` 是 HCI 广播报告里的原始字节）。同一地址只能有一条连接：任何一条流已经连着它时再 `connect` 回 `busy`（NimBLE 不能对同一设备连两次，不共用连接）。
-- **扫描**：间隔 320 ms、窗口 30 ms（`OIH_BLE_SCAN_INTERVAL_MS` / `OIH_BLE_SCAN_WINDOW_MS`，约 10% 的射频时间给蓝牙）。有一条流要主动扫描就主动扫描，被动扫描的流也会收到扫描应答；都停了才停。控制器不去重（RSSI 要更新），核心把同一地址、内容相同的广播 1 秒内只转发一次，单独报上来的扫描应答并进同一地址最近的广播。NimBLE 在扫描中不能发起连接：连接期间暂停扫描，连完恢复。
-- **Wi-Fi**：打开 `OIH_BLE` 时 Wi-Fi 用 `WIFI_PS_MIN_MODEM`，`OIH_APP_WIFI_PS_NONE` 不可选。这是 ESP-IDF 对 Wi-Fi 与蓝牙共存的要求，代价是转发延迟比关掉休眠时高一些。
-- **每条 ble 流**两个线程（处理指令 + 往流里写），栈都是 `OIH_HANDLER_STACK`（缺省各 8 KiB）。GATT 操作是阻塞的，一条流里的指令按顺序执行。发送队列里的广播超过 `OIH_BLE_ADV_QUEUE_MAX`（4 KiB）时丢新来的广播；应答、notify、disconnected 不丢，积压到 `OIH_BLE_QUEUE_MAX`（16 KiB）就关流。
-- **NimBLE 主机任务栈**提到 5120 字节：回调里要格式化广播与通知。
+- **Switch**: Kconfig `OIH_BLE` (Component config → OpenIoTHub gateway → Features). It depends on NimBLE's central and observer roles and is on by default. `sdkconfig.defaults.ble` turns on NimBLE and those two roles, so the release builds of esp32s3, esp32c3, esp32c6, and esp32c5 include `ble`. The original ESP32 does not include Bluetooth by default (see the memory notes below). To not offer it at run time, write `ble` into `OIH_DISABLED_CAPABILITIES` (NimBLE is then not initialized, but the controller's memory is also not returned; to return it, turn `OIH_BLE` off).
+- **Coexistence with Bluetooth provisioning**: `ble` is not offered during provisioning. Provisioning mode does not start the gateway core, and it reboots once credentials are accepted. Only during normal networking does the gateway initialize NimBLE when it is created (central + observer). It does not register the provisioning GATT service, and it does not advertise. The two use the same NimBLE configuration. Only one of them exists in a given boot. They do not need to share the host, and they do not contend for connections. Provisioning again is still the button or the management page, which reboots into provisioning mode.
+- **Capability parameters**: `connections` takes `BT_NIMBLE_MAX_CONNECTIONS` (`sdkconfig.defaults.ble` sets it to 3, the same default as the ESPHome Bluetooth proxy). `active` is `true`. `raw` is `true` (`data` is the raw bytes from the HCI advertising report). An address can have only one connection: if any stream is already connected to it, another `connect` replies `busy` (NimBLE cannot connect to the same device twice, and the connection is not shared).
+- **Scanning**: interval 320 ms, window 30 ms (`OIH_BLE_SCAN_INTERVAL_MS` / `OIH_BLE_SCAN_WINDOW_MS`, about 10% of radio time for Bluetooth). If any stream wants an active scan, the scan is active, and a stream that asked for a passive scan also receives scan responses. The scan stops only when every one of them has stopped. The controller does not deduplicate (RSSI has to be updated). The core forwards an advertisement with the same address and the same contents at most once per second, and a scan response reported on its own is merged into the most recent advertisement for that address. NimBLE cannot start a connection while it is scanning: scanning is paused for the duration of a connection and resumed when it finishes.
+- **Wi-Fi**: when `OIH_BLE` is on, Wi-Fi uses `WIFI_PS_MIN_MODEM`, and `OIH_APP_WIFI_PS_NONE` cannot be selected. This is ESP-IDF's requirement for Wi-Fi and Bluetooth coexistence. The cost is that forwarding latency is a bit higher than with sleep turned off.
+- **Each ble stream** has two threads (handling commands, and writing into the stream). Both stacks are `OIH_HANDLER_STACK` (8 KiB each by default). GATT operations block. Commands on one stream run in order. When advertisements in the send queue go over `OIH_BLE_ADV_QUEUE_MAX` (4 KiB), new advertisements are dropped. Replies, notify, and disconnected are not dropped; if they backlog to `OIH_BLE_QUEUE_MAX` (16 KiB) the stream is closed.
+- **The NimBLE host task stack** is raised to 5120 bytes: the callbacks have to format advertisements and notifications.
 
-**内存预算。** 静态数字见上一节的表：C3 镜像多 34 KiB、静态 DRAM 多 0.8 KiB，S3 多 28 KiB、0.9 KiB，OTA 分区分别剩 26%、31%。运行时没有上板量过（QEMU 没有蓝牙）。打开 `ble` 后控制器与 NimBLE 主机在联网后不再释放：控制器、5 KiB 的主机任务栈、NimBLE 的报文池一直占着片内堆，C3 上估计在四五十 KiB；每打开一条 ble 流再加两个线程栈（缺省共 16 KiB）和队列。C3 没有外置 PSRAM 最紧，内存闸门（`OIH_MEM_GATE`）照常生效：内存不够时新流排队，不会把内存用光；同时转发的 TCP 流会比关掉 `ble` 时少。要在 C3 上多留内存，可以把 `BT_NIMBLE_MAX_CONNECTIONS` 调小，或者关掉 `OIH_BLE`。真机上要看管理页 `GET /status` 的空闲内存和 `mem_gate`。
+**Memory budget.** The static numbers are in the table in the previous section: the C3 image is 34 KiB larger and static DRAM is 0.8 KiB larger, and the S3 is 28 KiB and 0.9 KiB larger. The OTA partitions have 26% and 31% left. Runtime was not measured on a board (QEMU has no Bluetooth). After `ble` is on, the controller and the NimBLE host are no longer released once the device is on the network: the controller, the 5 KiB host task stack, and NimBLE's packet pool stay on the internal heap the whole time. On the C3 that is estimated at about 40 to 50 KiB. Each ble stream that is opened adds two thread stacks (16 KiB together by default) and the queues. The C3 with no external PSRAM is the tightest. The memory gate (`OIH_MEM_GATE`) still applies: when memory is short, new streams queue, and memory is not used up. Fewer TCP streams can be forwarded at once than with `ble` off. To leave more memory on the C3, lower `BT_NIMBLE_MAX_CONNECTIONS`, or turn `OIH_BLE` off. On real hardware, look at free memory and `mem_gate` from the management page's `GET /status`.
 
-**初代 esp32。** 带 NimBLE（只 BLE、3 个连接）的构建能编过，但这颗芯片的蓝牙控制器在链接时就占掉一块 DRAM：DRAM 区从 180,736 降到 124,580 字节，链接后剩余从 141 KiB 降到 73 KiB，镜像大 218 KiB。没有 PSRAM 的板子再除去 Wi-Fi 和网关之后所剩无几，所以缺省仍不带蓝牙。要用时在 menuconfig 打开 NimBLE（`BTDM_CTRL_MODE_BLE_ONLY`），确认中心与观察者角色和 `OIH_BLE` 为打开；固件联网前会用 `esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT)` 还掉经典蓝牙那一块。
+**The original ESP32.** A build with NimBLE (BLE only, 3 connections) does compile, but this chip's Bluetooth controller takes a block of DRAM at link time: the DRAM region drops from 180,736 to 124,580 bytes, what remains after linking drops from 141 KiB to 73 KiB, and the image is 218 KiB larger. A board without PSRAM has almost nothing left once Wi-Fi and the gateway are taken out, so Bluetooth stays off by default. To use it, turn NimBLE on in menuconfig (`BTDM_CTRL_MODE_BLE_ONLY`), and confirm that the central and observer roles and `OIH_BLE` are on. Before the firmware goes on the network it uses `esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT)` to give back the classic-Bluetooth block.
 
-## 多核
+## Multiple cores
 
-网关的线程都不绑核（`xTaskCreatePinnedToCore` 的核参数是 `tskNO_AFFINITY`），lwIP 的 tcpip 线程也不绑（`CONFIG_LWIP_TCPIP_TASK_AFFINITY_NO_AFFINITY`）。双核芯片（初代 ESP32、S3）上 FreeRTOS 把它们分到两个核：一条流的两个方向各一个线程，可以同时跑；Wi-Fi 任务固定在核 0，转发线程多数时候落在核 1。单核芯片（C3、C6、S2）上没有区别。
+None of the gateway's threads are pinned to a core (the core argument of `xTaskCreatePinnedToCore` is `tskNO_AFFINITY`), and lwIP's tcpip thread is not pinned either (`CONFIG_LWIP_TCPIP_TASK_AFFINITY_NO_AFFINITY`). On a dual-core chip (the original ESP32 and the S3), FreeRTOS spreads them across the two cores: one thread for each direction of a stream, and they can run at the same time. The Wi-Fi task is fixed on core 0, and forwarding threads usually land on core 1. On a single-core chip (C3, C6, S2) there is no difference.
 
-每个线程在开始和结束时记一次自己所在的核，主任务每隔 `OIH_APP_STATS_INTERVAL_SEC` 打印一行，管理页的 `GET /status` 里也有（`core_samples`）。QEMU 的 esp32 跑完一轮端到端测试后是「核 0 25 次，核 1 16 次」。没有为多核另加锁：核心的共享状态原本就由互斥量保护（它在桌面的多核上跑同一份代码）。
+Each thread records which core it is on once when it starts and once when it ends. The main task prints a line every `OIH_APP_STATS_INTERVAL_SEC`, and `GET /status` on the management page has it too (`core_samples`). After QEMU's esp32 finishes one end-to-end run, it is "core 0: 25 times, core 1: 16 times". No extra lock was added for multiple cores: the core's shared state was already protected by mutexes (it runs the same code on desktop machines with multiple cores).
 
-## 内存闸门
+## Memory gate
 
-没有外置 PSRAM 时，一条转发中的流要两个线程的栈、两个泵缓冲、一个接收缓冲和一条目标连接，合计三十多 KiB 片内内存。同时来的流一多，内存被用光：线程起不来，网卡收包缓冲分配不到，正在转发的流也停住、还不出内存，设备就此卡死。闸门（Kconfig 的 `OIH_MEM_GATE`，缺省打开）用少跑几条、跑慢一些换不把内存用光：
+Without external PSRAM, a stream that is forwarding needs two thread stacks, two pump buffers, one receive buffer, and one target connection, a little over 30 KiB of internal memory in all. When many streams arrive together, memory is used up: threads fail to start, the NIC cannot allocate a receive buffer, streams that are already forwarding also stop and cannot give the memory back, and the device locks up. The gate (Kconfig `OIH_MEM_GATE`, on by default) runs fewer streams, and runs them more slowly, so that memory is not used up:
 
-- **新流排队**。每条新流起线程之前先看片内空闲内存：扣掉别的流的预留之后，够一条流的用量（`stream_need`）再加余量（`OIH_MEM_RESERVE`，缺省 24576）才开工；不够就等别的流结束。等待的流只占流对象和一个小接收缓冲（一千多字节）。到达后等满 `OIH_MEM_WAIT_MS`（缺省 10 秒）还不够才关掉它，访问端读到 EOF。
-- **在途的数据一直留着位置**。流开工之后，线程和缓冲已经分配，空闲内存的读数里看得到；看不到的是它的连接上在途的数据（lwIP 的发送缓冲与接收窗口，缺省合计 11520 字节）：流空闲时是零，一忙就涨上来。这一份在流存活期间一直记在预留里，子会话的承载连接同样记一份。几条空闲的流不会让读数显得宽裕、放进来过多的流，之后一起忙起来把内存用光。
-- **接收缓冲不动余量**。给新流分配接收缓冲、给已有的流扩大接收缓冲之前也先问：会动到余量就不给。新流被回 RST，已有的流不扩、用小缓冲慢慢收。
-- **堵住会话的流不久等**。等内存的流如果发来的数据占满了自己的接收缓冲，会话的读线程就停在它上面，别的流的帧都排在后面。这样堵了 2 秒就复位它，不等满 10 秒——正在转发的流收不到数据就结束不了，等下去没有内存可还。
-- **P2P 的 KCP 队列跟着空闲内存收窄**。KCP 的接收窗口按"还能拿多少"换算成段数通告给对端（不低于 4 段），发送队列里已有 4 段在等确认而内存放不下新数据时，写的一方等确认。内存越紧 P2P 越慢，队列不会涨到整个窗口（固件缺省 128 段 × 约 1.3 KiB）。没有外置 PSRAM 时，会话存活期间预留里记着两个方向保底的 8 段（约 11 KiB，落在片内）。有外置 PSRAM 时这些段放在 PSRAM 里，不占片内预留，窗口也按 PSRAM 的空闲来，用完的段回到上面的缓冲池（同样尺寸能留很多块，和转发缓冲共用那一半 PSRAM）。否则两条 P2P 会话就把约 23 KiB 片内预留一直占着，片内只剩五十多 KiB 时新的 TCP 流会一直等。
-- **TLS 握手一次一条**，并且先等到片内内存够。没有 PSRAM 时一次握手按四十多 KiB 算（16 KiB 接收缓冲、4 KiB 发送缓冲、临时内存和握手栈）。有 PSRAM 时大于 4 KB 的缓冲在片外，握手栈在芯片允许时也在片外，片内只留下 4 KB 发送缓冲和临时内存。
+- **New streams queue.** Before each new stream starts its threads, it looks at free internal memory. After subtracting the reservations of other streams, it starts only if there is enough for one stream's usage (`stream_need`) plus the reserve (`OIH_MEM_RESERVE`, 24576 by default). If not, it waits for other streams to finish. A waiting stream occupies only the stream object and a small receive buffer (a little over a thousand bytes). If it is still not enough after waiting `OIH_MEM_WAIT_MS` (10 seconds by default) from when it arrived, the stream is closed and the access client reads EOF.
+- **In-flight data keeps its place the whole time.** After a stream starts, its threads and buffers are already allocated and show up in the free-memory reading. What does not show up is in-flight data on its connection (lwIP's send buffer and receive window, 11520 bytes together by default): it is zero while the stream is idle and grows as soon as the stream is busy. That amount stays in the reservation for the whole life of the stream. The connection that carries a subsession is reserved the same way. A few idle streams will not make the reading look roomy and let too many streams in, which would then all get busy and use up the memory.
+- **The receive buffer does not touch the reserve.** Before allocating a receive buffer for a new stream, or growing one for an existing stream, it asks first: if doing so would touch the reserve, it does not give it. A new stream is answered with an RST. An existing stream is not grown, and keeps receiving slowly on the small buffer.
+- **A stream that blocks the session does not wait long.** If a stream that is waiting for memory fills its own receive buffer with the data it was sent, the session's read thread stalls on it, and other streams' frames queue up behind. If it has blocked things this way for 2 seconds it is reset, without waiting out the 10 seconds. A stream that is forwarding cannot finish if it cannot receive data, and waiting further would not return any memory.
+- **P2P's KCP queue shrinks as free memory shrinks.** KCP's receive window is converted from "how much more can still be taken" into a segment count and advertised to the peer (no fewer than 4 segments). When the send queue already has 4 segments waiting for acknowledgement and memory cannot hold new data, the writing side waits for acknowledgements. The tighter the memory, the slower P2P is. The queue does not grow to the whole window (the firmware default is 128 segments × about 1.3 KiB). Without external PSRAM, the reservation records a floor of 8 segments in each direction for the life of the session (about 11 KiB, in internal RAM). With external PSRAM those segments live in PSRAM. They do not count against the internal reservation, the window follows free PSRAM, and a used segment goes back to the buffer pool above (many blocks of the same size can be kept, sharing that half of PSRAM with the forwarding buffers). Otherwise two P2P sessions would hold about 23 KiB of internal reservation the whole time, and when only a bit over 50 KiB of internal RAM is left a new TCP stream would wait indefinitely.
+- **TLS handshakes run one at a time**, and each one waits until internal memory is enough first. Without PSRAM one handshake is counted as a bit over 40 KiB (a 16 KiB receive buffer, a 4 KiB send buffer, temporary memory, and the handshake stack). With PSRAM, buffers larger than 4 KB are off-chip, the handshake stack is off-chip when the chip allows it, and internally only the 4 KB send buffer and the temporary memory remain.
 
-lwIP 的套接字表是 48 项。网关自己的连接留 4 个给内置网页，其余用完就等别的连接关掉，日志里写明是谁在申请。定时统计里还有一行占用总数，以及每种来源各占几个。桥接在两边都安静 20 秒后关掉目标连接；datagram 在 15 秒没有报文时关掉自己的套接字。mDNS 查询全局同时只用一对套接字，同时来的多次查找合在这一对上，各自到时就返回，没有人在查就关掉。通告用的那一个 UDP 5353 会一直留着。端口扫描的并发最多用一半名额。
+lwIP's socket table has 48 entries. The gateway keeps 4 of its own connections for the built-in web page. Once the rest are used up it waits for another connection to close, and the log says who is asking. The periodic statistics also have a line for the total in use, and how many each source holds. A bridge closes the target connection after both sides have been quiet for 20 seconds. datagram closes its own socket when there has been no datagram for 15 seconds. mDNS queries use only one pair of sockets globally at a time. Several lookups that arrive together are combined onto that pair. Each one returns when its own time is up, and the sockets are closed when nobody is querying. The one UDP 5353 used for advertisements stays up the whole time. Port-scan concurrency uses at most half of the slots.
 
-有外置 PSRAM 的板子上，4 KB 及以下的普通分配、任务控制块和 Wi-Fi 的 DMA 缓冲仍然只从片内分配，所以闸门同样生效。芯片允许时线程栈不在这笔账里，一条流只按两个任务控制块和一条套接字算（约 2 KB）。lwIP 的收发缓冲已经在 PSRAM，闸门余量从缺省的 24576 降到 12288，否则片内只剩三四十 KiB 时新流会被关掉，而网页上看到的空闲内存含着整片 PSRAM。
+On a board with external PSRAM, ordinary allocations of 4 KB and below, task control blocks, and Wi-Fi DMA buffers are still allocated only from internal RAM, so the gate still applies. When the chip allows it, thread stacks are not in this accounting, and a stream is counted as only two task control blocks and one socket (about 2 KB). lwIP's send and receive buffers are already in PSRAM, and the gate's reserve is lowered from the default 24576 to 12288. Otherwise, when only 30 to 40 KiB of internal RAM is left, a new stream would be closed, while the free memory shown on the web page includes the whole of PSRAM.
 
-闸门的计数在主任务的定期日志和 `GET /status` 的 `mem_gate` 里：此刻在等的流、等过之后开工的流、没等到被关掉的流、等得最久的一次、没给的接收缓冲次数。
+The gate's counters are in the main task's periodic log and in `mem_gate` of `GET /status`: streams waiting right now, streams that started after waiting, streams that were closed because they never got memory, the longest a wait lasted, and how many times a receive buffer was refused.
 
-**代价**：没有外置 PSRAM 时，缺省配置下一条流按 36904 字节算，开工时还要另有 24576 的余量。片内内存只够一两条流同时转发的设备上，网页的并行请求变成先后进行。要多放几条流，先减小 `OIH_HANDLER_STACK`（实测水位在 `GET /status` 的 `stacks` 里），不要先动余量。有 PSRAM 且栈在片外时，这条限制按约 2 KB 加 12 KB 余量算，不再被片内的线程栈卡住。
+**The cost**: without external PSRAM, under the default configuration one stream is counted as 36904 bytes, and starting it also requires another 24576 of reserve. On a device whose internal memory is only enough for one or two streams to forward at once, parallel requests from the web page become one after another. To allow more streams, lower `OIH_HANDLER_STACK` first (the measured high-water marks are in `stacks` of `GET /status`). Do not change the reserve first. With PSRAM and the stacks in external RAM, this limit is counted as about 2 KB plus a 12 KB reserve, and it is no longer stuck on the internal thread stacks.
 
-**在 QEMU 的 esp32 上量到的**（`OIH_QEMU_TARGET=esp32 tools/qemu-e2e.sh`）。这个仿真的网卡驱动启动时就拿走约 100 KiB 的收包缓冲，登录之后片内空闲只有七十 KiB 上下，比真芯片紧得多，所以 `sdkconfig.defaults.qemu` 把余量调到 12288：
+**Measured on QEMU's esp32** (`OIH_QEMU_TARGET=esp32 tools/qemu-e2e.sh`). This simulated NIC driver takes about 100 KiB of receive buffers at startup. After login, free internal memory is only around 70 KiB, much tighter than a real chip, so `sdkconfig.defaults.qemu` sets the reserve to 12288:
 
-| 用例 | 没有闸门 | 有闸门 |
+| Case | Without the gate | With the gate |
 | --- | --- | --- |
-| `tcp.echo.large`（8 MiB） | 没有量 | 通过，约 6 秒 |
-| `tcp.echo.queued`（6 条小流同时来，各占半秒） | 没有量 | 通过：一次放行一条，其余排队，最久等 3.1 秒 |
-| `tcp.echo.concurrent`（16 路各 256 KiB） | 堆被打满，网卡驱动报 `no mem for receive buffer`，管理页不再应答，设备卡死 | 仍然失败，但设备照常工作：放不下的流发来的数据占满接收缓冲，2 秒后被复位，后面的用例照常通过 |
-| `subsession.echo`（中转会话里再开子会话） | 没有量 | 失败：这个仿真的内存放不下第二层会话再加一条流，Ping 等了 3 秒超时 |
+| `tcp.echo.large` (8 MiB) | not measured | passed, about 6 seconds |
+| `tcp.echo.queued` (6 small streams arrive together, each taking half a second) | not measured | passed: one is let through at a time, the rest queue, and the longest wait was 3.1 seconds |
+| `tcp.echo.concurrent` (16 ways, 256 KiB each) | the heap was filled, the NIC driver reported `no mem for receive buffer`, the management page stopped answering, and the device locked up | still failed, but the device kept working: data sent by streams that did not fit filled the receive buffer, they were reset after 2 seconds, and the later cases passed as usual |
+| `subsession.echo` (open a subsession inside a relayed session) | not measured | failed: this simulation's memory cannot hold a second-level session plus one more stream. Ping waited 3 seconds and timed out |
 
-跑完不含 `concurrent` 的一轮（17 个用例，16 个通过），历史最低空闲 22 KiB，在余量 12288 之上。闸门的第一版不给在途的数据留位置，同样的负载下历史最低降到过 8 KiB。`concurrent` 刚结束时被复位的流还没清理完，紧跟着的 `queued` 可能等满 10 秒；单独跑是通过的。
+After a run that did not include `concurrent` (17 cases, 16 passed), the lowest free memory seen was 22 KiB, above the reserve of 12288. The first version of the gate did not reserve a place for in-flight data, and under the same load the lowest once fell to 8 KiB. Just after `concurrent` ends, streams that were reset have not finished being cleaned up, and the `queued` that follows immediately may wait out the full 10 seconds. Run on its own, it passes.
 
-真芯片上没有量过。初代 ESP32 接上 Wi-Fi 之后的空闲内存比这个仿真多，能同时转发的流也多，具体数字要在板子上看 `GET /status`。
+Not measured on a real chip. After the original ESP32 joins Wi-Fi, free memory is higher than in this simulation, and more streams can be forwarded at once. The exact numbers have to be read from `GET /status` on the board.
 
-## QEMU 验证
+## QEMU verification
 
-`tools/qemu-e2e.sh` 在 QEMU 的 esp32c3 里跑固件，对端是本机的 server-rs 和 oih-access。宿主机在虚拟网里是 `10.0.2.2`。需要先在仓库根目录准备好 `server-rs`、`oih-access`、`oih-echo`、`oih-token`。
+`tools/qemu-e2e.sh` runs the firmware in QEMU's esp32c3. The peer is this machine's server-rs and oih-access. The host is `10.0.2.2` on the virtual network. `server-rs`, `oih-access`, `oih-echo`, and `oih-token` have to be prepared at the repository root first.
 
-已经做到：
+What has been done:
 
-- 固件启动，DHCP 得到 `10.0.2.15`，经 `POST /token` 把网关 token 写入 NVS，登录本机 server-rs。
-- `tcp.echo.small` 通过。
-- `tcp.echo.large`（8 MiB，大于 yamux 的 256 KiB 窗口）**不稳定**。关掉 QEMU 跟踪、连续跑 5 次：1 次在 3.6 秒内通过，4 次读到 40 秒截止时间，挂起之后状态页也不再应答。把 QEMU 的收包跟踪打开、把投递拖慢时，同样的用例可以通过。没有在真芯片上跑过。
-- `tcp.echo.concurrent`（16 路、每路 256 KiB）失败。固件每个 yamux 会话只接受 8 条流，多出来的被拒绝；通过去的流还会把堆打满（日志里有转发缓冲分配失败和 lwIP 内存不足）。用例仍留在测试程序里，没有为了变绿而改掉或跳过。
+- The firmware starts, DHCP gets `10.0.2.15`, the gateway token is written to NVS through `POST /token`, and it logs in to this machine's server-rs.
+- `tcp.echo.small` passes.
+- `tcp.echo.large` (8 MiB, larger than yamux's 256 KiB window) is **unstable**. With QEMU tracing off, 5 runs in a row: 1 passed within 3.6 seconds, and 4 hit the 40-second deadline. After it hung, the status page also stopped answering. When QEMU's receive tracing is turned on and delivery is slowed down, the same case can pass. It has not been run on a real chip.
+- `tcp.echo.concurrent` (16 ways, 256 KiB each) fails. The firmware accepts only 8 streams per yamux session, and the extras are refused. Streams that do get through still fill the heap (the log has forwarding-buffer allocation failures and lwIP out of memory). The case is still left in the test program. It was not changed or skipped in order to make the result pass.
 
-## 8 MiB 回显为什么会挂
+## Why the 8 MiB echo hangs
 
-挂起时固件进程还在，但调度停了：优先级 24 的心跳在传输开始后不再打印，主任务的 10 秒内存统计和 yamux 的 keepalive 日志也都没有。最后一条心跳里中断阈值仍是正常的 1、临界区嵌套是 0。这和下面的过程相符：临界区把阈值设成 4（挡住优先级低于 4 的中断）之后没有恢复；系统节拍和以太网都是优先级 1，节拍一停，任何普通任务都没法再把阈值改回去。`tools/qemu-e2e.sh` 给 QEMU 加了 `wdt_disable=true`，中断看门狗不会因此重启。
+When it hangs, the firmware process is still there, but scheduling has stopped: the priority-24 heartbeat stops printing after the transfer starts, and the main task's 10-second memory statistics and yamux's keepalive log are also gone. In the last heartbeat the interrupt threshold is still the normal 1, and critical-section nesting is 0. That matches the following sequence: a critical section sets the threshold to 4 (blocking interrupts below priority 4) and never restores it. The system tick and Ethernet are both priority 1. Once the tick stops, no ordinary task can set the threshold back. `tools/qemu-e2e.sh` adds `wdt_disable=true` to QEMU, so the interrupt watchdog does not reboot because of this.
 
-另有一种没把调度卡死的状态：CPU 停在空闲任务，节拍还在走，网卡 `INT_SOURCE` 的接收位已经置上，接收描述符里还有帧，但中断不再进来。ESP-IDF 自带的 open_eth 接收任务只在中断里被唤醒，这些帧就取不走；分配接收缓冲失败时它还会空转。QEMU 构建改用 `main/openeth_mac.c`（基于 ESP-IDF v5.5.3 的那份驱动）：最多每 20 ms 看一次描述符，分配失败或读不出帧时让出 CPU。这只覆盖「帧还在描述符里、任务还调度得动」的情况，盖不住阈值卡死。
+There is another state that does not freeze scheduling: the CPU sits in the idle task, the tick is still running, the receive bit of the NIC's `INT_SOURCE` is already set, and there are still frames in the receive descriptors, but interrupts no longer come in. ESP-IDF's own open_eth receive task is woken only from the interrupt, so those frames are never taken. When allocating a receive buffer fails it also spins. The QEMU build switches to `main/openeth_mac.c` (based on that driver in ESP-IDF v5.5.3): it looks at the descriptors at most once every 20 ms, and yields the CPU when allocation fails or no frame can be read. This only covers the case where the frames are still in the descriptors and the task can still be scheduled. It does not cover the threshold being stuck.
 
-曾试过用优先级 4 的定时器在 `rtos_int_exit` 返回前把阈值改回 1。那个函数会换成任务栈，用 C 包一层会跳到非法地址；把定时器中断抬到优先级 4 之后，它的 C 服务例程会让固件立刻软件复位。所以没有留下这层修补。
+A priority-4 timer was tried, to set the threshold back to 1 before `rtos_int_exit` returns. That function switches onto the task stack, and wrapping it in C jumps to an illegal address. After the timer interrupt was raised to priority 4, its C service routine made the firmware software-reset immediately. So that layer of workaround was not kept.
 
-这不是 yamux 小缓冲死锁。`oih_yamux.c` 没有改。提交 78a8e0b 的处理还在：初始窗口超出缓冲的部分记成债务、不再补窗，读写互相等待时才放宽缓冲。挂起时没有「放宽接收缓冲」「缓冲满太久」「写方向等不到窗口」这些日志；能跑完的那次 8 MiB 大约 4 秒就结束了。
+This is not the yamux small-buffer deadlock. `oih_yamux.c` was not changed. The handling from commit 78a8e0b is still there: the part of the initial window that exceeds the buffer is recorded as debt and no window update is sent for it, and the buffer is relaxed only when the reader and the writer are waiting on each other. At the hang there were none of the logs for relaxing the receive buffer, the buffer being full for too long, or the write direction failing to get a window. The one 8 MiB run that finished ended in about 4 seconds.
 
-## 固件编进了哪些核心文件
+## Which core files the firmware compiles in
 
-`components/oih_gateway/CMakeLists.txt` 按名字列出核心文件，不按目录通配。当前纳入的是日志、工具、流、消息、yamux、网关、转发、子服务、访问日志，以及按 Kconfig 打开的 WebSocket、P2P（Reed-Solomon、FEC、KCP）、mDNS。
+`components/oih_gateway/CMakeLists.txt` lists core files by name and does not glob the directory. What is included now is logging, utilities, streams, messages, yamux, the gateway, forwarding, subservices, and the access log, plus WebSocket, P2P (Reed-Solomon, FEC, KCP), and mDNS when Kconfig turns them on.
 
-`src/core` 里的 `oih_grpc.c`、`oih_h2.c`、`oih_hpack.c` 在打开「从服务器获取配置」时编进来，和桌面版的自动配置走同一条一元调用。`oih_ipv6.c` 这份固件没有引用。
+`oih_grpc.c`, `oih_h2.c`, and `oih_hpack.c` in `src/core` are compiled in when "fetch configuration from the server" is on, and they take the same unary call as the desktop build's automatic configuration. This firmware does not reference `oih_ipv6.c`.
 
-## 访问日志
+## Access log
 
-核心记下访问端最近的请求（[PROTOCOL §12.1](../../../docs/PROTOCOL.md)，说明见上一级 README 的「访问日志」）。固件里它是网关对象中的一个定长数组，只在内存里，不写 Flash：Kconfig 的 `OIH_ACCESS_LOG_CAPACITY` 定条数（缺省 32，`0` 表示不编入），`OIH_ACCESS_LOG_TARGET_MAX` / `OIH_ACCESS_LOG_ERROR_MAX` 定每条里字符串的上限（缺省 128 / 64 字节，比协议约定的 256 / 128 小），缺省配置下约 7 KiB。
+The core records the access client's recent requests ([PROTOCOL §12.1](../../../docs/PROTOCOL.md); see "Access log" in the parent README). In the firmware it is a fixed-length array inside the gateway object, in memory only, and it is not written to Flash. Kconfig `OIH_ACCESS_LOG_CAPACITY` sets how many entries there are (32 by default; `0` means it is not compiled in). `OIH_ACCESS_LOG_TARGET_MAX` / `OIH_ACCESS_LOG_ERROR_MAX` set the string limits inside each entry (128 / 64 bytes by default, smaller than the 256 / 128 the protocol specifies). Under the default configuration that is about 7 KiB.
 
-管理页的 `GET /api/access-log[?limit=N]` 返回这份日志，不要求口令；页面上还没有对应的表格。应用代码可以直接调 `oih_gateway_access_log()` 取快照。
+The management page's `GET /api/access-log[?limit=N]` returns this log and does not require a password. The page does not yet have a matching table. Application code can call `oih_gateway_access_log()` directly to take a snapshot.
 
-## 能力清单（GetGatewayInfo）
+## Capability list (GetGatewayInfo)
 
-访问端用 `NewService{GetGatewayInfo}` 取网关信息与能力清单（[PROTOCOL §6.1](../../../docs/PROTOCOL.md)）。固件只列出确实编进来的能力：
+The access client uses `NewService{GetGatewayInfo}` to get the gateway information and the capability list ([PROTOCOL §6.1](../../../docs/PROTOCOL.md)). The firmware lists only capabilities that were actually compiled in:
 
-- 默认配置：`stcp udp ws mdns portscan sysstatus ipv6 multicast p2p datagram matter`，带蓝牙的构建再加 `ble`（NimBLE 初始化失败时不列）。`matter` 跟着 mDNS 浏览器走，浏览代码被裁掉时不列出。
-- `stcp`、`ws`、`mdns`、`p2p`、`serial` 跟着 Kconfig 的 `OIH_TLS`、`OIH_WS`、`OIH_MDNS_FIND`（或 `OIH_MDNS_RESPONDER`）、`OIH_P2P`、`OIH_SERIAL` 走；`ipv6` 要求 lwIP 开了 IPv6。
-- `datagram` 带参数 `broadcast`、`multicast`、`bind`（PROTOCOL §6.4）。`bind` 靠 lwIP 的规则：没设 `SO_REUSEADDR` 时别的 PCB（网关自己的 mDNS 套接字，或另一条 datagram 流）占着的端口绑不上，应答 `Code:1`，`Msg` 里是 `bind: Address already in use`；设了 `IPV6_V6ONLY` 的 IPv6 套接字只按 IPv6 登记，和 IPv4 的同一端口不冲突。关掉 lwIP IPv6（`CONFIG_LWIP_IPV6=n`）的固件根本没有 IPv6 套接字，指定端口时只绑 IPv4。lwIP 不区分特权端口，1024 以下也能绑。
-- `serial` 带参数 `list: true`。`NewService{serialList}`（PROTOCOL §6.7）列出 Kconfig 里开放、又不是日志控制台的 UART，名字是 `uart1` 这样（`ConnectSerialPort` 认末尾的数字），USB 字段留空。正被占用的口照样列出。
-- `ssh`、`tap`、`tun`、`desktop`、`files` 固件不提供。
-- 没有 yaml 配置文件，要在不改代码的前提下再关掉几项，用 Kconfig 的 `OIH_DISABLED_CAPABILITIES`（逗号分隔的 id）。
+- Default configuration: `stcp udp ws mdns portscan sysstatus ipv6 multicast p2p datagram matter`, and a build with Bluetooth also adds `ble` (it is not listed if NimBLE fails to initialize). `matter` follows the mDNS browser. It is not listed when the browse code has been trimmed out.
+- `stcp`, `ws`, `mdns`, `p2p`, and `serial` follow Kconfig's `OIH_TLS`, `OIH_WS`, `OIH_MDNS_FIND` (or `OIH_MDNS_RESPONDER`), `OIH_P2P`, and `OIH_SERIAL`. `ipv6` requires lwIP to have IPv6 on.
+- `datagram` carries the parameters `broadcast`, `multicast`, and `bind` (PROTOCOL §6.4). `bind` follows lwIP's rules: when `SO_REUSEADDR` is not set, a port held by another PCB (the gateway's own mDNS socket, or another datagram stream) cannot be bound, and the reply is `Code:1` with `bind: Address already in use` in `Msg`. An IPv6 socket with `IPV6_V6ONLY` set is registered as IPv6 only and does not conflict with the same port on IPv4. A firmware build with lwIP IPv6 turned off (`CONFIG_LWIP_IPV6=n`) has no IPv6 socket at all, and a specified port binds IPv4 only. lwIP does not distinguish privileged ports; ports below 1024 can be bound too.
+- `serial` carries the parameter `list: true`. `NewService{serialList}` (PROTOCOL §6.7) lists UARTs that are enabled in Kconfig and are not the log console. Names look like `uart1` (`ConnectSerialPort` takes the digits at the end). The USB fields are left empty. A port that is currently in use is still listed.
+- The firmware does not offer `ssh`, `tap`, `tun`, `desktop`, or `files`.
+- There is no yaml config file. To turn a few more off without changing code, use Kconfig's `OIH_DISABLED_CAPABILITIES` (comma-separated ids).
 
-没列出的能力收到请求按「不认识」处理：连接类关流，`NewService` 回 `Unknown service type`。关掉 `OIH_MDNS_FIND` 且不开响应器时，`mDNSFind` 也是这样应答（以前返回本机注册的服务）。
+A request for a capability that is not listed is handled as "not recognized": connection-style requests close the stream, and `NewService` replies `Unknown service type`. When `OIH_MDNS_FIND` is off and the responder is also off, `mDNSFind` answers the same way (it used to return services registered on this machine).
 
-`startTime` 由当前时间倒推，没校时之前是 0；`uptime` 取单调时钟，始终有效。`hostname` 是 lwIP 的缺省主机名（`CONFIG_LWIP_LOCAL_HOSTNAME`）。这部分代码没有在 ESP-IDF 下编译验证过。
+`startTime` is computed by counting back from the current time, and is 0 before the clock has been set. `uptime` uses the monotonic clock and is always valid. `hostname` is lwIP's default hostname (`CONFIG_LWIP_LOCAL_HOSTNAME`). This part of the code has not been compile-verified under ESP-IDF.
