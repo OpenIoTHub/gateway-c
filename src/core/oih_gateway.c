@@ -341,6 +341,27 @@ int oih_gw_spawn(oih_gateway_t *gw, oih_thread_fn fn, void *arg, size_t stack)
 /* 有流在等内存时隔多久再看一次。光等"有线程退出 / 有预留归还"的通知不够：线程退出之后，
  * 它的栈要到平台回收了才算空闲（FreeRTOS 上由空闲任务回收）；别的模块释放内存也不会通知这里。 */
 #define MEM_POLL_MS 100
+/* 有流在等内存时，探一下闲了这么久的会话，这么久没有应答就关掉。
+ * 要赶在等待的流因为数据堵住会话被复位之前（mem.stall_ms，缺省 2 秒）。 */
+#define MEM_PROBE_IDLE_MS    300u
+#define MEM_PROBE_TIMEOUT_MS 1000u
+
+/* 访问端丢下的 P2P 会话和子会话（关 P2P 时对端什么都不发）还占着线程和内存，等保活发现要好几秒，
+ * 新流等不了那么久（P2P 的访问端只等 3 秒应答）。死掉的会话很快关闭、把内存还出来；活着的马上应答，不受影响。
+ * 登录用的主会话不探：它断了要重新登录，误判的代价大，有自己的保活。调用者持 gw->mx。 */
+static void probe_idle_sessions_locked(oih_gateway_t *gw)
+{
+    int i;
+
+    for (i = 0; i < gw->n_sessions; i++) {
+        oih_server_t *srv;
+        for (srv = gw->servers; srv && srv->session != gw->sessions[i]; srv = srv->next) {
+        }
+        if (!srv) {
+            oih_yamux_probe(gw->sessions[i], MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
+        }
+    }
+}
 
 bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t *resv)
 {
@@ -402,6 +423,7 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
             why = g->wait_ms > 0 ? "waited long enough" : "waiting is disabled";
             break;
         }
+        probe_idle_sessions_locked(gw);
         if (!waited) {
             waited = true;
             oih_mutex_lock(gw->mem_mx);

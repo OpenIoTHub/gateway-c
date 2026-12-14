@@ -54,6 +54,18 @@ if(CONFIG_IDF_TARGET_ESP32S3 AND CONFIG_SPIRAM)
         "LINKER:--wrap=esp_psram_impl_get_cs_io")
 endif()
 
+# C3 / C2 的临界区补丁（main/intc_fence.c，espressif/esp-idf#19337）。放进 freertos 组件的库里，
+# -u 让链接器一定把它拉进来。
+if(CONFIG_IDF_TARGET_ESP32C3 OR CONFIG_IDF_TARGET_ESP32C2)
+    idf_component_get_property(freertos_lib freertos COMPONENT_LIB)
+    target_sources(${freertos_lib} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/intc_fence.c")
+    target_link_options(${freertos_lib} INTERFACE
+        "LINKER:--wrap=vPortEnterCritical"
+        "LINKER:--wrap=xPortSetInterruptMaskFromISR"
+        "LINKER:-u,__wrap_vPortEnterCritical"
+        "LINKER:-u,__wrap_xPortSetInterruptMaskFromISR")
+endif()
+
 # QEMU 的 open_eth 驱动（main/openeth_mac.c）要用到 ESP-IDF 组件里未公开的寄存器头文件。
 # 只在启用该驱动的构建里编译，避免 Wi-Fi 目标去包含这块仅供仿真的代码。
 if(CONFIG_ETH_USE_OPENETH)

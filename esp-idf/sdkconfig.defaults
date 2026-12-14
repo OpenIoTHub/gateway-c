@@ -24,6 +24,9 @@ CONFIG_LWIP_MAX_ACTIVE_TCP=48
 CONFIG_LWIP_MAX_UDP_PCBS=32
 # 桥接结束时用 1 秒的 SO_LINGER 把连接关掉，避免 close 在缺内存时干等 20 秒还占着名额
 CONFIG_LWIP_SO_LINGER=y
+# UDP 转发和 datagram 按 1500 字节的报文设计；超过一个 MTU 的报文到达时是分片，不重组就整个丢掉
+CONFIG_LWIP_IP4_REASSEMBLY=y
+CONFIG_LWIP_IP6_REASSEMBLY=y
 
 # ---- 稳定性 ----
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y

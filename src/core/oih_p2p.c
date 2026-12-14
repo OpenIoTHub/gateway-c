@@ -18,6 +18,10 @@ static const char *TAG = "p2p";
 #define P2P_ACCEPT_TIMEOUT_MS 6000 /* Go 版：等 1s 再监听，Accept 超时 5s */
 #define P2P_HANDSHAKE_MS      5000
 #define P2P_CTRL_TIMEOUT_MS   10000
+/* 访问端关 P2P 会话时什么都不发（KCP 没有 FIN，go-yamux 关会话也不发 GoAway），只能靠保活发现。
+ * 收不到帧 3 秒就探一次、4 秒没有应答就关：会话的线程和内存早些还出来，不把新的流挡在闸门外。 */
+#define P2P_KEEPALIVE_MS      3000u
+#define P2P_PING_TIMEOUT_MS   4000u
 
 /* 把 IPv4 地址转成 IPv4-mapped IPv6（套接字是 IPv6 而对端是 IPv4 时） */
 static void addr_to_family(oih_addr_t *a, int family)
@@ -31,6 +35,23 @@ static void addr_to_family(oih_addr_t *a, int family)
         memcpy(a->ip + 12, v4, 4);
         a->family = OIH_AF_INET6;
     }
+}
+
+/* 127.0.0.0/8、::1，以及映射成 IPv6 的 127.x */
+static bool addr_is_loopback(const oih_addr_t *a)
+{
+    static const uint8_t zeros[10] = { 0 };
+
+    if (a->family == OIH_AF_INET) {
+        return a->ip[0] == 127;
+    }
+    if (memcmp(a->ip, zeros, sizeof(zeros)) != 0) {
+        return false;
+    }
+    if (a->ip[10] == 0xFF && a->ip[11] == 0xFF) {
+        return a->ip[12] == 127;
+    }
+    return a->ip[10] == 0 && a->ip[11] == 0 && a->ip[12] == 0 && a->ip[13] == 0 && a->ip[14] == 0 && a->ip[15] == 1;
 }
 
 /* 经服务器 UDP API 探测套接字的外网映射：发任意报文，服务器回文本 "ip:port"（PROTOCOL §7.1） */
@@ -104,6 +125,7 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
     oih_addr_t api, peer, remote;
     oih_sock_t *sock = NULL;
     oih_stream_t *kcp = NULL;
+    oih_yamux_config_t mux;
     oih_yamux_t *sess;
 
     snprintf(peer_ip, sizeof(peer_ip), "%s", oih_msg_str(m, "ExternalIp", ""));
@@ -139,6 +161,13 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
     if (udp_api_probe(sock, &api, ext_ip, sizeof(ext_ip), &ext_port) != OIH_OK) {
         OIH_LOGW(TAG, "获取listener的出口出错（UDP API 无应答）");
         goto fail;
+    }
+    /* 服务器看到的对端地址是回环：对端和服务器在同一台机器上。网关不在那台机器上时回环指向自己，
+     * 改发到服务器的地址（端口不变） */
+    if (addr_is_loopback(&peer) && !addr_is_loopback(&api)) {
+        uint16_t port = peer.port;
+        peer = api;
+        peer.port = port;
     }
     OIH_LOGI(TAG, "我的公网地址: %s:%d，对端: %s", ext_ip, ext_port, oih_addr_str(&peer, text, sizeof(text)));
     addr_to_family(&peer, api.family);
@@ -192,7 +221,14 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
     }
 
     OIH_LOGD(TAG, "handshake done, starting yamux");
-    sess = oih_yamux_create(kcp, &gw->cfg.mux);
+    mux = gw->cfg.mux;
+    if (mux.keepalive_ms == 0 || mux.keepalive_ms > P2P_KEEPALIVE_MS) {
+        mux.keepalive_ms = P2P_KEEPALIVE_MS;
+    }
+    if (mux.ping_timeout_ms == 0 || mux.ping_timeout_ms > P2P_PING_TIMEOUT_MS) {
+        mux.ping_timeout_ms = P2P_PING_TIMEOUT_MS;
+    }
+    sess = oih_yamux_create(kcp, &mux);
     /* KCP 与会话的线程、缓冲已经分配，其上的流各自再过内存闸门。
      * 队列在片内时，会话存活期间留着保底的那几段（约 11 KiB）：超出这部分的增长跟着空闲内存走。
      * 队列在外置 PSRAM 时不占片内预留，否则两条 P2P 会话就会把新的 TCP 流挡在闸门外。 */

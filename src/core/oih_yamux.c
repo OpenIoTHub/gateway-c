@@ -123,8 +123,12 @@ struct oih_yamux {
     uint32_t ping_out; /* 在途保活 Ping 的 opaque，0 表示无 */
     uint32_t ping_counter;
     uint64_t ping_deadline;
+    uint64_t probe_deadline; /* oih_yamux_probe 提前的时限，0 表示没有 */
     uint64_t last_rx;
     uint64_t last_ping;
+    /* oih_yamux_probe 据这两项判断会话是不是真的闲着（__atomic 读写，不拿锁） */
+    uint32_t tx_busy;  /* 正在写或排队等着写底层连接的线程数 */
+    bool rx_waiting;   /* 读线程停在某条流上等它腾出接收缓冲 */
 
     oih_thread_t *reader;
     oih_thread_t *sender;
@@ -203,15 +207,27 @@ static void ctl_push(oih_yamux_t *s, uint8_t type, uint16_t flags, uint32_t sid,
     }
 }
 
+static void tx_lock(oih_yamux_t *s)
+{
+    __atomic_add_fetch(&s->tx_busy, 1, __ATOMIC_RELAXED);
+    oih_mutex_lock(s->wmx);
+}
+
+static void tx_unlock(oih_yamux_t *s)
+{
+    oih_mutex_unlock(s->wmx);
+    __atomic_sub_fetch(&s->tx_busy, 1, __ATOMIC_RELAXED);
+}
+
 /* 数据帧：由调用线程直接写出。0 成功，-1 失败（会话已失效）。 */
 static int send_data(oih_yamux_t *s, uint32_t sid, const uint8_t *payload, uint32_t len)
 {
     int rc;
-    oih_mutex_lock(s->wmx);
+    tx_lock(s);
     encode_hdr(s->txbuf, YX_TYPE_DATA, 0, sid, len);
     memcpy(s->txbuf + YX_HDR, payload, len);
     rc = s->conn->write(s->conn, s->txbuf, (size_t)YX_HDR + len);
-    oih_mutex_unlock(s->wmx);
+    tx_unlock(s);
     if (rc != (int)(YX_HDR + len)) {
         session_fail(s);
         return -1;
@@ -784,6 +800,7 @@ static int pump_body_into_stream(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_
             }
             if (wait_since == 0) {
                 wait_since = now;
+                __atomic_store_n(&s->rx_waiting, true, __ATOMIC_RELAXED);
             }
             if (!st->rd_started && s->cfg.unread_stall_timeout_ms != 0) {
                 uint64_t waited = now - wait_since;
@@ -804,6 +821,9 @@ static int pump_body_into_stream(oih_yamux_t *s, oih_yamux_stream_t *st, uint32_
             } else {
                 oih_cond_timedwait(st->cond, st->mx, wait_ms);
             }
+        }
+        if (wait_since != 0) {
+            __atomic_store_n(&s->rx_waiting, false, __ATOMIC_RELAXED);
         }
         if (stalled) {
             st->reset = true;
@@ -885,6 +905,7 @@ static int process_frame(oih_yamux_t *s, const uint8_t *hdr)
             ok = ctl_push_locked(s, YX_TYPE_PING, YX_FLAG_ACK, 0, length);
         } else if ((flags & YX_FLAG_ACK) && s->ping_out == length) {
             s->ping_out = 0;
+            s->probe_deadline = 0;
         }
         oih_mutex_unlock(s->mx);
         return ok ? YX_FRAME_OK : YX_FRAME_IOERR;
@@ -1027,11 +1048,20 @@ static void sender_main(void *arg)
         if (s->cfg.keepalive_ms > 0 && !s->closing) {
             uint64_t now = oih_pal_now_ms();
             if (s->ping_out != 0) {
-                if (now >= s->ping_deadline) {
+                uint64_t due = s->ping_deadline;
+                if (s->probe_deadline != 0 && s->probe_deadline < due) {
+                    /* Ping 之后收到过帧，或读线程被别的流堵着：对端多半还在，按正常的保活时限 */
+                    if (s->last_rx > s->last_ping || __atomic_load_n(&s->rx_waiting, __ATOMIC_RELAXED)) {
+                        s->probe_deadline = 0;
+                    } else {
+                        due = s->probe_deadline;
+                    }
+                }
+                if (now >= due) {
                     keepalive_timeout = true;
                     break;
                 }
-                wait_ms = (uint32_t)(s->ping_deadline - now);
+                wait_ms = (uint32_t)(due - now);
             } else {
                 /* 连接空闲（一段时间没有收到任何帧）才发 Ping */
                 uint64_t idle_since = s->last_rx > s->last_ping ? s->last_rx : s->last_ping;
@@ -1075,9 +1105,9 @@ static void sender_main(void *arg)
         s->ctl_len -= n;
         oih_mutex_unlock(s->mx);
 
-        oih_mutex_lock(s->wmx);
+        tx_lock(s);
         rc = s->conn->write(s->conn, batch, (size_t)n * YX_HDR);
-        oih_mutex_unlock(s->wmx);
+        tx_unlock(s);
 
         oih_mutex_lock(s->mx);
         if (rc != (int)(n * YX_HDR)) {
@@ -1306,9 +1336,9 @@ oih_yamux_stream_t *oih_yamux_open(oih_yamux_t *s)
     /* SYN 必须先于该流的任何数据帧到达对端。数据帧由写线程直接写出，而发送队列是异步的，
      * 所以 SYN 不走队列，在这里同步写出（开流的是应用线程，短暂阻塞没有问题）。 */
     encode_hdr(hdr, YX_TYPE_WINDOW, YX_FLAG_SYN, st->id, 0);
-    oih_mutex_lock(s->wmx);
+    tx_lock(s);
     rc = s->conn->write(s->conn, hdr, YX_HDR);
-    oih_mutex_unlock(s->wmx);
+    tx_unlock(s);
     if (rc != YX_HDR) {
         session_fail(s); /* 流已被标记为失效，由调用者照常 destroy */
     }
@@ -1327,6 +1357,36 @@ uint64_t oih_yamux_rx_age_ms(oih_yamux_t *s)
     oih_mutex_unlock(s->mx);
     now = oih_pal_now_ms();
     return now > last ? now - last : 0;
+}
+
+void oih_yamux_probe(oih_yamux_t *s, uint32_t idle_ms, uint32_t timeout_ms)
+{
+    uint64_t now = oih_pal_now_ms();
+
+    /* 读线程在等某条流腾出缓冲、或有线程在写或等着写连接时，应答和 Ping 本身都会被耽搁：
+     * 这样的会话不是闲着，不探 */
+    if (__atomic_load_n(&s->rx_waiting, __ATOMIC_RELAXED) || __atomic_load_n(&s->tx_busy, __ATOMIC_RELAXED) != 0) {
+        return;
+    }
+    oih_mutex_lock(s->mx);
+    if (s->cfg.keepalive_ms > 0 && !s->closing && !s->failed && now >= s->last_rx + idle_ms) {
+        if (s->ping_out == 0) {
+            s->ping_out = ++s->ping_counter;
+            if (s->ping_out == 0) {
+                s->ping_out = ++s->ping_counter;
+            }
+            s->ping_deadline = now + s->cfg.ping_timeout_ms;
+            s->last_ping = now;
+            if (!ctl_push_locked(s, YX_TYPE_PING, YX_FLAG_SYN, 0, s->ping_out)) {
+                s->ping_out = 0;
+            }
+        }
+        if (s->ping_out != 0 && (s->probe_deadline == 0 || s->probe_deadline > now + timeout_ms)) {
+            s->probe_deadline = now + timeout_ms;
+            oih_cond_signal(s->ctl_cond); /* 发送线程按新的时限重新等 */
+        }
+    }
+    oih_mutex_unlock(s->mx);
 }
 
 bool oih_yamux_is_closed(oih_yamux_t *s)

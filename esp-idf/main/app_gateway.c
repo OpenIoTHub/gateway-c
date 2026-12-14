@@ -173,6 +173,19 @@ static void register_http_service(void)
     oih_gateway_register_service(s_gw, &e);
 }
 
+/* 网关线程、内置网页和 mDNS 在规划之后才启动，esp32c3 上实测共占约 44 KiB 片内内存 */
+#define APP_SERVICES_RAM (40u * 1024u)
+
+/* 规划缓冲的时候还没登录：一条服务器会话加一条子会话（各两个 yamux 线程、消息帧、在途的 TCP，
+ * 子会话另有处理线程）登录后长期占着片内内存，不扣掉的话放大的缓冲会让登录后一条流都放不进闸门。 */
+static size_t runtime_internal_cost(const oih_gateway_config_t *cfg)
+{
+    size_t session = 2u * ((size_t)CONFIG_OIH_YAMUX_STACK + 512u) + cfg->mux.read_buf + (size_t)CONFIG_OIH_MSG_MAX_FRAME +
+                     1024u + (size_t)CONFIG_LWIP_TCP_SND_BUF_DEFAULT + (size_t)CONFIG_LWIP_TCP_WND_DEFAULT;
+
+    return 2u * session + cfg->handler_stack + 512u + APP_SERVICES_RAM;
+}
+
 /* 按当前这颗芯片的内存定转发缓冲。外置 PSRAM 够大时，接收上限和数据泵随颗粒大小增长
  * （4 MB 及以上收到 yamux 的 256 KiB 窗口），单流吞吐跟着上去。没有这片内存时看片内空闲：
  * 两条流加余量之外还有富余才放大，否则保持 Kconfig 的底线。
@@ -199,6 +212,10 @@ static void apply_ram_buffers(oih_gateway_config_t *cfg)
         }
     }
 #endif
+    if (external == 0) {
+        size_t runtime = runtime_internal_cost(cfg);
+        free_i = free_i > runtime ? free_i - runtime : 0;
+    }
     floor.stream_init = cfg->mux.stream_buf_init;
     floor.stream_max = cfg->mux.stream_buf_max;
     floor.frame = cfg->mux.max_frame_payload;

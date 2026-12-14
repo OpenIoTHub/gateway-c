@@ -134,10 +134,24 @@ static void free_bufs(dg_t *d)
     d->rx = d->body = d->frame = NULL;
 }
 
-/* 三个缓冲一样大：读帧、收 UDP、编帧同时进行，不能共用。 */
-static int alloc_bufs(dg_t *d)
+/* 缓冲大小的上限。没有外置内存时三块缓冲和收包线程的栈都在片内，合起来不能超过闸门给这条流
+ * 放行的那一份，否则会吃进余量，收包线程的栈就分不出来了。 */
+static size_t bufs_cap(const oih_gateway_t *gw, const oih_mem_resv_t *resv)
 {
-    size_t cap = DG_TRY_CAP;
+    size_t own, fit;
+
+    if (!resv || resv->bytes == 0 || oih_pal_queue_external()) {
+        return DG_TRY_CAP;
+    }
+    own = sizeof(dg_t) + gw->cfg.handler_stack + 1024u; /* 1024：线程控制块和两个 UDP 套接字 */
+    fit = resv->bytes > own ? (resv->bytes - own) / 3u : 0;
+    fit &= ~(size_t)15u;
+    return fit < DG_MIN_CAP ? DG_MIN_CAP : fit < DG_TRY_CAP ? fit : DG_TRY_CAP;
+}
+
+/* 三个缓冲一样大：读帧、收 UDP、编帧同时进行，不能共用。 */
+static int alloc_bufs(dg_t *d, size_t cap)
+{
     int try;
 
     for (try = 0; try < 2; try++) {
@@ -448,7 +462,7 @@ bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config,
     }
     d->io = io;
     d->mx = oih_mutex_new();
-    if (!d->mx || !alloc_bufs(d)) {
+    if (!d->mx || !alloc_bufs(d, bufs_cap(gw, resv))) {
         dg_free(d);
         return dg_fail(gw, io, "out of memory", false);
     }

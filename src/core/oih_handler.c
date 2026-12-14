@@ -317,8 +317,9 @@ static void do_sub_session(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *i
     }
     OIH_LOGI(TAG, "创建新的子会话");
     sub = oih_yamux_create(io, &gw->cfg.mux);
-    /* 会话的两个线程与缓冲已经分配，其上的流各自再过闸门；承载它的连接上在途的数据留到会话结束 */
-    oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
+    /* 会话的两个线程与缓冲已经分配，其上的流各自再过闸门。子会话走在一条流上，没有自己的 TCP 连接：
+     * 收到的数据在承载流的接收缓冲里（扩缓冲时单独过 mem_ok），预留全部归还 */
+    oih_gw_mem_settle(gw, resv);
     if (!sub) {
         OIH_LOGW(TAG, "创建yamux会话失败");
         oih_stream_destroy(io);

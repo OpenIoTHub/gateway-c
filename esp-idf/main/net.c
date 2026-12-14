@@ -64,6 +64,18 @@ static void on_got_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
     xEventGroupSetBits(s_evt, BIT_GOT_IP);
 }
 
+/* ESP-IDF 不会自己生成链路本地地址，没有它 lwIP 也不按路由器通告做无状态自动配置：
+ * 网关就一直没有 IPv6，IPv6 的目标、datagram 和直连都用不了。每次链路连上都要重新生成。 */
+static void enable_ip6(void)
+{
+#if CONFIG_LWIP_IPV6
+    esp_err_t err = esp_netif_create_ip6_linklocal(s_netif);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "生成 IPv6 链路本地地址失败: %s", esp_err_to_name(err));
+    }
+#endif
+}
+
 static void on_lost_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -106,6 +118,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         esp_wifi_connect();
     } else if (id == WIFI_EVENT_STA_CONNECTED) {
         ESP_LOGI(TAG, "已关联到 AP");
+        enable_ip6();
     } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *e = (const wifi_event_sta_disconnected_t *)data;
         xEventGroupClearBits(s_evt, BIT_GOT_IP);
@@ -165,6 +178,15 @@ esp_err_t net_wifi_start(const char *ssid, const char *pass)
 
 #if CONFIG_OIH_APP_NET_OPENETH
 
+static void on_eth_connected(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    (void)id;
+    (void)data;
+    enable_ip6();
+}
+
 esp_err_t net_eth_start(void)
 {
     esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_ETH();
@@ -190,6 +212,7 @@ esp_err_t net_eth_start(void)
         ESP_ERROR_CHECK(esp_eth_driver_install(&eth_cfg, &eth));
     }
     ESP_ERROR_CHECK(esp_netif_attach(s_netif, esp_eth_new_netif_glue(eth)));
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ETHERNET_EVENT_CONNECTED, on_eth_connected, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, on_got_ip, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, on_lost_ip, NULL));
     ESP_ERROR_CHECK(esp_eth_start(eth));
@@ -403,6 +426,25 @@ static bool net_id_eq(const net_id_t *a, const net_id_t *b)
 {
     return a->ip == b->ip && a->mask == b->mask && a->gw == b->gw && a->dns0 == b->dns0 && a->dns1 == b->dns1 &&
            a->n_ip6 == b->n_ip6 && (a->n_ip6 <= 0 || memcmp(a->ip6, b->ip6, (size_t)a->n_ip6 * 16) == 0);
+}
+
+/* 只多出了 IPv6 地址（无状态自动配置在拿到 IPv4 之后几秒才生效）：现有连接不受影响 */
+static bool net_id_only_added_ip6(const net_id_t *old, const net_id_t *now)
+{
+    int i, j;
+
+    if (old->ip != now->ip || old->mask != now->mask || old->gw != now->gw || old->dns0 != now->dns0 ||
+        old->dns1 != now->dns1 || now->n_ip6 <= old->n_ip6) {
+        return false;
+    }
+    for (i = 0; i < old->n_ip6; i++) {
+        for (j = 0; j < now->n_ip6 && memcmp(old->ip6[i], now->ip6[j], 16) != 0; j++) {
+        }
+        if (j == now->n_ip6) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void ip_text(char *buf, size_t cap, uint32_t addr)
@@ -826,6 +868,12 @@ void net_maintain(void)
     if (!s_have_id) {
         s_id = id;
         s_have_id = true;
+        if (id.ip != 0) {
+            s_last_nonzero = id;
+        }
+    } else if (net_id_only_added_ip6(&s_id, &id)) {
+        ESP_LOGI(TAG, "新增 IPv6 地址（共 %d 个）", id.n_ip6);
+        s_id = id;
         if (id.ip != 0) {
             s_last_nonzero = id;
         }

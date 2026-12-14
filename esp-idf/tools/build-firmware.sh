@@ -92,6 +92,17 @@ fi
 
 echo "==> gateway-c-esp ${chip} ${OIH_FW_VERSION}（${defaults}）"
 mkdir -p "$build"
+# SDKCONFIG_DEFAULTS 只在生成 sdkconfig 时用一次：默认值改过就重新生成，否则一直按旧值构建
+if [[ -f "$build/sdkconfig" ]]; then
+  IFS=';' read -r -a defaults_files <<<"$defaults"
+  for f in "${defaults_files[@]}"; do
+    if [[ "$proj/$f" -nt "$build/sdkconfig" ]]; then
+      echo "    $f 比 $build/sdkconfig 新，重新生成 sdkconfig"
+      rm -f "$build/sdkconfig"
+      break
+    fi
+  done
+fi
 (
   cd "$proj"
   idf.py -B "$build" \

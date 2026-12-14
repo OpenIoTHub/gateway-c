@@ -49,6 +49,27 @@ done
 . "$HERE/idf-env.sh"
 mkdir -p "$WORK"
 
+# ESP-IDF v5.5.3 固定的 QEMU（esp_develop_9.2.2_20250817）在 esp32c3 上会丢中断：临界区里接走本该被
+# 阈值挡住的中断，或停在 WFI 里叫不醒，大流量时几秒就卡死。esp_develop_9.2.2_20260417 起修了。
+# 装了更新的版本（~/.espressif/tools/qemu-<架构>/<版本>/qemu/bin）就用最新的那个。
+case "$TARGET" in
+    esp32|esp32s2|esp32s3) QEMU_ARCH=xtensa ;;
+    *) QEMU_ARCH=riscv32 ;;
+esac
+if [ -z "${OIH_QEMU_BIN_DIR:-}" ]; then
+    OIH_QEMU_BIN_DIR=$(ls -d "$HOME/.espressif/tools/qemu-$QEMU_ARCH"/*/qemu/bin 2>/dev/null | sort | tail -n 1)
+fi
+if [ -n "$OIH_QEMU_BIN_DIR" ]; then
+    export PATH="$OIH_QEMU_BIN_DIR:$PATH"
+fi
+QEMU_VERSION=$("qemu-system-$QEMU_ARCH" --version 2>/dev/null | sed -n 's/.*(\(esp_develop_[^)]*\)).*/\1/p')
+echo "==> QEMU：${QEMU_VERSION:-没找到 qemu-system-$QEMU_ARCH}"
+if [ "$QEMU_ARCH" = riscv32 ] && [[ "${QEMU_VERSION:-}" < esp_develop_9.2.2_20260417 ]]; then
+    echo "警告：这个版本的 QEMU 在 esp32c3 上会丢中断，大流量用例会让固件卡死。" >&2
+    echo "      从 https://github.com/espressif/qemu/releases 装 esp_develop_9.2.2_20260417 或更新的版本，" >&2
+    echo "      解压到 ~/.espressif/tools/qemu-riscv32/<版本>/ 下（或用 OIH_QEMU_BIN_DIR 指定）。" >&2
+fi
+
 PIDS=()
 cleanup() {
     local pid
@@ -95,6 +116,17 @@ if [ -z "${OIH_QEMU_SKIP_BUILD:-}" ]; then
     esac
     # qemu 文件在最后，把蓝牙和外置 PSRAM 关掉
     DEFAULTS="$DEFAULTS;sdkconfig.defaults.qemu"
+    # SDKCONFIG_DEFAULTS 只在生成 sdkconfig 时用一次：默认值改过就重新生成，否则一直按旧值构建
+    if [ -f "$BUILD/sdkconfig" ]; then
+        IFS=';' read -r -a defaults_files <<<"$DEFAULTS"
+        for f in "${defaults_files[@]}"; do
+            if [ "$PROJ/$f" -nt "$BUILD/sdkconfig" ]; then
+                echo "    $f 比 $BUILD/sdkconfig 新，重新生成 sdkconfig"
+                rm -f "$BUILD/sdkconfig"
+                break
+            fi
+        done
+    fi
     (cd "$PROJ" && idf.py -B "$BUILD" -D IDF_TARGET="$TARGET" -D SDKCONFIG="$BUILD/sdkconfig" \
         -D "SDKCONFIG_DEFAULTS=$DEFAULTS" build) >"$WORK/build.log" 2>&1 ||
         { tail -n 40 "$WORK/build.log"; echo "固件构建失败，完整日志：$WORK/build.log" >&2; exit 1; }
@@ -104,6 +136,10 @@ if [ -z "${OIH_QEMU_REUSE_FLASH:-}" ]; then
 fi
 
 # ---- 2. 服务器 ----
+# 证书路径留空时 server-rs 走 ACME，在 127.0.0.1 上拿不到证书，TLS 登录就测不了。访问端不校验证书。
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=127.0.0.1 \
+    -keyout "$WORK/key.pem" -out "$WORK/cert.pem" >/dev/null 2>&1 ||
+    { echo "openssl 生成测试证书失败" >&2; exit 1; }
 cat >"$WORK/server.yaml" <<EOF
 server_uuid: 7c1d7a52-5b4c-4d7e-9f0a-3f6b1c2d3e4f
 my_public_ip_or_domian: 127.0.0.1
@@ -122,10 +158,10 @@ common:
   https_port: $((BASE + 4))
 security:
   login_key: $LOGIN_KEY
-  tls_Cert_file_path: ""
-  tls_key_file_path: ""
-  https_cert_file_path: ""
-  https_key_file_path: ""
+  tls_Cert_file_path: $WORK/cert.pem
+  tls_key_file_path: $WORK/key.pem
+  https_cert_file_path: $WORK/cert.pem
+  https_key_file_path: $WORK/key.pem
 redisconfig:
   enabled: false
   network: tcp
@@ -179,8 +215,11 @@ fi
 # ---- 6. 访问端用例 ----
 echo "==> 运行 oih-access"
 set +e
+# 用户态网络里宿主机是 10.0.2.2 / fec0::2，发过去的连接和报文落到宿主机的 127.0.0.1 / ::1。
+# 仿真的芯片都没有外置 PSRAM：每个会话最多 8 条流，片内内存只够一两条同时转发，并发用例按这个调小。
 OIH_TOKEN=$ACCESS_TOKEN OIH_GATEWAY_TOKEN=$GATEWAY_TOKEN OIH_LOGIN_KEY=$LOGIN_KEY \
-    OIH_TARGET_HOST=10.0.2.2 \
+    OIH_TARGET_HOST=10.0.2.2 OIH_TARGET_HOST6=fec0::2 \
+    OIH_CONCURRENT_STREAMS=${OIH_CONCURRENT_STREAMS:-2} \
     OIH_ECHO_TCP=$(echo_port tcp) OIH_ECHO_UDP=$(echo_port udp) \
     OIH_ECHO_BANNER=$(echo_port banner) OIH_ECHO_HTTP=$(echo_port http) \
     OIH_SERVER_HTTP=$((BASE + 3)) \
