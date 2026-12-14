@@ -13,6 +13,12 @@ input,button{width:100%;box-sizing:border-box;font-size:1em;padding:10px;margin:
 button{background:#07c160;color:#fff;border:0}button.d{background:#d33}
 button:disabled{opacity:.55}
 .bad{color:#d33}
+#fw-mask{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:24px}
+#fw-mask[hidden]{display:none}
+.fw-panel{background:#fff;color:#222;border-radius:12px;padding:22px 18px;max-width:340px;width:100%;text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.25)}
+#fw-mask-status{font-size:1.15em;font-weight:600;margin:12px 0}
+#fw-mask-bar{height:8px;background:#eee;border-radius:4px;overflow:hidden;margin:12px 0}
+#fw-mask-fill{height:100%;width:0;background:#07c160}
 </style>
 </head>
 <body>
@@ -29,6 +35,14 @@ button:disabled{opacity:.55}
 <h2 id="rst-title">Factory reset</h2>
 <p id="rst-help">Clears Wi-Fi, tokens and the gateway ID. After restart, set up the device again.</p>
 <button id="btn-rst" class="d" onclick="rst()">Factory reset</button>
+<div id="fw-mask" hidden>
+<div class="fw-panel">
+<b id="fw-mask-title">Firmware update</b>
+<div id="fw-mask-bar" hidden><div id="fw-mask-fill"></div></div>
+<p id="fw-mask-status"></p>
+<p class="bad" id="fw-mask-warn"></p>
+</div>
+</div>
 <p><a id="back" href="/">Back</a></p>
 <script>
 var BOOT = __BOOT_JSON__;
@@ -52,6 +66,8 @@ function apply() {
 var fwInfo = null;
 var fwBusy = false;
 var fwPhase = null;
+var fwHold = null;
+var fwRaw = "";
 function fwStatusText(o) {
   if (!o || o.phase === "check") return L("fwChecking");
   if (o.phase === "download") return OIH_WEB.fmt("fwDlPct", { n: o.pct != null ? o.pct : 0 });
@@ -61,25 +77,52 @@ function fwStatusText(o) {
   if (o.phase === "error") return OIH_WEB.tr(o.msg || "");
   return L("fwDownloading");
 }
+function maskStatus() {
+  if (fwHold === "dropped") return L("otaDropped");
+  if (fwHold === "uploading") return L("otaUploading");
+  if (fwHold === "raw") return OIH_WEB.tr(fwRaw || "");
+  return fwStatusText(fwPhase);
+}
+function paintMask() {
+  var mask = document.getElementById("fw-mask");
+  var bar = document.getElementById("fw-mask-bar");
+  var fill = document.getElementById("fw-mask-fill");
+  var pct = null;
+  if (!mask) return;
+  document.body.style.overflow = fwBusy ? "hidden" : "";
+  if (!fwBusy) { mask.hidden = true; return; }
+  mask.hidden = false;
+  document.getElementById("fw-mask-title").textContent = L("otaTitle");
+  document.getElementById("fw-mask-status").textContent = maskStatus();
+  document.getElementById("fw-mask-warn").textContent = L("fwWarn");
+  if (fwHold === "uploading" || fwHold === "raw") pct = 100;
+  else if (fwHold !== "dropped" && fwPhase && fwPhase.phase === "download") pct = fwPhase.pct != null ? fwPhase.pct : 0;
+  else if (fwHold !== "dropped" && fwPhase && (fwPhase.phase === "downloaded" || fwPhase.phase === "write" || fwPhase.phase === "done")) pct = 100;
+  if (!bar || !fill) return;
+  if (pct == null) bar.hidden = true;
+  else { bar.hidden = false; fill.style.width = Math.max(0, Math.min(100, pct)) + "%"; }
+}
 function renderNet() {
   var msg = document.getElementById("netmsg");
   var btn = document.getElementById("btn-net");
   var st = document.getElementById("netst");
   var up = document.getElementById("btn-up");
   var file = document.getElementById("f");
-  if (!msg || !btn) return;
+  if (!msg || !btn) { paintMask(); return; }
   if (up) up.disabled = !!fwBusy;
   if (file) file.disabled = !!fwBusy;
   if (fwBusy) {
     btn.style.display = "block";
     btn.disabled = true;
     btn.textContent = L("fwBtn");
-    if (st && fwPhase) st.textContent = fwStatusText(fwPhase);
+    if (st) st.textContent = maskStatus();
+    paintMask();
     return;
   }
   if (!fwInfo) {
     msg.textContent = L("fwChecking");
     btn.style.display = "none";
+    paintMask();
     return;
   }
   if (fwInfo.update) {
@@ -98,6 +141,7 @@ function renderNet() {
     btn.style.display = "none";
   }
   if (st && fwPhase && fwPhase.phase === "error") st.textContent = fwStatusText(fwPhase);
+  paintMask();
 }
 function checkFw() {
   if (fwBusy) return;
@@ -135,22 +179,17 @@ function readFwLines(resp, onLine) {
   return pump();
 }
 function fwUpdate() {
-  var btn = document.getElementById("btn-net");
-  var st = document.getElementById("netst");
   var latest = (fwInfo && fwInfo.latest) || "";
   if (fwBusy) return;
   if (!confirm(OIH_WEB.fmt("fwConfirm", { latest: latest }))) return;
   fwBusy = true;
+  fwHold = null;
   fwPhase = { phase: "check" };
-  btn.disabled = true;
-  document.getElementById("btn-up").disabled = true;
-  document.getElementById("f").disabled = true;
-  st.textContent = fwStatusText(fwPhase);
+  renderNet();
   fetch("/ota/fetch", { method: "POST", body: "1" }).then(function (r) {
     if (!r.ok) {
       return r.text().then(function (t) {
         fwPhase = { phase: "error", msg: t };
-        st.textContent = OIH_WEB.tr(t);
         fwBusy = false;
         renderNet();
       });
@@ -159,22 +198,41 @@ function fwUpdate() {
       var o;
       try { o = JSON.parse(line); } catch (e) { o = { phase: "error", msg: line }; }
       fwPhase = o;
-      st.textContent = fwStatusText(o);
-      if (o.phase === "error") { fwBusy = false; renderNet(); }
+      fwHold = null;
+      if (o.phase === "error") fwBusy = false;
+      renderNet();
     });
   }).catch(function () {
     if (fwPhase && fwPhase.phase === "done") return;
-    st.textContent = L("otaDropped");
+    fwHold = "dropped";
+    renderNet();
   });
 }
 function up() {
   var f = document.getElementById("f").files[0];
   var S = document.getElementById("st");
+  if (fwBusy) return;
   if (!f) { alert(L("otaPick")); return; }
-  S.textContent = L("otaUploading");
-  fetch("/ota", { method: "POST", body: f }).then(function (r) { return r.text(); })
-    .then(function (t) { S.textContent = OIH_WEB.tr(t); })
-    .catch(function () { S.textContent = L("otaDropped"); });
+  fwBusy = true;
+  fwHold = "uploading";
+  renderNet();
+  fetch("/ota", { method: "POST", body: f }).then(function (r) {
+    return r.text().then(function (t) { return { ok: r.ok, t: t }; });
+  }).then(function (x) {
+    if (x.ok) {
+      fwHold = "raw";
+      fwRaw = x.t;
+      renderNet();
+    } else {
+      fwBusy = false;
+      fwHold = null;
+      S.textContent = OIH_WEB.tr(x.t);
+      renderNet();
+    }
+  }).catch(function () {
+    fwHold = "dropped";
+    renderNet();
+  });
 }
 function rst() {
   if (!confirm(L("rstConfirm"))) return;

@@ -16,6 +16,12 @@ select,textarea,input,button{width:100%;box-sizing:border-box;font-size:1em;padd
 button{background:#07c160;color:#fff;border:0}button.d{background:#d33;width:auto;padding:4px 10px}
 button:disabled{opacity:.55}
 button.alt{background:#444}#wbox{display:none}
+#fw-mask{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:24px}
+#fw-mask[hidden]{display:none}
+.fw-panel{background:#fff;color:#222;border-radius:12px;padding:22px 18px;max-width:340px;width:100%;text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.25)}
+#fw-mask-status{font-size:1.15em;font-weight:600;margin:12px 0}
+#fw-mask-bar{height:8px;background:#eee;border-radius:4px;overflow:hidden;margin:12px 0}
+#fw-mask-fill{height:100%;width:0;background:#07c160}
 .bar select{width:auto}
 small{color:#888}
 </style>
@@ -48,6 +54,14 @@ small{color:#888}
 <button id="btn-forget" class="alt" onclick="forget()">Set up Wi-Fi again</button>
 <div id="nmsg"></div></div></div>
 <div class="card" id="info">Loading…</div>
+<div id="fw-mask" hidden>
+<div class="fw-panel">
+<b id="fw-mask-title">Firmware update</b>
+<div id="fw-mask-bar" hidden><div id="fw-mask-fill"></div></div>
+<p id="fw-mask-status"></p>
+<p class="bad" id="fw-mask-warn"></p>
+</div>
+</div>
 <p style="text-align:center"><a id="ota-link" href="/ota">Firmware update / factory reset</a>
 <button id="btn-reboot" class="d" onclick="reboot()">Restart</button></p>
 <script>
@@ -204,6 +218,7 @@ function reboot() {
 var fwInfo = null;
 var fwBusy = false;
 var fwPhase = null;
+var fwHold = null;
 function fwStatusText(o) {
   if (!o || o.phase === "check") return L("fwChecking");
   if (o.phase === "download") return F("fwDlPct", { n: o.pct != null ? o.pct : 0 });
@@ -213,26 +228,49 @@ function fwStatusText(o) {
   if (o.phase === "error") return OIH_WEB.tr(o.msg || "");
   return L("fwDownloading");
 }
+function maskStatus() {
+  if (fwHold === "dropped") return L("otaDropped");
+  return fwStatusText(fwPhase);
+}
+function paintMask() {
+  var mask = document.getElementById("fw-mask");
+  var bar = document.getElementById("fw-mask-bar");
+  var fill = document.getElementById("fw-mask-fill");
+  var pct = null;
+  if (!mask) return;
+  document.body.style.overflow = fwBusy ? "hidden" : "";
+  if (!fwBusy) { mask.hidden = true; return; }
+  mask.hidden = false;
+  document.getElementById("fw-mask-title").textContent = L("otaTitle");
+  document.getElementById("fw-mask-status").textContent = maskStatus();
+  document.getElementById("fw-mask-warn").textContent = L("fwWarn");
+  if (fwHold !== "dropped" && fwPhase && fwPhase.phase === "download") pct = fwPhase.pct != null ? fwPhase.pct : 0;
+  else if (fwHold !== "dropped" && fwPhase && (fwPhase.phase === "downloaded" || fwPhase.phase === "write" || fwPhase.phase === "done")) pct = 100;
+  if (!bar || !fill) return;
+  if (pct == null) bar.hidden = true;
+  else { bar.hidden = false; fill.style.width = Math.max(0, Math.min(100, pct)) + "%"; }
+}
 function renderFw() {
   var box = document.getElementById("fwbox");
   var btn = document.getElementById("btn-fw");
   var st = document.getElementById("fwst");
-  if (!box) return;
-  if (fwBusy) {
+  if (box && fwBusy) {
     box.style.display = "block";
     setText("fw-title", "fwTitle");
     setText("fw-warn", "fwWarn");
     if (btn) { btn.disabled = true; btn.textContent = L("fwBtn"); }
-    if (st && fwPhase) st.textContent = fwStatusText(fwPhase);
-    return;
+    if (st) st.textContent = maskStatus();
+  } else if (box && (!fwInfo || !fwInfo.update)) {
+    box.style.display = "none";
+  } else if (box) {
+    box.style.display = "block";
+    setText("fw-title", "fwTitle");
+    document.getElementById("fw-msg").textContent = F("fwAvail", fwInfo);
+    setText("fw-warn", "fwWarn");
+    if (btn) { btn.disabled = false; btn.textContent = L("fwBtn"); }
+    if (st && fwPhase && fwPhase.phase === "error") st.textContent = fwStatusText(fwPhase);
   }
-  if (!fwInfo || !fwInfo.update) { box.style.display = "none"; return; }
-  box.style.display = "block";
-  setText("fw-title", "fwTitle");
-  document.getElementById("fw-msg").textContent = F("fwAvail", fwInfo);
-  setText("fw-warn", "fwWarn");
-  if (btn) { btn.disabled = false; btn.textContent = L("fwBtn"); }
-  if (st && fwPhase && fwPhase.phase === "error") st.textContent = fwStatusText(fwPhase);
+  paintMask();
 }
 function checkFw() {
   if (fwBusy) return;
@@ -267,33 +305,34 @@ function readFwLines(resp, onLine) {
 }
 function fwUpdate() {
   var btn = document.getElementById("btn-fw");
-  var st = document.getElementById("fwst");
   var latest = (fwInfo && fwInfo.latest) || "";
   if (fwBusy) return;
   if (!confirm(F("fwConfirm", { latest: latest }))) return;
   fwBusy = true;
+  fwHold = null;
   fwPhase = { phase: "check" };
   if (btn) btn.disabled = true;
-  st.textContent = fwStatusText(fwPhase);
+  renderFw();
   fetch("/ota/fetch", { method: "POST", body: "1" }).then(function (r) {
     if (!r.ok) {
       return r.text().then(function (t) {
         fwPhase = { phase: "error", msg: t };
-        st.textContent = OIH_WEB.tr(t);
         fwBusy = false;
-        if (btn) btn.disabled = false;
+        renderFw();
       });
     }
     return readFwLines(r, function (line) {
       var o;
       try { o = JSON.parse(line); } catch (e) { o = { phase: "error", msg: line }; }
       fwPhase = o;
-      st.textContent = fwStatusText(o);
-      if (o.phase === "error") { fwBusy = false; if (btn) btn.disabled = false; }
+      fwHold = null;
+      if (o.phase === "error") fwBusy = false;
+      renderFw();
     });
   }).catch(function () {
     if (fwPhase && fwPhase.phase === "done") return;
-    st.textContent = L("otaDropped");
+    fwHold = "dropped";
+    renderFw();
   });
 }
 OIH_WEB.bind(document.getElementById("lang"), function () { sig = null; apply(); load(); });
