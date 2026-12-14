@@ -1986,6 +1986,7 @@ int main(void)
     CHECK(!oih_gateway_logged(gw));
     CHECK(oih_gateway_add_server(gw, "garbage", NULL) == OIH_GW_ERR_TOKEN);
     run_id[0] = '\0';
+    CHECK(oih_gateway_rx_age_ms(gw) == UINT64_MAX); /* 还没有在线会话 */
     CHECK(oih_gateway_add_server(gw, g_token, run_id) == OIH_OK);
     CHECK(strcmp(run_id, g_run_id) == 0);
     CHECK(oih_gateway_add_server(gw, g_token, NULL) == OIH_GW_ERR_EXISTS); /* 同 RunId 不重复添加 */
@@ -2025,6 +2026,7 @@ int main(void)
         }
         CHECK(oih_gateway_is_online(gw, g_run_id));
         CHECK(oih_gateway_any_online(gw));
+        CHECK(oih_gateway_rx_age_ms(gw) < 5000);
         gw->cfg.reconnect_min_ms = saved_min;
         gw->cfg.reconnect_max_ms = saved_max;
     }

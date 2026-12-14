@@ -927,6 +927,32 @@ bool oih_gateway_any_online(oih_gateway_t *gw)
     return online;
 }
 
+uint64_t oih_gateway_rx_age_ms(oih_gateway_t *gw)
+{
+    oih_server_t *it;
+    uint64_t worst = 0;
+    bool any = false;
+
+    if (!gw) {
+        return UINT64_MAX;
+    }
+    /* 会话还在这张表里就不会被释放。先拿网关锁，oih_yamux_rx_age_ms 再拿会话锁。 */
+    oih_mutex_lock(gw->mx);
+    for (it = gw->servers; it; it = it->next) {
+        uint64_t age;
+        if (it->removed || !it->online || !it->session) {
+            continue;
+        }
+        age = oih_yamux_rx_age_ms(it->session);
+        if (!any || age > worst) {
+            worst = age;
+            any = true;
+        }
+    }
+    oih_mutex_unlock(gw->mx);
+    return any ? worst : UINT64_MAX;
+}
+
 int oih_gateway_login_info(oih_gateway_t *gw, char *run_id, size_t run_id_cap, char *host, size_t host_cap)
 {
     oih_server_t *it;

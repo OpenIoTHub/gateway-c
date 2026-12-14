@@ -81,6 +81,8 @@ oih_yamux_stream_t *oih_yamux_open(oih_yamux_t *s);
 
 bool oih_yamux_is_closed(oih_yamux_t *s);
 uint32_t oih_yamux_num_streams(oih_yamux_t *s);
+/* 距上次收到对端任何一个帧的毫秒数。创建时从创建时刻算。可在任意线程调用。 */
+uint64_t oih_yamux_rx_age_ms(oih_yamux_t *s);
 
 /* 主动结束会话：尽力发送 GoAway 后断开底层连接（幂等，可在任意线程调用）。 */
 void oih_yamux_shutdown(oih_yamux_t *s);

@@ -28,8 +28,11 @@
 #include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lwip/dns.h"
+#include "lwip/ip_addr.h"
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
+#include "lwip/tcpip.h"
 
 #include "../bufpool.h"
 #include "pal_esp.h"
@@ -865,40 +868,123 @@ static void from_sockaddr(const struct sockaddr *sa, oih_addr_t *a)
 #endif
 }
 
-int oih_pal_resolve(const char *host, uint16_t port, int family, oih_addr_t *out, int max)
-{
-    struct addrinfo hints, *res = NULL, *ai;
-    char portstr[8];
-    int n = 0;
+/* 名字解析最多等这么久。lwIP 的 getaddrinfo 要等 DNS 重试跑完，路由器换地址、
+ * DNS 不再应答时，登录线程和工作连接会一直卡在里面，主会话拆不掉，也就不会重连。 */
+#define RESOLVE_TIMEOUT_MS 8000
 
-    if (!host || max <= 0) {
+typedef struct {
+    SemaphoreHandle_t sem;
+    char host[256];
+    ip_addr_t addr;
+    u8_t addrtype;
+    volatile int state; /* 0 进行中，1 成功，2 失败，3 调用方已放弃 */
+} resolve_job_t;
+
+static int addr_from_ip(const ip_addr_t *ip, uint16_t port, oih_addr_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->port = port;
+#if LWIP_IPV6
+    if (IP_IS_V6_VAL(*ip)) {
+        out->family = OIH_AF_INET6;
+        memcpy(out->ip, ip_2_ip6(ip)->addr, 16);
+        return 1;
+    }
+    if (!IP_IS_V4_VAL(*ip)) {
         return 0;
     }
-    memset(&hints, 0, sizeof(hints));
-#if LWIP_IPV6
-    hints.ai_family = family == OIH_AF_INET ? AF_INET : family == OIH_AF_INET6 ? AF_INET6 : AF_UNSPEC;
-#else
+#endif
+    out->family = OIH_AF_INET;
+    memcpy(out->ip, &ip_2_ip4(ip)->addr, 4);
+    return 1;
+}
+
+static void resolve_found(const char *name, const ip_addr_t *ip, void *arg)
+{
+    resolve_job_t *j = (resolve_job_t *)arg;
+    int prev;
+
+    (void)name;
+    if (ip) {
+        j->addr = *ip;
+    }
+    prev = __atomic_exchange_n(&j->state, ip ? 1 : 2, __ATOMIC_ACQ_REL);
+    if (prev == 3) {
+        /* 调用方已经不再等待，由这次回调释放 */
+        vSemaphoreDelete(j->sem);
+        free(j);
+        return;
+    }
+    xSemaphoreGive(j->sem);
+}
+
+static void resolve_start(void *arg)
+{
+    resolve_job_t *j = (resolve_job_t *)arg;
+    err_t err = dns_gethostbyname_addrtype(j->host, &j->addr, resolve_found, j, j->addrtype);
+
+    if (err == ERR_INPROGRESS) {
+        return; /* 应答或超时后走 resolve_found */
+    }
+    j->state = (err == ERR_OK) ? 1 : 2;
+    xSemaphoreGive(j->sem);
+}
+
+int oih_pal_resolve(const char *host, uint16_t port, int family, oih_addr_t *out, int max)
+{
+    resolve_job_t *j;
+    int waited;
+
+    if (!host || !host[0] || !out || max <= 0 || strlen(host) > 255) {
+        return 0;
+    }
+#if !LWIP_IPV6
     if (family == OIH_AF_INET6) {
         return 0;
     }
-    hints.ai_family = AF_INET;
 #endif
-    hints.ai_socktype = SOCK_STREAM;
-    snprintf(portstr, sizeof(portstr), "%u", (unsigned)port);
-    /* lwIP 的 getaddrinfo 在调用线程里阻塞到 DNS 应答或超时，且只返回一个地址 */
-    if (getaddrinfo(host, portstr, &hints, &res) != 0 || !res) {
+    j = (resolve_job_t *)calloc(1, sizeof(*j));
+    if (!j) {
         return 0;
     }
-    for (ai = res; ai && n < max; ai = ai->ai_next) {
-        if (ai->ai_family == AF_INET || ai->ai_family == AF_INET6) {
-            from_sockaddr(ai->ai_addr, &out[n]);
-            if (out[n].family != OIH_AF_UNSPEC) {
-                n++;
-            }
+    j->sem = xSemaphoreCreateBinary();
+    if (!j->sem) {
+        free(j);
+        return 0;
+    }
+    snprintf(j->host, sizeof(j->host), "%s", host);
+#if LWIP_IPV4 && LWIP_IPV6
+    if (family == OIH_AF_INET) {
+        j->addrtype = LWIP_DNS_ADDRTYPE_IPV4;
+    } else if (family == OIH_AF_INET6) {
+        j->addrtype = LWIP_DNS_ADDRTYPE_IPV6;
+    } else {
+        j->addrtype = LWIP_DNS_ADDRTYPE_IPV4_IPV6; /* 先 IPv4，没有再试 IPv6 */
+    }
+#else
+    j->addrtype = LWIP_DNS_ADDRTYPE_DEFAULT;
+    (void)family;
+#endif
+    if (tcpip_callback_wait(resolve_start, j) != ERR_OK) {
+        vSemaphoreDelete(j->sem);
+        free(j);
+        return 0;
+    }
+    waited = xSemaphoreTake(j->sem, pdMS_TO_TICKS(RESOLVE_TIMEOUT_MS)) == pdTRUE;
+    if (!waited) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&j->state, &expected, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return 0; /* 回调稍后释放 j */
+        }
+        /* 回调刚写完结果，信号量也已经或即将给出 */
+        if (xSemaphoreTake(j->sem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            return 0; /* 不能释放：回调还要交卷。漏一块，避免双重释放 */
         }
     }
-    freeaddrinfo(res);
-    return n;
+    waited = (j->state == 1) && addr_from_ip(&j->addr, port, out);
+    vSemaphoreDelete(j->sem);
+    free(j);
+    return waited ? 1 : 0;
 }
 
 /* ---------------- 套接字名额 ----------------

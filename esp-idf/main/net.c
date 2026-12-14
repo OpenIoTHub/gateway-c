@@ -12,9 +12,11 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "esp_netif_net_stack.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "lwip/def.h"
 #include "lwip/dns.h"
 #include "lwip/etharp.h"
 #include "lwip/ip4_addr.h"
@@ -101,6 +103,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     (void)base;
     if (id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
+    } else if (id == WIFI_EVENT_STA_CONNECTED) {
+        ESP_LOGI(TAG, "已关联到 AP");
     } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *e = (const wifi_event_sta_disconnected_t *)data;
         xEventGroupClearBits(s_evt, BIT_GOT_IP);
@@ -343,10 +347,12 @@ char *net_wifi_scan_json(int max_ap, int keep_link)
  * 对端已经看不到这个网关，本机却要等保活把会话判死再重连。换的是路由器的 LAN 地址、
  * DHCP 给本机的地址，或 DNS 时，租约没到期的话协议栈会一直拿着旧网关。
  * 下面几件事合在一起覆盖这些情况，以及“连着但没有地址”“关联断了却不再重试”：
- *   - 本机地址 / 掩码 / 网关 / DNS 变了：清 DNS 缓存，立刻拆会话重连；
+ *   - 本机 IPv4 / 掩码 / 网关 / DNS / 全球 IPv6 变了：清 DNS 缓存，立刻拆会话重连；
+ *   - 主连接还标记着在线，但超过一分钟没有收到服务器的任何帧：TCP 已经是黑洞，拆掉重连；
  *   - 已关联但一直没有 IPv4，或默认网关不再应答 ARP：重新 DHCP，下一次改重连 Wi-Fi；
  *   - 局域网还在、到服务器却一直连不上：多半是出口 NAT 或协议栈卡住，重连一次 Wi-Fi；
- *   - 根本没关联上：断开事件里已经会重连，这里再每隔一会儿补一次，避免事件丢了就再也不试。
+ *   - 根本没关联上：断开事件里已经会重连；仍连不上就先断开再连，多次失败则重启 Wi-Fi；
+ *   - 局域网连续十几分钟恢复不了：重启。服务器本身宕机时不重启。
  */
 
 #define NET_NOADDR_MS       20000u  /* 已关联，但这么久还没有 IPv4 */
@@ -356,6 +362,9 @@ char *net_wifi_scan_json(int max_ap, int keep_link)
 #define NET_RECYCLE_MIN_MS  45000u
 #define NET_RECYCLE_MAX_MS  600000u
 #define NET_ARP_PAUSE_MS    60000u /* 局域网正常时，不要连着清 ARP */
+#define NET_RX_STALE_MS     60000u /* 在线标记还在，但这么久没收到服务器的帧 */
+#define NET_REBOOT_MS       (15u * 60u * 1000u)
+#define NET_IP6_MAX         4
 
 typedef struct {
     uint32_t ip;
@@ -363,6 +372,8 @@ typedef struct {
     uint32_t gw;
     uint32_t dns0;
     uint32_t dns1;
+    uint8_t ip6[NET_IP6_MAX][16];
+    int n_ip6;
 } net_id_t;
 
 static net_id_t s_id;
@@ -375,10 +386,13 @@ static uint64_t s_next_recycle_at;
 static uint32_t s_recycle_gap_ms = NET_RECYCLE_MIN_MS;
 static int s_recycle_phase; /* 偶数先 DHCP，奇数再重连链路 */
 static bool s_wan_recycled; /* 局域网正常时，整次离线只重连一次 Wi-Fi */
+static int s_link_nudges;
+static uint64_t s_lan_bad_since;
 
 static bool net_id_eq(const net_id_t *a, const net_id_t *b)
 {
-    return a->ip == b->ip && a->mask == b->mask && a->gw == b->gw && a->dns0 == b->dns0 && a->dns1 == b->dns1;
+    return a->ip == b->ip && a->mask == b->mask && a->gw == b->gw && a->dns0 == b->dns0 && a->dns1 == b->dns1 &&
+           a->n_ip6 == b->n_ip6 && (a->n_ip6 <= 0 || memcmp(a->ip6, b->ip6, (size_t)a->n_ip6 * 16) == 0);
 }
 
 static void ip_text(char *buf, size_t cap, uint32_t addr)
@@ -390,6 +404,8 @@ static void ip_text(char *buf, size_t cap, uint32_t addr)
     }
     snprintf(buf, cap, IPSTR, IP2STR(&ip));
 }
+
+static void read_ip6(net_id_t *id);
 
 static void read_id(net_id_t *id)
 {
@@ -412,6 +428,7 @@ static void read_id(net_id_t *id)
     if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_BACKUP, &dns) == ESP_OK && dns.ip.type == ESP_IPADDR_TYPE_V4) {
         id->dns1 = dns.ip.u_addr.ip4.addr;
     }
+    read_ip6(id);
 }
 
 static void log_id_change(const net_id_t *from, const net_id_t *to)
@@ -426,8 +443,55 @@ static void log_id_change(const net_id_t *from, const net_id_t *to)
     ip_text(f, sizeof(f), to->gw);
     ip_text(g, sizeof(g), to->dns0);
     ip_text(h, sizeof(h), to->dns1);
-    ESP_LOGW(TAG, "网络变了：%s 网关 %s DNS %s,%s → %s 网关 %s DNS %s,%s，重新连接服务器", a, b, c, d, e, f, g,
-             h);
+    ESP_LOGW(TAG, "网络变了：%s 网关 %s DNS %s,%s → %s 网关 %s DNS %s,%s，IPv6 %d→%d，重新连接服务器", a, b, c, d,
+             e, f, g, h, from->n_ip6, to->n_ip6);
+}
+
+static bool ip6_linklocal(const esp_ip6_addr_t *a)
+{
+    /* addr[0] 是网络字节序。fe80::/10。 */
+    return (lwip_ntohl(a->addr[0]) & 0xffc00000u) == 0xfe800000u;
+}
+
+static void read_ip6(net_id_t *id)
+{
+    esp_ip6_addr_t all[8];
+    int n, i, j;
+
+    n = esp_netif_get_all_ip6(s_netif, all);
+    if (n < 0) {
+        n = 0;
+    }
+    if (n > 8) {
+        n = 8;
+    }
+    for (i = 0; i < n && id->n_ip6 < NET_IP6_MAX; i++) {
+        uint8_t raw[16];
+        if (ip6_linklocal(&all[i])) {
+            continue;
+        }
+        memcpy(raw, all[i].addr, 16);
+        for (j = 0; j < 16; j++) {
+            if (raw[j]) {
+                break;
+            }
+        }
+        if (j == 16) {
+            continue; /* :: */
+        }
+        memcpy(id->ip6[id->n_ip6], raw, 16);
+        id->n_ip6++;
+    }
+    for (i = 1; i < id->n_ip6; i++) {
+        uint8_t key[16];
+        memcpy(key, id->ip6[i], 16);
+        j = i;
+        while (j > 0 && memcmp(id->ip6[j - 1], key, 16) > 0) {
+            memcpy(id->ip6[j], id->ip6[j - 1], 16);
+            j--;
+        }
+        memcpy(id->ip6[j], key, 16);
+    }
 }
 
 static void clear_dns_cb(void *arg)
@@ -555,7 +619,20 @@ static void recycle_link(void)
 static void nudge_link(void)
 {
 #if CONFIG_OIH_APP_NET_WIFI
-    esp_err_t err = esp_wifi_connect();
+    esp_err_t err;
+
+    s_link_nudges++;
+    if (s_link_nudges >= 4) {
+        /* 一直处于“正在连接”时，再调用 connect 只会返回 ESP_ERR_WIFI_CONN，事件也不再来。 */
+        ESP_LOGW(TAG, "Wi-Fi 多次连不上，重新启动无线");
+        s_link_nudges = 0;
+        esp_wifi_stop();
+        esp_wifi_start(); /* STA_START 里会再 connect */
+        return;
+    }
+    esp_wifi_disconnect();
+    oih_pal_sleep_ms(200);
+    err = esp_wifi_connect();
     if (err == ESP_OK) {
         ESP_LOGW(TAG, "Wi-Fi 还没连上，重新连接");
     } else if (err != ESP_ERR_WIFI_CONN) {
@@ -630,10 +707,23 @@ static void do_recycle(uint64_t now, bool lan_bad, const char *why)
     arm_recycle(now);
 }
 
+static void note_lan_bad(uint64_t now)
+{
+    if (s_lan_bad_since == 0) {
+        s_lan_bad_since = now;
+        return;
+    }
+    if (s_last_nonzero.ip != 0 && now - s_lan_bad_since >= NET_REBOOT_MS) {
+        ESP_LOGE(TAG, "局域网持续 %u 分钟恢复不了，重启", (unsigned)(NET_REBOOT_MS / 60000u));
+        esp_restart();
+    }
+}
+
 static void watch_link(uint64_t now)
 {
     if (associated()) {
         s_link_down_since = 0;
+        s_link_nudges = 0;
         return;
     }
     if (s_link_down_since == 0) {
@@ -656,6 +746,9 @@ void net_maintain(void)
     if (!s_netif) {
         return;
     }
+    if (!s_have_id) {
+        ESP_LOGI(TAG, "网络监视已开：地址或 IPv6 变化、60 秒无数据会重连；局域网持续不可用 15 分钟会重启");
+    }
     now = oih_pal_now_ms();
     read_id(&id);
     if (!s_have_id) {
@@ -677,6 +770,9 @@ void net_maintain(void)
 
     watch_link(now);
     if (!associated()) {
+        if (s_link_down_since != 0 && now - s_link_down_since >= NET_NOADDR_MS) {
+            note_lan_bad(now);
+        }
         return;
     }
     if (id.ip == 0) {
@@ -684,6 +780,7 @@ void net_maintain(void)
             s_noaddr_since = now;
         }
         if (now - s_noaddr_since >= NET_NOADDR_MS) {
+            note_lan_bad(now);
             do_recycle(now, true, "已连上路由器但没有 IP");
         }
         return;
@@ -692,11 +789,22 @@ void net_maintain(void)
 
     gw = app_gateway();
     if (!gw || !oih_gateway_logged(gw)) {
+        s_lan_bad_since = 0;
         return;
     }
     if (oih_gateway_any_online(gw)) {
-        reset_when_online();
-        return;
+        uint64_t age = oih_gateway_rx_age_ms(gw);
+        if (age < NET_RX_STALE_MS) {
+            s_lan_bad_since = 0;
+            reset_when_online();
+            return;
+        }
+        /* 外网地址变了之后，本机 IPv4 往往不变，旧 TCP 仍被当成在线。
+         * 保活线程若卡在写上，就靠这里从主任务把会话拆掉。 */
+        if (s_offline_since == 0) {
+            ESP_LOGW(TAG, "主连接 %u 秒没有收到服务器的数据，重新连接", (unsigned)(age / 1000u));
+        }
+        oih_gateway_reconnect(gw);
     }
     if (s_offline_since == 0) {
         s_offline_since = now;
@@ -709,6 +817,7 @@ void net_maintain(void)
         return;
     }
     if (id.gw != 0 && gateway_reachable(id.gw)) {
+        s_lan_bad_since = 0;
         if (!s_wan_recycled && now - s_offline_since >= NET_WAN_STUCK_MS) {
             do_recycle(now, false, "到服务器一直连不上");
         } else {
@@ -718,5 +827,6 @@ void net_maintain(void)
         }
         return;
     }
+    note_lan_bad(now);
     do_recycle(now, true, id.gw == 0 ? "没有默认网关" : "路由器不可达");
 }

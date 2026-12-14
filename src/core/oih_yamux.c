@@ -1315,6 +1315,20 @@ oih_yamux_stream_t *oih_yamux_open(oih_yamux_t *s)
     return st;
 }
 
+uint64_t oih_yamux_rx_age_ms(oih_yamux_t *s)
+{
+    uint64_t last, now;
+
+    if (!s) {
+        return UINT64_MAX;
+    }
+    oih_mutex_lock(s->mx);
+    last = s->last_rx;
+    oih_mutex_unlock(s->mx);
+    now = oih_pal_now_ms();
+    return now > last ? now - last : 0;
+}
+
 bool oih_yamux_is_closed(oih_yamux_t *s)
 {
     bool c;

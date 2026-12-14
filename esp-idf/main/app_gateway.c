@@ -365,6 +365,9 @@ int app_gateway_start(void)
      * 栈要先定下来：没有外置内存时，缓冲放大多少要按栈占掉的片内开销来算。 */
     oih_gateway_config_init(&cfg);
     cfg.version = OIH_GATEWAY_VERSION;
+    /* 服务器大约 30 秒探一次活。这里更短，路由器换了外网地址、TCP 还显示连着的时候更快拆掉。 */
+    cfg.mux.keepalive_ms = 15000;
+    cfg.mux.ping_timeout_ms = 8000;
     cfg.handler_stack = CONFIG_OIH_HANDLER_STACK;
     /* newlib 的 snprintf 在这个调用链上要两千多字节栈。5120 在 mDNS 查询里会打穿栈保护。
      * 有外置内存时把处理线程栈抬到 8 KB。芯片允许时这块栈在 PSRAM，不占片内。 */

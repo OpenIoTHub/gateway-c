@@ -168,6 +168,9 @@ bool oih_gateway_logged(oih_gateway_t *gw);
 bool oih_gateway_is_online(oih_gateway_t *gw, const char *run_id);
 /* 任一未删除的服务器主会话当前是否在线。 */
 bool oih_gateway_any_online(oih_gateway_t *gw);
+/* 在线主会话里，最久没有收到服务器帧的那一条，距上次收到的毫秒数。
+ * 没有在线会话时为 UINT64_MAX。可在任意线程调用。 */
+uint64_t oih_gateway_rx_age_ms(oih_gateway_t *gw);
 /* 第一个会话的 RunId 与服务器地址。0 成功。 */
 int oih_gateway_login_info(oih_gateway_t *gw, char *run_id, size_t run_id_cap, char *host, size_t host_cap);
 
