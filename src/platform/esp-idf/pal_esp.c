@@ -24,6 +24,7 @@
 #include "esp_memory_utils.h"
 #include "esp_ota_ops.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -258,6 +259,19 @@ int oih_esp_call_internal(int (*fn)(void *), void *arg)
         xSemaphoreGive(s_internal_busy);
         return rc;
     }
+}
+
+static int restart_job(void *p)
+{
+    (void)p;
+    esp_restart();
+    return 0;
+}
+
+void oih_esp_restart(void)
+{
+    oih_esp_call_internal(restart_job, NULL);
+    esp_restart();
 }
 
 /* esp_ota_get_running_partition 第一次会 spi_flash_cache2phys()，进而冻结缓存。

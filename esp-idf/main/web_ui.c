@@ -566,7 +566,7 @@ static esp_err_t ota_post(httpd_req_t *req)
     ESP_LOGI(TAG, "升级完成，重启");
     send_text(req, "200 OK", "升级成功，设备正在重启…");
     vTaskDelay(pdMS_TO_TICKS(1500));
-    esp_restart();
+    oih_esp_restart();
     return ESP_OK;
 }
 
@@ -607,7 +607,11 @@ static esp_err_t ota_fetch_post(httpd_req_t *req)
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     while (!final) {
-        if (fw_update_next(line, sizeof(line), &final, &step) != ESP_OK) {
+        rc = fw_update_next(line, sizeof(line), 5000, &final, &step);
+        if (rc == ESP_ERR_TIMEOUT) {
+            /* 下载慢时进度行要隔好几分钟：空行让浏览器和中间的代理知道连接还活着，页面会跳过空行 */
+            snprintf(line, sizeof(line), "\n");
+        } else if (rc != ESP_OK) {
             break;
         }
         if (send_ok && httpd_resp_send_chunk(req, line, strlen(line)) != ESP_OK) {
@@ -620,7 +624,7 @@ static esp_err_t ota_fetch_post(httpd_req_t *req)
     rc = fw_update_join();
     if (rc == ESP_OK) {
         vTaskDelay(pdMS_TO_TICKS(1500));
-        esp_restart();
+        oih_esp_restart();
     }
     return ESP_OK;
 }
@@ -638,7 +642,7 @@ static esp_err_t factory_reset_post(httpd_req_t *req)
     }
     send_text(req, "200 OK", "已恢复出厂，设备正在重启…");
     vTaskDelay(pdMS_TO_TICKS(1000));
-    esp_restart();
+    oih_esp_restart();
     return ESP_OK;
 }
 
@@ -653,7 +657,7 @@ static esp_err_t reboot_post(httpd_req_t *req)
     ESP_LOGI(TAG, "经网页重启");
     send_text(req, "200 OK", "设备正在重启…");
     vTaskDelay(pdMS_TO_TICKS(1000));
-    esp_restart();
+    oih_esp_restart();
     return ESP_OK;
 }
 
@@ -708,7 +712,7 @@ static esp_err_t wifi_post(httpd_req_t *req)
     ESP_LOGI(TAG, "经管理页更新 Wi-Fi，即将重启");
     send_text(req, "200 OK", "已保存，设备正在重启…");
     vTaskDelay(pdMS_TO_TICKS(1500));
-    esp_restart();
+    oih_esp_restart();
     return ESP_OK;
 }
 
@@ -728,7 +732,7 @@ static esp_err_t reprovision_post(httpd_req_t *req)
     prov_boot_request_user();
     send_text(req, "200 OK", msg);
     vTaskDelay(pdMS_TO_TICKS(1000));
-    esp_restart();
+    oih_esp_restart();
     return ESP_OK;
 }
 

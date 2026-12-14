@@ -24,6 +24,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "freertos/idf_additions.h"
 
 #include "pal_esp.h"
@@ -33,6 +34,12 @@ static const char *TAG = "fw";
 #define INDEX_MAX (16 * 1024)
 #define READ_CHUNK 2048
 #define QUERY_CACHE_US (60LL * 1000000LL)
+/* 信号差的 Wi-Fi 上 TCP 会因为重传退避停几十秒，先在同一条连接上等。停太久或断开才重新连接，
+ * 用 Range 从已写入处续传；发布站（Cloudflare Pages）不认 Range，重连等于从头再下一遍，所以宁可多等。
+ * 连着这么多次连接都没带来新数据才算失败。 */
+#define HTTP_TIMEOUT_MS 15000
+#define STALL_MS 60000
+#define RESUME_MAX 8
 
 static int s_busy;
 static int s_cache_ok;
@@ -111,13 +118,16 @@ static void https_close(esp_http_client_handle_t client)
     esp_http_client_cleanup(client);
 }
 
-static esp_err_t https_open(const char *url, esp_http_client_handle_t *out, int64_t *content_len)
+/* from > 0 时请求 Range: bytes=from-。*status 是 200 或（续传时）206；服务器不认 Range 时是 200，正文从头开始。 */
+static esp_err_t https_open(const char *url, size_t from, esp_http_client_handle_t *out, int64_t *content_len,
+                            int *status_out)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
     char ua[72];
+    char range[32];
     esp_http_client_config_t cfg = {
         .url = url,
-        .timeout_ms = 20000,
+        .timeout_ms = HTTP_TIMEOUT_MS,
         .buffer_size = 1024,
         .buffer_size_tx = 512,
         .disable_auto_redirect = true,
@@ -134,6 +144,10 @@ static esp_err_t https_open(const char *url, esp_http_client_handle_t *out, int6
         return ESP_ERR_NO_MEM;
     }
     esp_http_client_set_header(client, "Cache-Control", "no-cache");
+    if (from > 0) {
+        snprintf(range, sizeof(range), "bytes=%u-", (unsigned)from);
+        esp_http_client_set_header(client, "Range", range);
+    }
     if (esp_http_client_open(client, 0) != ESP_OK) {
         ESP_LOGW(TAG, "连接失败：%s", url);
         https_close(client);
@@ -141,13 +155,16 @@ static esp_err_t https_open(const char *url, esp_http_client_handle_t *out, int6
     }
     hdr = esp_http_client_fetch_headers(client);
     status = esp_http_client_get_status_code(client);
-    if (hdr < 0 || status != 200) {
+    if (hdr < 0 || (status != 200 && !(from > 0 && status == 206))) {
         ESP_LOGW(TAG, "HTTP %d（%s）", status, url);
         https_close(client);
         return ESP_FAIL;
     }
     *out = client;
     *content_len = esp_http_client_get_content_length(client);
+    if (status_out) {
+        *status_out = status;
+    }
     return ESP_OK;
 }
 
@@ -229,15 +246,38 @@ static int app_url(const char *index_url, const char *rel, char *out, size_t cap
     return 0;
 }
 
-static esp_err_t load_offer(oih_fw_offer_t *offer, char *err, size_t errcap)
+/* 清单超过 INDEX_MAX 返回 ESP_ERR_INVALID_SIZE。 */
+static esp_err_t fetch_index(const char *index_url, char **body)
+{
+    esp_http_client_handle_t client = NULL;
+    int64_t clen = -1;
+    esp_err_t rc;
+
+    *body = NULL;
+    rc = https_open(index_url, 0, &client, &clen, NULL);
+    if (rc != ESP_OK) {
+        return rc;
+    }
+    if (clen > INDEX_MAX) {
+        https_close(client);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    rc = https_read_body(client, body, INDEX_MAX);
+    https_close(client);
+    if (rc == ESP_OK && !*body) {
+        rc = ESP_FAIL;
+    }
+    return rc;
+}
+
+/* 页面查询只试一次（期间 httpd 在等）；真要升级时多试几次，免得一次卡住的请求就让升级失败。 */
+static esp_err_t load_offer(oih_fw_offer_t *offer, char *err, size_t errcap, int tries)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
     const char *index_url = CONFIG_OIH_APP_FW_INDEX_URL;
-    esp_http_client_handle_t client = NULL;
-    int64_t clen = -1;
     char *body = NULL;
     int parsed;
-    esp_err_t rc;
+    esp_err_t rc = ESP_FAIL;
 
     memset(offer, 0, sizeof(*offer));
     if (!index_url_ok(index_url)) {
@@ -246,22 +286,21 @@ static esp_err_t load_offer(oih_fw_offer_t *offer, char *err, size_t errcap)
         return ESP_FAIL;
     }
     ESP_LOGI(TAG, "检查更新 %s（本机 %s）", index_url, desc->version);
-    rc = https_open(index_url, &client, &clen);
+    for (int i = 0; i < tries; i++) {
+        if (i > 0) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
+        rc = fetch_index(index_url, &body);
+        if (rc == ESP_OK || rc == ESP_ERR_NO_MEM || rc == ESP_ERR_INVALID_SIZE) {
+            break;
+        }
+    }
     if (rc != ESP_OK) {
-        set_msg(err, errcap, "暂时无法检查更新");
-        return rc;
-    }
-    if (clen > INDEX_MAX) {
-        https_close(client);
-        set_msg(err, errcap, "固件清单无效");
-        return ESP_FAIL;
-    }
-    rc = https_read_body(client, &body, INDEX_MAX);
-    https_close(client);
-    if (rc != ESP_OK || !body) {
-        free(body);
-        set_msg(err, errcap, rc == ESP_ERR_NO_MEM ? "内存不足，无法下载固件" : "暂时无法检查更新");
-        return rc == ESP_OK ? ESP_FAIL : rc;
+        set_msg(err, errcap,
+                rc == ESP_ERR_NO_MEM         ? "内存不足，无法下载固件"
+                : rc == ESP_ERR_INVALID_SIZE ? "固件清单无效"
+                                             : "暂时无法检查更新");
+        return rc == ESP_ERR_INVALID_SIZE ? ESP_FAIL : rc;
     }
     parsed = oih_fw_index_offer(body, CONFIG_IDF_TARGET, desc->version, offer);
     free(body);
@@ -284,7 +323,7 @@ static esp_err_t do_query(char *out, size_t cap)
     esp_err_t rc;
 
     err[0] = '\0';
-    rc = load_offer(&offer, err, sizeof(err));
+    rc = load_offer(&offer, err, sizeof(err), 1);
     if (rc != ESP_OK) {
         offer_json(desc->version, NULL, err[0] ? err : "暂时无法检查更新", out, cap);
         return ESP_OK;
@@ -431,15 +470,26 @@ static void note_download(size_t got, size_t expect)
     publish_phase("download", pct, NULL, 0, ESP_OK);
 }
 
-static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partition_t *part, size_t expect, char *msg,
-                              size_t cap)
+static void stream_fail(esp_ota_handle_t handle, char *buf, char *msg, size_t cap, const char *text, esp_err_t err)
+{
+    ota_call_abort(handle);
+    free(buf);
+    set_msg(msg, cap, text);
+    publish_phase("error", -1, msg, 1, err);
+}
+
+static esp_err_t stream_image(const char *url, const esp_partition_t *part, size_t expect, char *msg, size_t cap)
 {
     esp_ota_handle_t handle = 0;
+    esp_http_client_handle_t client = NULL;
     esp_err_t err;
     char *buf;
     size_t got = 0;
     size_t mark = 0;
-    int again = 0;
+    size_t opened_at = 0; /* 这次连接开始时已写入的字节 */
+    size_t skip = 0;      /* 服务器不认 Range、从头发来时要丢掉的字节 */
+    int fails = 0;        /* 连着几次连接没带来新数据 */
+    int64_t last_rx = 0;
 
     /* ≤ SPIRAM_MALLOC_ALWAYSINTERNAL：写 Flash 关缓存时驱动会读这块缓冲。 */
     buf = (char *)heap_caps_malloc(READ_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -457,35 +507,74 @@ static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partiti
         return err;
     }
     while (got < expect) {
-        int want = (int)(expect - got);
+        int want;
         int n;
+        int64_t now;
+
+        if (!client) {
+            int64_t clen = -1;
+            int status = 0;
+            esp_err_t rc;
+
+            if (fails > RESUME_MAX) {
+                ESP_LOGW(TAG, "下载中断，已写入 %u / %u", (unsigned)got, (unsigned)expect);
+                stream_fail(handle, buf, msg, cap, "升级失败：下载中断", ESP_FAIL);
+                return ESP_FAIL;
+            }
+            if (fails > 0) {
+                vTaskDelay(pdMS_TO_TICKS(2000 * (fails < 5 ? fails : 5)));
+                ESP_LOGW(TAG, "从 %u / %u 字节处续传（第 %d 次重连）", (unsigned)got, (unsigned)expect, fails);
+            }
+            rc = https_open(url, got, &client, &clen, &status);
+            if (rc == ESP_ERR_NO_MEM) {
+                stream_fail(handle, buf, msg, cap, "内存不足，无法下载固件", rc);
+                return rc;
+            }
+            if (rc != ESP_OK) {
+                fails++;
+                continue;
+            }
+            skip = (got > 0 && status == 200) ? got : 0;
+            if (skip > 0) {
+                ESP_LOGW(TAG, "服务器不支持续传，从头下载并跳过已写入的 %u 字节", (unsigned)skip);
+            }
+            if (clen >= 0 && (uint64_t)clen != (uint64_t)(expect - got + skip)) {
+                https_close(client);
+                ESP_LOGW(TAG, "Content-Length %ld 与清单 %u 不一致（从 %u 起）", (long)clen, (unsigned)expect,
+                         (unsigned)got);
+                stream_fail(handle, buf, msg, cap, "下载的固件与清单不一致", ESP_FAIL);
+                return ESP_FAIL;
+            }
+            opened_at = got;
+            last_rx = esp_timer_get_time();
+        }
+        want = (int)(skip > 0 ? skip : expect - got);
         if (want > READ_CHUNK) {
             want = READ_CHUNK;
         }
         n = esp_http_client_read(client, buf, want);
-        if (n == -ESP_ERR_HTTP_EAGAIN) {
-            if (++again > 3) {
-                n = -1;
-            } else {
-                continue;
-            }
+        now = esp_timer_get_time();
+        if (n == -ESP_ERR_HTTP_EAGAIN && now - last_rx < STALL_MS * 1000LL) {
+            continue;
         }
-        again = 0;
         if (n <= 0) {
-            ota_call_abort(handle);
-            free(buf);
-            ESP_LOGW(TAG, "下载中断，已写入 %u / %u", (unsigned)got, (unsigned)expect);
-            set_msg(msg, cap, "升级失败：下载中断");
-            publish_phase("error", -1, msg, 1, ESP_FAIL);
-            return ESP_FAIL;
+            ESP_LOGW(TAG, "下载%s，已写入 %u / %u", n == 0 ? "连接被关闭" : "停住或出错", (unsigned)got,
+                     (unsigned)expect);
+            https_close(client);
+            client = NULL;
+            fails = got > opened_at ? 1 : fails + 1;
+            continue;
+        }
+        last_rx = now;
+        if (skip > 0) {
+            skip -= (size_t)n;
+            continue;
         }
         err = ota_call_write(handle, buf, (size_t)n);
         if (err != ESP_OK) {
-            ota_call_abort(handle);
-            free(buf);
+            https_close(client);
             ESP_LOGE(TAG, "ota_write：%s", esp_err_to_name(err));
-            set_msg(msg, cap, "升级失败：不是本芯片的固件，或写入 Flash 出错");
-            publish_phase("error", -1, msg, 1, err);
+            stream_fail(handle, buf, msg, cap, "升级失败：不是本芯片的固件，或写入 Flash 出错", err);
             return err;
         }
         got += (size_t)n;
@@ -495,6 +584,7 @@ static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partiti
         }
         note_download(got, expect);
     }
+    https_close(client);
     free(buf);
     publish_phase("downloaded", -1, NULL, 0, ESP_OK);
     publish_phase("write", -1, NULL, 0, ESP_OK);
@@ -523,14 +613,14 @@ static esp_err_t do_apply(char *msg, size_t cap)
     oih_fw_offer_t offer;
     char err[64];
     char url[192];
-    esp_http_client_handle_t client = NULL;
-    int64_t clen = -1;
+    wifi_ps_type_t ps = WIFI_PS_NONE;
+    bool ps_saved;
     esp_err_t rc;
 
     s_cache_ok = 0;
     err[0] = '\0';
     publish_phase("check", -1, NULL, 0, ESP_OK);
-    rc = load_offer(&offer, err, sizeof(err));
+    rc = load_offer(&offer, err, sizeof(err), 3);
     if (rc != ESP_OK) {
         set_msg(msg, cap, err[0] ? err : "暂时无法检查更新");
         publish_phase("error", -1, msg, 1, rc == ESP_ERR_NO_MEM ? rc : ESP_FAIL);
@@ -560,21 +650,14 @@ static esp_err_t do_apply(char *msg, size_t cap)
     ESP_LOGI(TAG, "下载 %s（%u 字节）→ 分区 %s", url, (unsigned)offer.size, part->label);
     s_last_pct = -1;
     publish_phase("download", 0, NULL, 0, ESP_OK);
-    rc = https_open(url, &client, &clen);
-    if (rc != ESP_OK) {
-        set_msg(msg, cap, rc == ESP_ERR_NO_MEM ? "内存不足，无法下载固件" : "固件下载失败");
-        publish_phase("error", -1, msg, 1, rc);
-        return rc;
+    ps_saved = esp_wifi_get_ps(&ps) == ESP_OK && ps != WIFI_PS_NONE && esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
+    if (ps_saved) {
+        ESP_LOGI(TAG, "下载期间关闭 Wi-Fi 休眠");
     }
-    if (clen >= 0 && (uint64_t)clen != (uint64_t)offer.size) {
-        https_close(client);
-        ESP_LOGW(TAG, "Content-Length %ld 与清单 %u 不一致", (long)clen, (unsigned)offer.size);
-        set_msg(msg, cap, "下载的固件与清单不一致");
-        publish_phase("error", -1, msg, 1, ESP_FAIL);
-        return ESP_FAIL;
+    rc = stream_image(url, part, offer.size, msg, cap);
+    if (ps_saved) {
+        esp_wifi_set_ps(ps);
     }
-    rc = stream_image(client, part, offer.size, msg, cap);
-    https_close(client);
     return rc;
 }
 
@@ -710,15 +793,15 @@ esp_err_t fw_update_begin(char *msg, size_t cap)
     return ESP_OK;
 }
 
-esp_err_t fw_update_next(char *line, size_t cap, int *final_out, esp_err_t *err_out)
+esp_err_t fw_update_next(char *line, size_t cap, uint32_t wait_ms, int *final_out, esp_err_t *err_out)
 {
     fw_note_t note;
 
     if (!line || cap < 2 || !s_notes) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (xQueueReceive(s_notes, &note, portMAX_DELAY) != pdTRUE) {
-        return ESP_FAIL;
+    if (xQueueReceive(s_notes, &note, pdMS_TO_TICKS(wait_ms)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
     }
     snprintf(line, cap, "%s", note.text);
     if (final_out) {
@@ -770,10 +853,11 @@ esp_err_t fw_update_begin(char *msg, size_t cap)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-esp_err_t fw_update_next(char *line, size_t cap, int *final_out, esp_err_t *err_out)
+esp_err_t fw_update_next(char *line, size_t cap, uint32_t wait_ms, int *final_out, esp_err_t *err_out)
 {
     (void)line;
     (void)cap;
+    (void)wait_ms;
     (void)final_out;
     (void)err_out;
     return ESP_ERR_NOT_SUPPORTED;

@@ -53,6 +53,9 @@ void oih_esp_internal_caller_start(void);
 bool oih_esp_internal_caller_ready(void);
 /* 在片内栈上执行 fn(arg) 并返回 fn 的返回值。调用方栈已在片内，或这颗线程还没建好时，直接执行。 */
 int oih_esp_call_internal(int (*fn)(void *), void *arg);
+/* 代替 esp_restart()。栈在 PSRAM 的任务里直接重启会在关缓存时 CPU_LOCKUP，复位后外设状态不干净，
+ * 刚 OTA 完、还没确认的新固件可能因此再复位一次而被回滚。 */
+void oih_esp_restart(void) __attribute__((noreturn));
 
 /* 当前正在运行的 app 分区，以及下一次 OTA 要写入的分区。
  * 第一次查询会把函数地址反查成 Flash 物理地址，期间冻结缓存。ESP32-C5 的指令和数据共用一块缓存，

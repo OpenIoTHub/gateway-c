@@ -25,6 +25,7 @@
 #include "lwip/tcpip.h"
 
 #include "app_gateway.h"
+#include "fw_update.h"
 #include "oih/oih_gateway.h"
 #include "oih/oih_pal.h"
 
@@ -889,6 +890,15 @@ void net_maintain(void)
     }
 
     watch_link(now);
+    if (fw_update_busy()) {
+        /* 弱信号下固件下载占满链路，服务器会一时连不上。回收 DHCP / Wi-Fi 会断掉下载和网页的连接，
+         * 重启更会打断升级：升级期间不动，离线计时等升级结束后从头算。 */
+        reset_when_online();
+        s_down_since = 0;
+        s_ready_since = 0;
+        s_down_logged = false;
+        return;
+    }
     gw = app_gateway();
     if (gw && oih_gateway_logged(gw)) {
         bool link_ready = associated() && id.ip != 0;

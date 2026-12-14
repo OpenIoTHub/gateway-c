@@ -149,7 +149,7 @@ static void commit_and_reboot(const char *ssid, const char *pass, const char *to
         return;
     }
     vTaskDelay(pdMS_TO_TICKS(1500));
-    esp_restart();
+    oih_esp_restart();
 }
 
 #if CONFIG_OIH_APP_PROV_SMARTCONFIG
@@ -405,7 +405,7 @@ static esp_err_t save_post(httpd_req_t *req)
     cJSON_Delete(o);
     send_status(req, "200 OK", "ok");
     vTaskDelay(pdMS_TO_TICKS(1500));
-    esp_restart();
+    oih_esp_restart();
     return ESP_OK;
 }
 
@@ -741,7 +741,7 @@ void provisioning_run(int timeout_sec)
     s_commit = xSemaphoreCreateMutex();
     if (!s_radio || !s_commit) {
         ESP_LOGE(TAG, "配网锁创建失败，重启");
-        esp_restart();
+        oih_esp_restart();
     }
 
     ESP_ERROR_CHECK(esp_wifi_init(&init));
@@ -800,7 +800,7 @@ void provisioning_run(int timeout_sec)
         }
         if (timeout_sec > 0 && (elapsed_ms += 200) >= timeout_sec * 1000) {
             ESP_LOGW(TAG, "配网模式 %d 秒内无人操作，重启后重试已保存的 Wi-Fi", timeout_sec);
-            esp_restart();
+            oih_esp_restart();
         }
     }
 }
@@ -812,7 +812,7 @@ void provisioning_run(int timeout_sec)
 void provisioning_run(int timeout_sec)
 {
     (void)timeout_sec;
-    esp_restart();
+    oih_esp_restart();
     for (;;) {
     }
 }
