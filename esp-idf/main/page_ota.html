@@ -19,6 +19,10 @@ button:disabled{opacity:.55}
 #fw-mask-status{font-size:1.15em;font-weight:600;margin:12px 0}
 #fw-mask-bar{height:8px;background:#eee;border-radius:4px;overflow:hidden;margin:12px 0}
 #fw-mask-fill{height:100%;width:0;background:#07c160}
+#fw-spin{width:28px;height:28px;margin:10px auto 2px;border:3px solid #e8e8e8;border-top-color:#07c160;border-radius:50%;animation:fwspin .8s linear infinite}
+@keyframes fwspin{to{transform:rotate(360deg)}}
+#fw-mask-sub{margin:4px 0 8px;color:#444}
+button.ghost{background:#fff;color:#333;border:1px solid #bbb}
 </style>
 </head>
 <body>
@@ -40,8 +44,11 @@ button:disabled{opacity:.55}
 <b id="fw-mask-title">Firmware update</b>
 <div id="fw-mask-bar" hidden><div id="fw-mask-fill"></div></div>
 <p id="fw-mask-status"></p>
+<div id="fw-spin" hidden></div>
+<p id="fw-mask-sub" hidden></p>
 <p class="bad" id="fw-mask-warn"></p>
 <button id="fw-mask-back" type="button" hidden onclick="fwDismiss()">Back</button>
+<button id="fw-mask-skip" class="ghost" type="button" hidden onclick="fwDismiss()">Don't wait for it to come online</button>
 </div>
 </div>
 <p><a id="back" href="/">Back</a></p>
@@ -70,6 +77,7 @@ var fwPhase = null;
 var fwHold = null;
 var fwRaw = "";
 var fwWaitGen = 0;
+var fwOnlineReady = false;
 function fwStatusText(o) {
   if (!o || o.phase === "check") return L("fwChecking");
   if (o.phase === "download") return OIH_WEB.fmt("fwDlPct", { n: o.pct != null ? o.pct : 0 });
@@ -80,6 +88,8 @@ function fwStatusText(o) {
   return L("fwDownloading");
 }
 function maskStatus() {
+  if (fwHold === "waitonline") return L("fwWaitOnline");
+  if (fwHold === "back" && fwOnlineReady) return L("fwNowOnline");
   if (fwHold === "back") return L("fwSuccess");
   if (fwHold === "reconnecting") return (fwPhase && fwPhase.phase === "done") ? L("fwDone") : L("fwReconnecting");
   if (fwHold === "uploading") return L("otaUploading");
@@ -92,59 +102,124 @@ function paintMask() {
   var fill = document.getElementById("fw-mask-fill");
   var warn = document.getElementById("fw-mask-warn");
   var back = document.getElementById("fw-mask-back");
+  var skip = document.getElementById("fw-mask-skip");
+  var spin = document.getElementById("fw-spin");
+  var sub = document.getElementById("fw-mask-sub");
+  var waiting = fwHold === "waitonline";
+  var arrived = fwHold === "back" && fwOnlineReady;
   var pct = null;
   if (!mask) return;
   document.body.style.overflow = fwBusy ? "hidden" : "";
   if (!fwBusy) { mask.hidden = true; return; }
   mask.hidden = false;
   document.getElementById("fw-mask-title").textContent = L("otaTitle");
-  document.getElementById("fw-mask-status").textContent = maskStatus();
+  document.getElementById("fw-mask-status").textContent = (waiting || arrived) ? L("fwSuccess") : maskStatus();
+  if (sub) {
+    sub.hidden = !(waiting || arrived);
+    sub.textContent = waiting ? L("fwWaitOnline") : (arrived ? L("fwNowOnline") : "");
+  }
+  if (spin) spin.hidden = !waiting;
   if (warn) {
-    warn.hidden = fwHold === "back";
+    warn.hidden = fwHold === "back" || waiting;
     warn.textContent = L("fwWarn");
   }
   if (back) {
     back.hidden = fwHold !== "back";
     back.textContent = L("fwBack");
   }
-  if (fwHold === "uploading" || fwHold === "raw" || fwHold === "reconnecting" || fwHold === "back") pct = 100;
+  if (skip) {
+    skip.hidden = !waiting;
+    skip.textContent = L("fwSkipWait");
+  }
+  if (waiting || arrived) pct = null;
+  else if (fwHold === "uploading" || fwHold === "raw" || fwHold === "reconnecting" || fwHold === "back") pct = 100;
   else if (fwPhase && fwPhase.phase === "download") pct = fwPhase.pct != null ? fwPhase.pct : 0;
   else if (fwPhase && (fwPhase.phase === "downloaded" || fwPhase.phase === "write" || fwPhase.phase === "done")) pct = 100;
   if (!bar || !fill) return;
   if (pct == null) bar.hidden = true;
   else { bar.hidden = false; fill.style.width = Math.max(0, Math.min(100, pct)) + "%"; }
 }
+function fwExpectsLogin(s) {
+  if (!s) return false;
+  return (s.servers && s.servers.length) || (s.configs && s.configs.length);
+}
+function fwIsOnline(s) {
+  var i, list;
+  if (!s) return false;
+  list = s.servers || [];
+  for (i = 0; i < list.length; i++) if (list[i] && list[i].online) return true;
+  list = s.configs || [];
+  for (i = 0; i < list.length; i++) if (list[i] && list[i].online) return true;
+  return false;
+}
+/* 网页已经连上，登录服务器还要一会儿。停在成功提示上转圈，避免返回后「已登录」突然出现。 */
+function fwNoteStatus(s) {
+  if (fwExpectsLogin(s) && !fwIsOnline(s)) {
+    fwOnlineReady = false;
+    fwHold = "waitonline";
+    renderNet();
+    fwWaitOnline();
+    return;
+  }
+  fwOnlineReady = fwIsOnline(s);
+  fwHold = "back";
+  renderNet();
+}
+function fwWaitOnline() {
+  var gen = ++fwWaitGen;
+  function attempt() {
+    if (gen !== fwWaitGen || !fwBusy || fwHold !== "waitonline") return;
+    fetch("/status", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("status");
+      return r.json();
+    }).then(function (s) {
+      if (gen !== fwWaitGen || !fwBusy || fwHold !== "waitonline") return;
+      if (fwIsOnline(s) || !fwExpectsLogin(s)) {
+        fwOnlineReady = fwIsOnline(s);
+        fwHold = "back";
+        renderNet();
+        return;
+      }
+      setTimeout(attempt, 2000);
+    }).catch(function () {
+      if (gen !== fwWaitGen || !fwBusy || fwHold !== "waitonline") return;
+      setTimeout(attempt, 2000);
+    });
+  }
+  setTimeout(attempt, 1000);
+}
 function fwWaitBack() {
   var gen = ++fwWaitGen;
   function attempt() {
-    if (gen !== fwWaitGen || !fwBusy || fwHold === "back") return;
+    if (gen !== fwWaitGen || !fwBusy || fwHold === "back" || fwHold === "waitonline") return;
     fetch("/status", { cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error("status");
-      return r.text();
-    }).then(function () {
+      return r.json();
+    }).then(function (s) {
       if (gen !== fwWaitGen || !fwBusy) return;
-      fwHold = "back";
-      renderNet();
+      fwNoteStatus(s);
     }).catch(function () {
-      if (gen !== fwWaitGen || !fwBusy || fwHold === "back") return;
+      if (gen !== fwWaitGen || !fwBusy || fwHold === "back" || fwHold === "waitonline") return;
       setTimeout(attempt, 2000);
     });
   }
   setTimeout(attempt, 1500);
 }
 function fwBeginReconnect() {
-  if (!fwBusy || fwHold === "back" || fwHold === "reconnecting") return;
+  if (!fwBusy || fwHold === "back" || fwHold === "reconnecting" || fwHold === "waitonline") return;
+  fwOnlineReady = false;
   fwHold = "reconnecting";
   renderNet();
   fwWaitBack();
 }
 function fwDismiss() {
-  if (fwHold !== "back") return;
+  if (fwHold !== "back" && fwHold !== "waitonline") return;
   fwWaitGen++;
   fwBusy = false;
   fwHold = null;
   fwPhase = null;
   fwRaw = "";
+  fwOnlineReady = false;
   renderNet();
   checkFw();
 }
@@ -230,6 +305,7 @@ function fwUpdate() {
   if (!confirm(OIH_WEB.fmt("fwConfirm", { latest: latest }))) return;
   fwBusy = true;
   fwHold = null;
+  fwOnlineReady = false;
   fwPhase = { phase: "check" };
   renderNet();
   fetch("/ota/fetch", { method: "POST", body: "1" }).then(function (r) {
@@ -264,6 +340,7 @@ function up() {
   if (!f) { alert(L("otaPick")); return; }
   fwBusy = true;
   fwHold = "uploading";
+  fwOnlineReady = false;
   renderNet();
   fetch("/ota", { method: "POST", body: f }).then(function (r) {
     return r.text().then(function (t) { return { ok: r.ok, t: t }; });
