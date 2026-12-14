@@ -299,6 +299,98 @@ function readFwLines(resp, onLine) {
   }
   return pump();
 }
+var fwWatchGen = 0;
+var fwWatching = false;
+var fwResumePending = false;
+function fwPaint() {
+  if (typeof renderFw === "function") renderFw();
+  else renderNet();
+}
+function fwRunningPhase(p) {
+  return p === "check" || p === "download" || p === "downloaded" || p === "write";
+}
+function fwHideProgress() {
+  fwWatchGen++;
+  fwWatching = false;
+  fwBusy = false;
+  fwHold = null;
+  fwPhase = null;
+  fwOnlineReady = false;
+  fwPaint();
+}
+/* 离开页面后再打开：只接上还在下载或写入的任务。已经结束或失败则不显示。 */
+function fwWatchProgress() {
+  var gen, misses;
+  if (fwWatching) return;
+  fwWatching = true;
+  gen = ++fwWatchGen;
+  misses = 0;
+  function attempt() {
+    if (gen !== fwWatchGen || !fwBusy || fwHold) return;
+    fetch("/ota/progress", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("progress");
+      return r.json();
+    }).then(function (o) {
+      if (gen !== fwWatchGen || !fwBusy || fwHold) return;
+      misses = 0;
+      if (!o || !o.busy || o.phase === "error" || !fwRunningPhase(o.phase)) {
+        if (o && o.phase === "done") {
+          fwWatchGen++;
+          fwWatching = false;
+          fwBeginReconnect();
+          return;
+        }
+        fwHideProgress();
+        return;
+      }
+      fwPhase = { phase: o.phase, pct: o.pct, msg: o.msg };
+      fwHold = null;
+      fwPaint();
+      setTimeout(attempt, 1000);
+    }).catch(function () {
+      if (gen !== fwWatchGen || !fwBusy || fwHold) return;
+      misses++;
+      if (misses < 3) {
+        setTimeout(attempt, 1000);
+        return;
+      }
+      fetch("/status", { cache: "no-store" }).then(function (r) {
+        if (!r.ok) throw new Error("status");
+      }).then(function () {
+        if (gen !== fwWatchGen || !fwBusy || fwHold) return;
+        misses = 0;
+        setTimeout(attempt, 1000);
+      }).catch(function () {
+        if (gen !== fwWatchGen || !fwBusy || fwHold) return;
+        fwWatchGen++;
+        fwWatching = false;
+        fwBeginReconnect();
+      });
+    });
+  }
+  setTimeout(attempt, 1000);
+}
+function fwResume() {
+  if (fwResumePending || fwWatching || fwBusy) return;
+  if (fwHold === "reconnecting" || fwHold === "back" || fwHold === "waitonline" || fwHold === "uploading") return;
+  fwResumePending = true;
+  fetch("/ota/progress", { cache: "no-store" }).then(function (r) {
+    if (!r.ok) throw new Error("progress");
+    return r.json();
+  }).then(function (o) {
+    fwResumePending = false;
+    if (fwWatching || fwBusy) return;
+    if (!o || !o.busy || !fwRunningPhase(o.phase)) return;
+    fwBusy = true;
+    fwHold = null;
+    fwOnlineReady = false;
+    fwPhase = { phase: o.phase, pct: o.pct, msg: o.msg };
+    fwPaint();
+    fwWatchProgress();
+  }).catch(function () {
+    fwResumePending = false;
+  });
+}
 function fwUpdate() {
   var latest = (fwInfo && fwInfo.latest) || "";
   if (fwBusy) return;
@@ -371,6 +463,11 @@ function rst() {
 OIH_WEB.bind(document.getElementById("lang"), apply);
 apply();
 checkFw();
+fwResume();
+window.addEventListener("pageshow", function () { fwResume(); });
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState === "visible") fwResume();
+});
 </script>
 </body>
 </html>

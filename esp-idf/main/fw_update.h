@@ -13,6 +13,10 @@
 /* 正在下载或写入时为 1。手动上传应避开这段时间。 */
 int fw_update_busy(void);
 
+/* 写出当前升级进度的一行 JSON：busy，以及进行中的 phase / pct / msg。
+ * 没有进行中的任务（含已经结束或失败）时 busy 为 false。 */
+esp_err_t fw_update_progress(char *out, size_t cap);
+
 /* 写出一行 JSON：current、latest、update、chip、size、error。
  * 查不到站点时 update 为 false、error 为简体中文说明，仍然返回 ESP_OK。 */
 esp_err_t fw_update_query(char *out, size_t cap);

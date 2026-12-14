@@ -25,6 +25,7 @@
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 
 #include "pal_esp.h"
@@ -60,6 +61,35 @@ static SemaphoreHandle_t s_worker_done;
 static TaskHandle_t s_worker;
 static esp_err_t s_worker_err;
 static int s_last_pct;
+
+/* 最新一行进度。原来的网页连接断开后仍保留，回来的页面读这里，不和那条连接抢队列。 */
+static portMUX_TYPE s_snap_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_phase[16];
+static char s_msg[120];
+static int s_pct = -1;
+static int s_final;
+
+static void snap_store(const char *phase, int pct, const char *msg, int final)
+{
+    char phase_b[16];
+    char msg_b[120];
+
+    snprintf(phase_b, sizeof(phase_b), "%s", phase ? phase : "");
+    snprintf(msg_b, sizeof(msg_b), "%s", msg ? msg : "");
+    portENTER_CRITICAL(&s_snap_lock);
+    memcpy(s_phase, phase_b, sizeof(s_phase));
+    memcpy(s_msg, msg_b, sizeof(s_msg));
+    s_pct = pct;
+    s_final = final;
+    portEXIT_CRITICAL(&s_snap_lock);
+}
+
+static void snap_set_busy(int busy)
+{
+    portENTER_CRITICAL(&s_snap_lock);
+    s_busy = busy;
+    portEXIT_CRITICAL(&s_snap_lock);
+}
 
 int fw_update_busy(void)
 {
@@ -434,7 +464,11 @@ static void publish_phase(const char *phase, int pct, const char *msg, int final
     fw_note_t note;
     char body[160];
 
-    if (!s_notes || !phase) {
+    if (!phase) {
+        return;
+    }
+    snap_store(phase, pct, msg, final); /* 百分比被队列丢掉时，回来的页面仍能看到最新值 */
+    if (!s_notes) {
         return;
     }
     if (msg && msg[0]) {
@@ -777,14 +811,15 @@ esp_err_t fw_update_begin(char *msg, size_t cap)
         set_msg(msg, cap, "内存不足，无法下载固件");
         return ESP_ERR_NO_MEM;
     }
-    s_busy = 1;
+    snap_store("check", -1, "", 0);
+    snap_set_busy(1);
     s_worker_err = ESP_FAIL;
     s_worker = NULL;
     s_last_pct = -1;
     /* TLS 握手的栈和云端登录同一量级。只在这一次升级里占用，放在片内。 */
     if (xTaskCreateWithCaps(apply_worker, "fw_upd", 12288, NULL, 5, &s_worker, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) !=
         pdPASS) {
-        s_busy = 0;
+        snap_set_busy(0);
         notes_stop();
         ESP_LOGW(TAG, "升级任务创建失败");
         set_msg(msg, cap, "内存不足，无法下载固件");
@@ -827,9 +862,45 @@ esp_err_t fw_update_join(void)
     err = s_worker_err;
     notes_stop();
     if (err != ESP_OK) {
-        s_busy = 0;
+        snap_set_busy(0); /* 失败后不再对外显示这次任务 */
     }
     return err;
+}
+
+esp_err_t fw_update_progress(char *out, size_t cap)
+{
+    char phase[16], msg[120], esc_phase[24], esc_msg[160];
+    int busy, pct, final, n;
+
+    if (!out || cap < 16) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    portENTER_CRITICAL(&s_snap_lock);
+    busy = s_busy;
+    pct = s_pct;
+    final = s_final;
+    memcpy(phase, s_phase, sizeof(phase));
+    memcpy(msg, s_msg, sizeof(msg));
+    portEXIT_CRITICAL(&s_snap_lock);
+    phase[sizeof(phase) - 1] = '\0';
+    msg[sizeof(msg) - 1] = '\0';
+    if (!busy || phase[0] == '\0') {
+        snprintf(out, cap, "{\"busy\":false}");
+        return ESP_OK;
+    }
+    json_copy(esc_phase, sizeof(esc_phase), phase);
+    json_copy(esc_msg, sizeof(esc_msg), msg);
+    if (pct >= 0) {
+        n = snprintf(out, cap, "{\"busy\":true,\"phase\":\"%s\",\"pct\":%d,\"final\":%s,\"msg\":\"%s\"}", esc_phase, pct,
+                     final ? "true" : "false", esc_msg);
+    } else {
+        n = snprintf(out, cap, "{\"busy\":true,\"phase\":\"%s\",\"final\":%s,\"msg\":\"%s\"}", esc_phase,
+                     final ? "true" : "false", esc_msg);
+    }
+    if (n < 0 || (size_t)n >= cap) {
+        snprintf(out, cap, "{\"busy\":false}");
+    }
+    return ESP_OK;
 }
 
 #else /* !CONFIG_OIH_APP_OTA */
@@ -837,6 +908,15 @@ esp_err_t fw_update_join(void)
 int fw_update_busy(void)
 {
     return 0;
+}
+
+esp_err_t fw_update_progress(char *out, size_t cap)
+{
+    if (!out || cap < 16) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    snprintf(out, cap, "{\"busy\":false}");
+    return ESP_OK;
 }
 
 esp_err_t fw_update_query(char *out, size_t cap)

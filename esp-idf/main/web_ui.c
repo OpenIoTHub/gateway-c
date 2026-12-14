@@ -582,6 +582,19 @@ static esp_err_t firmware_get(httpd_req_t *req)
     return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
 }
 
+/* 离开页面再打开时用。不占升级任务的进度队列，只读最近一次阶段。 */
+static esp_err_t ota_progress_get(httpd_req_t *req)
+{
+    char body[320];
+
+    if (fw_update_progress(body, sizeof(body)) != ESP_OK) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t ota_fetch_post(httpd_req_t *req)
 {
     char msg[160];
@@ -851,6 +864,7 @@ esp_err_t web_ui_start(int port)
         { .uri = "/ota", .method = HTTP_GET, .handler = ota_page_get },
         { .uri = "/ota", .method = HTTP_POST, .handler = ota_post },
         { .uri = "/api/firmware", .method = HTTP_GET, .handler = firmware_get },
+        { .uri = "/ota/progress", .method = HTTP_GET, .handler = ota_progress_get },
         { .uri = "/ota/fetch", .method = HTTP_POST, .handler = ota_fetch_post },
 #endif
     };
@@ -868,7 +882,7 @@ esp_err_t web_ui_start(int port)
     if (oih_pal_thread_stack_external()) {
         cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     }
-    cfg.max_uri_handlers = 20; /* /api/firmware 与 /ota/fetch 算在内 */
+    cfg.max_uri_handlers = 20; /* /api/firmware、/ota/progress 与 /ota/fetch 算在内 */
     err = httpd_start(&srv, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "内置网页启动失败：%s", esp_err_to_name(err));
