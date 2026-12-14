@@ -33,8 +33,27 @@ defaults:
     shell: bash
 
 jobs:
+  version:
+    name: 版本号
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      fw: ${{ steps.ver.outputs.fw }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 发布版本
+        id: ver
+        run: |
+          # 提交的 UTC 日期加短提交号。各芯片共用这一串，重跑同一提交也不会变。
+          # 放在容器外：espressif/idf 里的 git 会把 Actions 工作区当成所有权可疑而拒绝 git show。
+          ts="$(git show -s --format=%ct HEAD)"
+          day="$(date -u -d "@${ts}" +%Y%m%d)"
+          echo "fw=${day}-${GITHUB_SHA::7}" >>"$GITHUB_OUTPUT"
+          echo "版本 ${day}-${GITHUB_SHA::7}"
+
   build:
     name: 固件 ${{ matrix.chip }}
+    needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # 镜像里的 ESP-IDF 在 /opt/esp/idf（IDF_PATH 已设好），版本与 esp-idf/README.md 一致
@@ -45,19 +64,16 @@ jobs:
         chip: [esp32, esp32s3, esp32c3, esp32c6, esp32c5]
     steps:
       - uses: actions/checkout@v4
-      - name: 发布版本
-        id: ver
-        run: |
-          # 提交的 UTC 日期加短提交号。各芯片共用这一串，重跑同一提交也不会变。
-          ts="$(git show -s --format=%ct HEAD)"
-          day="$(date -u -d "@${ts}" +%Y%m%d)"
-          echo "fw=${day}-${GITHUB_SHA::7}" >>"$GITHUB_OUTPUT"
-          echo "版本 ${day}-${GITHUB_SHA::7}"
       - name: 构建
         env:
           OIH_FW_COMMIT: ${{ github.sha }}
-          OIH_FW_VERSION: ${{ steps.ver.outputs.fw }}
-        run: esp-idf/tools/build-firmware.sh "${{ matrix.chip }}" dist/firmware
+          OIH_FW_VERSION: ${{ needs.version.outputs.fw }}
+        run: |
+          if [[ -z "$OIH_FW_VERSION" ]]; then
+            echo "没有发布版本号（版本号在容器外算好再传进来）" >&2
+            exit 1
+          fi
+          esp-idf/tools/build-firmware.sh "${{ matrix.chip }}" dist/firmware
       - uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ matrix.chip }}
