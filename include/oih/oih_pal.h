@@ -181,6 +181,9 @@ void oih_pal_socket_purpose(const char *why);
 int oih_pal_socket_prepare(int n, int timeout_ms);
 /* 退回本线程还没用来创建套接字的预留。 */
 void oih_pal_socket_cancel(int n);
+/* 名额紧张：有线程在等名额，或者剩下的不到四分之一。这时空闲的转发要让出套接字。
+ * budget 为 0 时恒为 false。 */
+bool oih_pal_socket_scarce(void);
 
 /* ---------------- 系统信息（GetSystemStatus / GetGatewayInfo 子服务） ---------------- */
 

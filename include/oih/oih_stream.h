@@ -61,7 +61,8 @@ oih_stream_t *oih_stream_tcp_dial(const char *host, int port, int timeout_ms, ch
 oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family);
 
 /* 双向转发：阻塞直到任一方向结束，然后关闭两侧并等待另一方向退出
- * （与 Go 的 io.Join 语义一致）。套接字名额有限时，两边都安静 20 秒也算结束。不负责 destroy。
+ * （与 Go 的 io.Join 语义一致）。套接字名额有限的平台上，两边都安静 20 秒、且名额或内存紧张时也算结束，
+ * 安静 10 分钟总算结束。不负责 destroy。
  * buf_a2b / buf_b2a 为两个方向各自的缓冲大小。 */
 void oih_pump_join(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size);
 
@@ -72,6 +73,11 @@ void oih_pump_join(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_
 typedef struct oih_pump oih_pump_t;
 oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size);
 void oih_pump_run(oih_pump_t *p);
+
+/* 登记"内存紧不紧"的判断。tight 返回 true 时，安静够久的转发让出内存（同名额紧张）。
+ * tight 为 NULL 时取消 user 登记的那个（别人登记的不动）。返回之后不会再调用被取消的 tight。
+ * 只在安静了 20 秒的转发里调用，每条至多每秒一次。 */
+void oih_pump_set_mem_check(bool (*tight)(void *user), void *user);
 
 #ifdef __cplusplus
 }

@@ -190,9 +190,51 @@ oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family)
 
 /* ---------------- 双向数据泵 ---------------- */
 
-/* 套接字表很小的平台上，两边都安静这么久就认为这次桥接已经结束，把连接关掉。
- * 否则 HTTP 保活会把目标连接一直占着，新的转发开不出套接字。桌面不限套接字，一直等到对端关闭。 */
-#define PUMP_IDLE_MS 20000
+/* 套接字表很小的平台上，HTTP 保活会把目标连接一直占着，新的转发开不出套接字。
+ * 两边都安静了 PUMP_IDLE_MS、而套接字名额或内存紧张（有人在等）时，这次桥接让路，把连接关掉。
+ * 不紧张时留着：SSH、MQTT 这类长连接两次心跳之间可以安静一分钟以上。安静到 PUMP_IDLE_MAX_MS 总要关。
+ * 桌面不限套接字，一直等到对端关闭。 */
+#define PUMP_IDLE_MS     20000
+#define PUMP_IDLE_MAX_MS 600000
+#define PUMP_POLL_MS     1000
+
+static oih_mutex_t *s_mem_check_mx;
+static bool (*s_mem_check)(void *user);
+static void *s_mem_check_user;
+
+void oih_pump_set_mem_check(bool (*tight)(void *user), void *user)
+{
+    if (!s_mem_check_mx) {
+        s_mem_check_mx = oih_mutex_new();
+        if (!s_mem_check_mx) {
+            return;
+        }
+    }
+    oih_mutex_lock(s_mem_check_mx);
+    if (tight) {
+        s_mem_check = tight;
+        s_mem_check_user = user;
+    } else if (s_mem_check_user == user) {
+        s_mem_check = NULL;
+        s_mem_check_user = NULL;
+    }
+    oih_mutex_unlock(s_mem_check_mx);
+}
+
+static bool pump_scarce(void)
+{
+    bool tight = false;
+
+    if (oih_pal_socket_scarce()) {
+        return true;
+    }
+    if (s_mem_check_mx) {
+        oih_mutex_lock(s_mem_check_mx);
+        tight = s_mem_check && s_mem_check(s_mem_check_user);
+        oih_mutex_unlock(s_mem_check_mx);
+    }
+    return tight;
+}
 
 typedef struct {
     oih_stream_t *src;
@@ -215,8 +257,10 @@ static void pump_mark(oih_pump_t *p)
     __atomic_store_n(&p->active_ms, oih_pal_now_ms(), __ATOMIC_RELAXED);
 }
 
-/* 下一次读最多等这么久。-1 表示一直等。到点后再看另一方向有没有新数据。 */
-static int pump_read_wait(oih_pump_t *p)
+/* 下一次读最多等这么久。-1 表示一直等。到点后再看另一方向有没有新数据。
+ * 返回 0 表示这次桥接该结束了，*quiet_ms 是两边安静了多久。
+ * 安静不到 PUMP_IDLE_MS 时不看名额：转发中的每次读都经过这里，不去碰名额的锁。 */
+static int pump_read_wait(oih_pump_t *p, uint64_t *quiet_ms)
 {
     uint64_t last, now, quiet, left;
 
@@ -226,12 +270,16 @@ static int pump_read_wait(oih_pump_t *p)
     last = __atomic_load_n(&p->active_ms, __ATOMIC_RELAXED);
     now = oih_pal_now_ms();
     quiet = now > last ? now - last : 0;
-    if (quiet >= (uint64_t)p->idle_ms) {
+    *quiet_ms = quiet;
+    if (quiet < (uint64_t)p->idle_ms) {
+        left = (uint64_t)p->idle_ms - quiet;
+    } else if (quiet >= PUMP_IDLE_MAX_MS || pump_scarce()) {
         return 0;
+    } else {
+        left = PUMP_IDLE_MAX_MS - quiet;
     }
-    left = (uint64_t)p->idle_ms - quiet;
-    if (left > 1000) {
-        left = 1000;
+    if (left > PUMP_POLL_MS) {
+        left = PUMP_POLL_MS;
     }
     return (int)left;
 }
@@ -240,12 +288,14 @@ static void pump_one_direction(void *arg)
 {
     pump_dir_t *d = (pump_dir_t *)arg;
     oih_pump_t *p = d->pump;
+    uint64_t quiet = 0;
 
     for (;;) {
-        int n = d->src->read(d->src, d->buf, d->bufsz, pump_read_wait(p));
+        int n = d->src->read(d->src, d->buf, d->bufsz, pump_read_wait(p, &quiet));
         if (n == OIH_TIMEOUT) {
-            if (pump_read_wait(p) == 0) {
-                OIH_LOGI(TAG, "桥接空闲，关闭两边的连接");
+            if (pump_read_wait(p, &quiet) == 0) {
+                OIH_LOGI(TAG, "桥接空闲 %lu 秒，%s，关闭两边的连接", (unsigned long)(quiet / 1000),
+                         quiet >= PUMP_IDLE_MAX_MS ? "到了上限" : "套接字或内存紧张");
                 break;
             }
             continue;

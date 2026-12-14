@@ -31,6 +31,7 @@ static char *dup_str(const char *s)
 
 static bool gw_mem_ok(void *user, size_t bytes);
 static size_t gw_mem_room(void *user);
+static bool gw_mem_tight(void *user);
 
 void oih_gateway_config_init(oih_gateway_config_t *cfg)
 {
@@ -219,6 +220,9 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
     gw->cfg.version = gw->version;
     gw->cfg.os = gw->os;
     gw->cfg.arch = gw->arch;
+    if (gw->cfg.mem.available) {
+        oih_pump_set_mem_check(gw_mem_tight, gw);
+    }
     return gw;
 }
 
@@ -496,6 +500,22 @@ static size_t gw_mem_room(void *user)
         return 0;
     }
     return avail - pending - g->reserve;
+}
+
+/* 转发的空闲判断来问（oih_pump_set_mem_check）：此刻还放得下两条新流吗。
+ * 放不下就算紧张，安静够久的转发让出内存。yamux 在内存不够时直接拒绝新流、不排队，
+ * 所以不能等到有流在闸门前等了才让。 */
+static bool gw_mem_tight(void *user)
+{
+    oih_gateway_t *gw = (oih_gateway_t *)user;
+    const oih_mem_gate_t *g = &gw->cfg.mem;
+    size_t avail = g->available(g->user);
+    size_t pending;
+
+    oih_mutex_lock(gw->mem_mx);
+    pending = gw->mem_pending + gw->mem_held;
+    oih_mutex_unlock(gw->mem_mx);
+    return avail < pending || avail - pending < 2u * g->stream_need + g->reserve;
 }
 
 /* yamux 给流分配或扩大接收缓冲之前来问（oih_yamux_config_t 的 mem_ok）：
@@ -1095,6 +1115,7 @@ void oih_gateway_free(oih_gateway_t *gw)
             return;
         }
     }
+    oih_pump_set_mem_check(NULL, gw);
     for (it = gw->servers; it; it = next) {
         next = it->next;
         free(it->token);

@@ -1010,6 +1010,7 @@ int oih_pal_resolve(const char *host, uint16_t port, int family, oih_addr_t *out
 static oih_mutex_t *s_slot_mx;
 static oih_cond_t *s_slot_cv;
 static int s_slot_live;
+static int s_slot_waiting; /* 正在等名额的线程 */
 static __thread int s_slot_prepared;
 static __thread char s_slot_why[96];
 
@@ -1125,8 +1126,8 @@ static void slot_init(void)
 
 int oih_pal_socket_budget(void)
 {
-    /* 留给内置网页：监听、控制口、最多两条正在处理的请求 */
-    int budget = CONFIG_LWIP_MAX_SOCKETS - 4;
+    /* 留给内置网页（监听、控制口的收发、它的连接）和固件更新的 HTTPS 客户端 */
+    int budget = CONFIG_LWIP_MAX_SOCKETS - (OIH_ESP_WEB_FIXED_SOCKS + OIH_ESP_WEB_MAX_CONNS + OIH_ESP_FW_CLIENT_SOCKS);
     if (budget < 2) {
         budget = 2;
     }
@@ -1188,6 +1189,21 @@ void oih_esp_log_socket_holders(void)
     oih_mutex_unlock(s_slot_mx);
 }
 
+bool oih_pal_socket_scarce(void)
+{
+    int budget = oih_pal_socket_budget();
+    bool scarce;
+
+    slot_init();
+    if (!s_slot_mx) {
+        return false;
+    }
+    oih_mutex_lock(s_slot_mx);
+    scarce = s_slot_waiting > 0 || (budget - s_slot_live) * 4 < budget;
+    oih_mutex_unlock(s_slot_mx);
+    return scarce;
+}
+
 static int slot_take(int n, int timeout_ms, int prepared, const char *why)
 {
     int budget = oih_pal_socket_budget();
@@ -1223,10 +1239,16 @@ static int slot_take(int n, int timeout_ms, int prepared, const char *why)
                     s_claim_idx = idx;
                 }
             }
+            if (waited) {
+                s_slot_waiting--;
+            }
             oih_mutex_unlock(s_slot_mx);
             return 1;
         }
         if (timeout_ms <= 0 || oih_pal_now_ms() >= deadline) {
+            if (waited) {
+                s_slot_waiting--;
+            }
             oih_mutex_unlock(s_slot_mx);
             return 0;
         }
@@ -1234,6 +1256,7 @@ static int slot_take(int n, int timeout_ms, int prepared, const char *why)
             ESP_LOGW("pal", "套接字名额用完（在用 %d / %d），正在申请：%s，等待别的连接关掉", s_slot_live, budget, why);
             slot_log_holders_locked();
             waited = 1;
+            s_slot_waiting++;
         }
         {
             uint64_t now = oih_pal_now_ms();

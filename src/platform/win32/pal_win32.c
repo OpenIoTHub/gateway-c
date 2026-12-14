@@ -132,6 +132,11 @@ void oih_pal_socket_cancel(int n)
     (void)n;
 }
 
+bool oih_pal_socket_scarce(void)
+{
+    return false;
+}
+
 size_t oih_pal_external_free(void)
 {
     return 0;

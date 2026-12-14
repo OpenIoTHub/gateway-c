@@ -858,7 +858,7 @@ esp_err_t web_ui_start(int port)
     cfg.server_port = (uint16_t)port;
     cfg.ctrl_port = (uint16_t)(ESP_HTTPD_DEF_CTRL_PORT + 1); /* 与配网模式的 httpd 错开（两者不同时运行，仅为清晰） */
     cfg.lru_purge_enable = true;
-    cfg.max_open_sockets = 3; /* 套接字留给转发的流 */
+    cfg.max_open_sockets = OIH_ESP_WEB_MAX_CONNS; /* 套接字留给转发的流；网关的名额已经扣掉这些 */
     cfg.stack_size = 12288; /* 从服务器申请配置时，gRPC 客户端在这个任务里跑 */
     /* 这 12 KB 一直占着。芯片允许时放进 PSRAM；写 Flash 已改到片内线程，不会在关缓存时碰到这条栈。 */
     if (oih_pal_thread_stack_external()) {

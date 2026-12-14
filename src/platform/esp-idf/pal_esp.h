@@ -70,6 +70,13 @@ bool oih_esp_mem_wait(size_t need, size_t min_block, int timeout_ms);
 /* 打印网关自己占着的套接字：总数，以及每种来源各占几个。 */
 void oih_esp_log_socket_holders(void);
 
+/* ---- 不经网关名额的套接字 ----
+ * 内置网页（esp_http_server）同时保持的连接数。它另外固定占 3 个：监听、控制口的收和发。
+ * 检查、下载固件的 HTTPS 客户端再占 1 个。oih_pal_socket_budget 从 lwIP 的套接字表里扣掉这些。 */
+#define OIH_ESP_WEB_MAX_CONNS   3
+#define OIH_ESP_WEB_FIXED_SOCKS 3
+#define OIH_ESP_FW_CLIENT_SOCKS 1
+
 #ifdef __cplusplus
 }
 #endif
