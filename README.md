@@ -45,7 +45,9 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 
 `esp-idf/` 是 ESP32 系列的固件工程（说明见 [esp-idf/README.md](esp-idf/README.md)），`web-flasher/` 是一个纯前端的刷机页面：
 用户用 Chrome / Edge 打开，USB 线接上开发板，页面经网页串口（[ESP Web Tools](https://esphome.github.io/esp-web-tools/)）
-识别芯片并刷入对应的固件；已联网的设备可以在页面上下载升级包，到管理页的 `/ota` 上传。
+识别芯片并刷入对应的固件。发布固件的版本号是这次提交的 UTC 日期加短提交号，例如 `20261214-abcdef0`
+（`esp-idf/tools/build-firmware.sh`，可用 `OIH_FW_VERSION` 覆盖）。同一串写进固件，也写进站点的 `firmware/index.json`。
+已联网的设备打开管理页时向 [https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/) 核对这个版本：不是最新发布就提示更新，确认后由设备下载本芯片的应用镜像并写入，更新完成前不要断电。管理页的 `/ota` 仍可以手动上传。
 页面有三十五种语言：简体中文、繁体中文、英语、日语、韩语、西班牙语、葡萄牙语、法语、德语、意大利语、荷兰语、波兰语、捷克语、斯洛伐克语、匈牙利语、罗马尼亚语、克罗地亚语、瑞典语、丹麦语、书面挪威语、芬兰语、冰岛语、爱沙尼亚语、希腊语、俄语、乌克兰语、保加利亚语、阿拉伯语、印地语、孟加拉语、印尼语、马来语、越南语、泰语、土耳其语。默认跟随浏览器语言（繁体的 zh-TW、zh-HK 用繁体，简体的 zh-CN 用简体，is-IS 这类地区变体用对应的语言；挪威语的 no、nn 用书面挪威语），对不上时用英语；右上角可以改，选择记在本机。阿拉伯语从右向左排。
 
 ```bash

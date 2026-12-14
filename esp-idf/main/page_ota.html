@@ -11,12 +11,18 @@ body{font-family:sans-serif;max-width:480px;margin:16px auto;padding:0 14px}
 .bar select{width:auto}
 input,button{width:100%;box-sizing:border-box;font-size:1em;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #bbb}
 button{background:#07c160;color:#fff;border:0}button.d{background:#d33}
+.bad{color:#d33}
 </style>
 </head>
 <body>
 <div class="bar"><label id="lang-label" for="lang">Language</label><select id="lang"></select></div>
 <h2 id="ota-title">Firmware update</h2>
 <p id="cur"></p>
+<p class="bad" id="ota-warn">Do not power off or unplug the device during an update.</p>
+<p id="netmsg"></p>
+<button id="btn-net" style="display:none" onclick="fwUpdate()">Download and update</button>
+<div id="netst"></div>
+<p id="ota-or">Or choose a firmware file on this computer.</p>
 <input type="file" id="f" accept=".bin">
 <button id="btn-up" onclick="up()">Upload and update</button><div id="st"></div>
 <h2 id="rst-title">Factory reset</h2>
@@ -33,11 +39,63 @@ function apply() {
   document.getElementById("lang-label").textContent = L("langLabel");
   document.getElementById("ota-title").textContent = L("otaTitle");
   document.getElementById("cur").textContent = OIH_WEB.fmt("otaCurrent", BOOT);
+  document.getElementById("ota-warn").textContent = L("otaWarn");
+  document.getElementById("ota-or").textContent = L("otaOr");
   document.getElementById("btn-up").textContent = L("otaUpload");
+  renderNet();
   document.getElementById("rst-title").textContent = L("rstTitle");
   document.getElementById("rst-help").textContent = L("rstHelp");
   document.getElementById("btn-rst").textContent = L("rstBtn");
   document.getElementById("back").textContent = L("back");
+}
+var fwInfo = null;
+function renderNet() {
+  var msg = document.getElementById("netmsg");
+  var btn = document.getElementById("btn-net");
+  if (!msg || !btn) return;
+  if (!fwInfo) {
+    msg.textContent = L("fwChecking");
+    btn.style.display = "none";
+    return;
+  }
+  if (fwInfo.update) {
+    msg.textContent = OIH_WEB.fmt("fwAvail", fwInfo);
+    btn.style.display = "block";
+    btn.textContent = L("fwBtn");
+    btn.disabled = false;
+  } else if (fwInfo.failed) {
+    msg.textContent = L("fwCheckFail");
+    btn.style.display = "none";
+  } else if (fwInfo.error) {
+    msg.textContent = OIH_WEB.tr(fwInfo.error);
+    btn.style.display = "none";
+  } else {
+    msg.textContent = OIH_WEB.fmt("fwLatest", { version: fwInfo.latest || fwInfo.current || BOOT.version });
+    btn.style.display = "none";
+  }
+}
+function checkFw() {
+  fetch("/api/firmware").then(function (r) { return r.json(); }).then(function (f) {
+    fwInfo = f || {};
+    renderNet();
+  }).catch(function () {
+    fwInfo = { failed: true, update: false };
+    renderNet();
+  });
+}
+function fwUpdate() {
+  var btn = document.getElementById("btn-net");
+  var st = document.getElementById("netst");
+  var latest = (fwInfo && fwInfo.latest) || "";
+  if (!confirm(OIH_WEB.fmt("fwConfirm", { latest: latest }))) return;
+  btn.disabled = true;
+  st.textContent = L("fwWorking");
+  fetch("/ota/fetch", { method: "POST", body: "1" }).then(function (r) {
+    return r.text().then(function (t) { return { ok: r.ok, t: t }; });
+  }).then(function (x) {
+    st.textContent = OIH_WEB.tr(x.t);
+    if (!x.ok) btn.disabled = false;
+  }).catch(function () { st.textContent = L("otaDropped"); });
 }
 function up() {
   var f = document.getElementById("f").files[0];
@@ -60,6 +118,7 @@ function rst() {
 }
 OIH_WEB.bind(document.getElementById("lang"), apply);
 apply();
+checkFw();
 </script>
 </body>
 </html>

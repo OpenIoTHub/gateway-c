@@ -10,6 +10,9 @@
 # 环境变量：
 #   OIH_FW_BUILD_DIR   构建目录，缺省 esp-idf/build-<芯片>
 #   OIH_FW_COMMIT      写进 info.json 的提交号，缺省取 git rev-parse HEAD
+#   OIH_FW_VERSION     写进固件和 info.json 的版本号。缺省是提交的 UTC 日期加短提交号
+#                      （20261214-abcdef0）。各芯片必须用同一串，否则站点拼不起来。
+#                      最多 31 个字符（esp_app_desc.version 的上限）
 #
 # 产物在 <输出目录>/<芯片>/：
 #   bootloader.bin  partition-table.bin  ota_data_initial.bin   按 info.json 里的地址烧录
@@ -19,7 +22,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -60,7 +63,34 @@ case "$chip" in
   esp32 | esp32s2 | esp32s3 | esp32c5 | esp32c61 | esp32p4) defaults="$defaults;sdkconfig.defaults.psram" ;;
 esac
 
-echo "==> gateway-c-esp ${chip}（${defaults}）"
+commit="${OIH_FW_COMMIT:-$(git -C "$root" rev-parse HEAD 2>/dev/null || true)}"
+if [[ -z "${OIH_FW_VERSION:-}" ]]; then
+  # 日期取这次提交的 UTC 时间，不取构建时刻：同一提交的各芯片、以及重跑构建，版本都一样。
+  OIH_FW_VERSION="$(python3 - "$root" "$commit" <<'PY'
+import datetime, subprocess, sys
+root, commit = sys.argv[1], sys.argv[2]
+day = None
+if commit and all(c in "0123456789abcdefABCDEF" for c in commit):
+    try:
+        ts = subprocess.check_output(
+            ["git", "-C", root, "show", "-s", "--format=%ct", commit], text=True
+        ).strip()
+        day = datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y%m%d")
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        day = None
+if not day:
+    day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+short = commit[:7] if len(commit) >= 7 and all(c in "0123456789abcdefABCDEF" for c in commit[:7]) else ""
+print(f"{day}-{short}" if short else day)
+PY
+)"
+fi
+if [[ ! "$OIH_FW_VERSION" =~ ^[0-9A-Za-z._+-]{1,31}$ ]]; then
+  echo "发布版本号不合法：$OIH_FW_VERSION（最多 31 个字符，只能是数字、字母、. _ + -）" >&2
+  exit 1
+fi
+
+echo "==> gateway-c-esp ${chip} ${OIH_FW_VERSION}（${defaults}）"
 mkdir -p "$build"
 (
   cd "$proj"
@@ -68,6 +98,7 @@ mkdir -p "$build"
     -D "IDF_TARGET=${chip}" \
     -D "SDKCONFIG=${build}/sdkconfig" \
     -D "SDKCONFIG_DEFAULTS=${defaults}" \
+    -D "OIH_FW_VERSION=${OIH_FW_VERSION}" \
     build
 )
 
@@ -92,8 +123,7 @@ cp "$build/gateway-c-esp.bin" "$out/gateway-c-$chip-app.bin"
   python3 -m esptool --chip "$chip" merge_bin -o "$out/gateway-c-$chip-factory.bin" @flash_args
 )
 
-version="$(sed -n 's/^#define OIH_GATEWAY_VERSION "\(.*\)"$/\1/p' "$root/include/oih/oih_config.h" | head -n 1)"
-commit="${OIH_FW_COMMIT:-$(git -C "$root" rev-parse HEAD 2>/dev/null || true)}"
+version="$OIH_FW_VERSION"
 idf_version="$(idf.py --version 2>/dev/null | sed -n 's/^ESP-IDF //p' | head -n 1)"
 
 python3 - "$build/flasher_args.json" "$out" "$chip" "$version" "$commit" "$idf_version" <<'PY'

@@ -110,6 +110,12 @@ if(CONFIG_OIH_APP_CLOUD_LOGIN)
     target_include_directories(${COMPONENT_LIB} PUBLIC "${GWC_ROOT}/src/app")
 endif()
 
+# 发布版本覆盖 oih_config.h 里的缺省值（该头用 #ifndef，命令行 -D 优先）。
+# 与工程 CMakeLists 里的 PROJECT_VER 是同一串，登录上报、管理页和 esp_app_desc 才对得上。
+if(DEFINED OIH_FW_VERSION AND NOT "${OIH_FW_VERSION}" STREQUAL "")
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC "OIH_GATEWAY_VERSION=\"${OIH_FW_VERSION}\"")
+endif()
+
 # ---- 编译期配置：Kconfig → oih_config.h 的宏 ----
 # PUBLIC：固件应用层看到的缺省值与核心一致。
 target_compile_definitions(${COMPONENT_LIB} PUBLIC

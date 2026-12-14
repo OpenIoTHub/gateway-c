@@ -20,13 +20,15 @@ idf_component_register(
         "mdns_svc.c"
         "factory_reset.c"
         "qemu_diag.c"
+        "fw_index.c"
+        "fw_update.c"
     INCLUDE_DIRS "."
     EMBED_TXTFILES "web_i18n.js" "page_index.html" "page_ota.html" "page_portal.html"
     PRIV_REQUIRES
         oih_gateway
         nvs_flash esp_netif esp_event esp_wifi esp_eth esp_timer esp_system
-        esp_hw_support esp_http_server lwip wpa_supplicant bt
-        app_update esp_app_format esp_driver_gpio
+        esp_hw_support esp_http_server esp_http_client lwip wpa_supplicant bt
+        app_update esp_app_format esp_driver_gpio mbedtls
 )
 
 # 只有打开外置 PSRAM 的芯片才有 esp_psram 组件。C3 / C6 没有，不能写进固定依赖。

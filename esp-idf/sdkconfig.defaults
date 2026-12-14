@@ -11,6 +11,9 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # ---- 体积 ----
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 
+# 管理页用 HTTPS 对照发布站点并下载固件。根证书包是 mbedtls 的缺省，这里只钉住 HTTPS 客户端。
+CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
+
 # ---- 任务与套接字 ----
 # 主任务负责初始化 Wi-Fi / 配网页面，之后只做后台杂务
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144

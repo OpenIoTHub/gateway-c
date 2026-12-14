@@ -45,9 +45,18 @@ jobs:
         chip: [esp32, esp32s3, esp32c3, esp32c6, esp32c5]
     steps:
       - uses: actions/checkout@v4
+      - name: 发布版本
+        id: ver
+        run: |
+          # 提交的 UTC 日期加短提交号。各芯片共用这一串，重跑同一提交也不会变。
+          ts="$(git show -s --format=%ct HEAD)"
+          day="$(date -u -d "@${ts}" +%Y%m%d)"
+          echo "fw=${day}-${GITHUB_SHA::7}" >>"$GITHUB_OUTPUT"
+          echo "版本 ${day}-${GITHUB_SHA::7}"
       - name: 构建
         env:
           OIH_FW_COMMIT: ${{ github.sha }}
+          OIH_FW_VERSION: ${{ steps.ver.outputs.fw }}
         run: esp-idf/tools/build-firmware.sh "${{ matrix.chip }}" dist/firmware
       - uses: actions/upload-artifact@v4
         with:

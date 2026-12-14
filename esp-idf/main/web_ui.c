@@ -25,6 +25,9 @@
 
 #include "app_config.h"
 #include "web_i18n.h"
+#if CONFIG_OIH_APP_OTA
+#include "fw_update.h"
+#endif
 #include "app_gateway.h"
 #if CONFIG_OIH_APP_CLOUD_LOGIN
 #include "autosetup.h"
@@ -512,6 +515,9 @@ static esp_err_t ota_post(httpd_req_t *req)
     if (!authorized(req)) {
         return ESP_OK;
     }
+    if (fw_update_busy()) {
+        return send_text(req, "503 Service Unavailable", "正在升级，请稍候");
+    }
     upd = oih_esp_next_update_partition();
     if (!upd) {
         return send_text(req, "500 Internal Server Error", "分区表里没有可用的 OTA 分区");
@@ -562,6 +568,42 @@ static esp_err_t ota_post(httpd_req_t *req)
     vTaskDelay(pdMS_TO_TICKS(1500));
     esp_restart();
     return ESP_OK;
+}
+
+static esp_err_t firmware_get(httpd_req_t *req)
+{
+    char body[384];
+
+    if (fw_update_query(body, sizeof(body)) != ESP_OK) {
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t ota_fetch_post(httpd_req_t *req)
+{
+    char msg[160];
+    esp_err_t rc;
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
+        return ESP_OK;
+    }
+    rc = fw_update_apply(msg, sizeof(msg));
+    if (rc == ESP_OK) {
+        send_text(req, "200 OK", msg);
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        esp_restart();
+        return ESP_OK;
+    }
+    if (rc == ESP_ERR_INVALID_STATE) {
+        return send_text(req, "409 Conflict", msg);
+    }
+    return send_text(req, "502 Bad Gateway", msg[0] ? msg : "固件下载失败");
 }
 
 #endif /* CONFIG_OIH_APP_OTA */
@@ -785,6 +827,8 @@ esp_err_t web_ui_start(int port)
 #if CONFIG_OIH_APP_OTA
         { .uri = "/ota", .method = HTTP_GET, .handler = ota_page_get },
         { .uri = "/ota", .method = HTTP_POST, .handler = ota_post },
+        { .uri = "/api/firmware", .method = HTTP_GET, .handler = firmware_get },
+        { .uri = "/ota/fetch", .method = HTTP_POST, .handler = ota_fetch_post },
 #endif
     };
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -801,7 +845,7 @@ esp_err_t web_ui_start(int port)
     if (oih_pal_thread_stack_external()) {
         cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     }
-    cfg.max_uri_handlers = 16;
+    cfg.max_uri_handlers = 20; /* /api/firmware 与 /ota/fetch 算在内 */
     err = httpd_start(&srv, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "内置网页启动失败：%s", esp_err_to_name(err));

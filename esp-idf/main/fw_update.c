@@ -1,0 +1,617 @@
+/*
+ * 从发布站点下载本芯片的应用镜像并写入下一 OTA 分区。
+ *
+ * 清单是 firmware/index.json（build_site.py 生成）。设备只接受其中
+ * gateway-c-<芯片>-app.bin 这一条，不跟随重定向，证书用 ESP-IDF 自带的根证书包。
+ * 写 Flash 会关缓存，数据缓冲放在片内，写入改到片内栈线程（与网页上传同一条路）。
+ */
+#include "fw_update.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "sdkconfig.h"
+
+#if CONFIG_OIH_APP_OTA
+
+#include "fw_index.h"
+
+#include "esp_app_desc.h"
+#include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_timer.h"
+#include "freertos/idf_additions.h"
+
+#include "pal_esp.h"
+
+static const char *TAG = "fw";
+
+#define INDEX_MAX (16 * 1024)
+#define READ_CHUNK 2048
+#define QUERY_CACHE_US (60LL * 1000000LL)
+
+static int s_busy;
+static int s_cache_ok;
+static int64_t s_cache_us;
+static char s_cache[384];
+
+int fw_update_busy(void)
+{
+    return s_busy;
+}
+
+static void set_msg(char *msg, size_t cap, const char *s)
+{
+    if (!msg || cap == 0) {
+        return;
+    }
+    snprintf(msg, cap, "%s", s ? s : "");
+}
+
+/* 版本号来自我们自己的构建，这里再滤一遍，避免拼进 JSON 时打断引号。 */
+static void json_copy(char *dst, size_t cap, const char *src)
+{
+    size_t i = 0;
+
+    if (!src) {
+        src = "";
+    }
+    while (*src && i + 2 < cap) {
+        unsigned char c = (unsigned char)*src++;
+        if (c < 0x20 || c == '"' || c == '\\') {
+            continue;
+        }
+        dst[i++] = (char)c;
+    }
+    dst[i] = '\0';
+}
+
+static void offer_json(const char *current, const oih_fw_offer_t *offer, const char *error, char *out, size_t cap)
+{
+    char cur[40], latest[40];
+    int n;
+
+    json_copy(cur, sizeof(cur), current);
+    json_copy(latest, sizeof(latest), offer ? offer->version : "");
+    n = snprintf(out, cap,
+                 "{\"current\":\"%s\",\"latest\":\"%s\",\"update\":%s,\"chip\":\"%s\",\"size\":%lu,\"error\":\"%s\"}",
+                 cur, latest, (offer && offer->update) ? "true" : "false", CONFIG_IDF_TARGET,
+                 offer ? (unsigned long)offer->size : 0ul, error ? error : "");
+    if (n < 0 || (size_t)n >= cap) {
+        snprintf(out, cap, "{\"current\":\"\",\"latest\":\"\",\"update\":false,\"chip\":\"\",\"size\":0,\"error\":\"%s\"}",
+                 "固件清单无效");
+    }
+}
+
+static void https_close(esp_http_client_handle_t client)
+{
+    if (!client) {
+        return;
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+}
+
+static esp_err_t https_open(const char *url, esp_http_client_handle_t *out, int64_t *content_len)
+{
+    const esp_app_desc_t *desc = esp_app_get_description();
+    char ua[72];
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .timeout_ms = 20000,
+        .buffer_size = 1024,
+        .buffer_size_tx = 512,
+        .disable_auto_redirect = true,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .user_agent = ua,
+    };
+    esp_http_client_handle_t client;
+    int64_t hdr;
+    int status;
+
+    snprintf(ua, sizeof(ua), "gateway-c/%s (%s)", desc->version, CONFIG_IDF_TARGET);
+    client = esp_http_client_init(&cfg);
+    if (!client) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_http_client_set_header(client, "Cache-Control", "no-cache");
+    if (esp_http_client_open(client, 0) != ESP_OK) {
+        ESP_LOGW(TAG, "连接失败：%s", url);
+        https_close(client);
+        return ESP_FAIL;
+    }
+    hdr = esp_http_client_fetch_headers(client);
+    status = esp_http_client_get_status_code(client);
+    if (hdr < 0 || status != 200) {
+        ESP_LOGW(TAG, "HTTP %d（%s）", status, url);
+        https_close(client);
+        return ESP_FAIL;
+    }
+    *out = client;
+    *content_len = esp_http_client_get_content_length(client);
+    return ESP_OK;
+}
+
+/* 读到 EOF。cap 含结尾的 NUL 之外的正文上限；超出返回 ESP_ERR_INVALID_SIZE。 */
+static esp_err_t https_read_body(esp_http_client_handle_t client, char **out, size_t cap)
+{
+    char *buf = (char *)malloc(cap + 1);
+    size_t got = 0;
+    int again = 0;
+
+    *out = NULL;
+    if (!buf) {
+        return ESP_ERR_NO_MEM;
+    }
+    while (got < cap) {
+        int n = esp_http_client_read(client, buf + got, (int)(cap - got));
+        if (n == -ESP_ERR_HTTP_EAGAIN) {
+            if (++again > 3) {
+                free(buf);
+                return ESP_ERR_TIMEOUT;
+            }
+            continue;
+        }
+        again = 0;
+        if (n < 0) {
+            free(buf);
+            return ESP_FAIL;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+    if (got == cap) {
+        char extra;
+        int n = esp_http_client_read(client, &extra, 1);
+        if (n > 0) {
+            free(buf);
+            return ESP_ERR_INVALID_SIZE;
+        }
+    }
+    buf[got] = '\0';
+    *out = buf;
+    return ESP_OK;
+}
+
+static int index_url_ok(const char *url)
+{
+    const char *slash;
+    size_t n;
+
+    if (!url) {
+        return 0;
+    }
+    n = strlen(url);
+    if (n < 20 || n > 160 || strncmp(url, "https://", 8) != 0) {
+        return 0;
+    }
+    slash = strrchr(url, '/');
+    return slash && strcmp(slash + 1, "index.json") == 0;
+}
+
+/* rel 形如 esp32c3/gateway-c-esp32c3-app.bin，拼在 index.json 所在目录下。 */
+static int app_url(const char *index_url, const char *rel, char *out, size_t cap)
+{
+    const char *slash = strrchr(index_url, '/');
+    size_t prefix, reln;
+
+    if (!slash || !rel || strstr(rel, "..") || rel[0] == '/' || strchr(rel, '\\') || strchr(rel, '?')) {
+        return -1;
+    }
+    prefix = (size_t)(slash - index_url + 1);
+    reln = strlen(rel);
+    if (prefix + reln + 1 > cap) {
+        return -1;
+    }
+    memcpy(out, index_url, prefix);
+    memcpy(out + prefix, rel, reln + 1);
+    return 0;
+}
+
+static esp_err_t load_offer(oih_fw_offer_t *offer, char *err, size_t errcap)
+{
+    const esp_app_desc_t *desc = esp_app_get_description();
+    const char *index_url = CONFIG_OIH_APP_FW_INDEX_URL;
+    esp_http_client_handle_t client = NULL;
+    int64_t clen = -1;
+    char *body = NULL;
+    int parsed;
+    esp_err_t rc;
+
+    memset(offer, 0, sizeof(*offer));
+    if (!index_url_ok(index_url)) {
+        ESP_LOGE(TAG, "固件清单地址无效");
+        set_msg(err, errcap, "暂时无法检查更新");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "检查更新 %s（本机 %s）", index_url, desc->version);
+    rc = https_open(index_url, &client, &clen);
+    if (rc != ESP_OK) {
+        set_msg(err, errcap, "暂时无法检查更新");
+        return rc;
+    }
+    if (clen > INDEX_MAX) {
+        https_close(client);
+        set_msg(err, errcap, "固件清单无效");
+        return ESP_FAIL;
+    }
+    rc = https_read_body(client, &body, INDEX_MAX);
+    https_close(client);
+    if (rc != ESP_OK || !body) {
+        free(body);
+        set_msg(err, errcap, rc == ESP_ERR_NO_MEM ? "内存不足，无法下载固件" : "暂时无法检查更新");
+        return rc == ESP_OK ? ESP_FAIL : rc;
+    }
+    parsed = oih_fw_index_offer(body, CONFIG_IDF_TARGET, desc->version, offer);
+    free(body);
+    if (parsed == OIH_FW_INDEX_NO_CHIP) {
+        set_msg(err, errcap, "站点上没有本芯片的固件");
+        return ESP_FAIL;
+    }
+    if (parsed != OIH_FW_INDEX_OK) {
+        set_msg(err, errcap, "固件清单无效");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t do_query(char *out, size_t cap)
+{
+    const esp_app_desc_t *desc = esp_app_get_description();
+    oih_fw_offer_t offer;
+    char err[64];
+    esp_err_t rc;
+
+    err[0] = '\0';
+    rc = load_offer(&offer, err, sizeof(err));
+    if (rc != ESP_OK) {
+        offer_json(desc->version, NULL, err[0] ? err : "暂时无法检查更新", out, cap);
+        return ESP_OK;
+    }
+    offer_json(desc->version, &offer, "", out, cap);
+    if (strlen(out) + 1 <= sizeof(s_cache)) {
+        memcpy(s_cache, out, strlen(out) + 1);
+        s_cache_us = esp_timer_get_time();
+        s_cache_ok = 1;
+    }
+    ESP_LOGI(TAG, "发布版本 %s，%s", offer.version, offer.update ? "可更新" : "已是最新");
+    return ESP_OK;
+}
+
+/* 写 Flash 关缓存。参数先抄进片内栈再调用，缓冲本身也必须在片内。 */
+typedef struct {
+    const esp_partition_t *part;
+    size_t size;
+    esp_ota_handle_t handle;
+    const void *buf;
+    esp_err_t err;
+} ota_job_t;
+
+static int ota_begin_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    const esp_partition_t *part = a->part;
+    size_t size = a->size;
+    esp_ota_handle_t h = 0;
+    a->err = esp_ota_begin(part, size, &h);
+    a->handle = h;
+    return 0;
+}
+
+static int ota_write_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    esp_ota_handle_t h = a->handle;
+    const void *buf = a->buf;
+    size_t n = a->size;
+    a->err = esp_ota_write(h, buf, n);
+    return 0;
+}
+
+static int ota_end_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    esp_ota_handle_t h = a->handle;
+    a->err = esp_ota_end(h);
+    return 0;
+}
+
+static int ota_abort_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    esp_ota_handle_t h = a->handle;
+    a->err = esp_ota_abort(h);
+    return 0;
+}
+
+static int ota_boot_job(void *p)
+{
+    ota_job_t *a = (ota_job_t *)p;
+    const esp_partition_t *part = a->part;
+    a->err = esp_ota_set_boot_partition(part);
+    return 0;
+}
+
+static esp_err_t ota_call_begin(const esp_partition_t *part, size_t size, esp_ota_handle_t *out)
+{
+    ota_job_t a = {.part = part, .size = size};
+    oih_esp_call_internal(ota_begin_job, &a);
+    *out = a.handle;
+    return a.err;
+}
+
+static esp_err_t ota_call_write(esp_ota_handle_t handle, const void *buf, size_t n)
+{
+    ota_job_t a = {.handle = handle, .buf = buf, .size = n};
+    oih_esp_call_internal(ota_write_job, &a);
+    return a.err;
+}
+
+static esp_err_t ota_call_end(esp_ota_handle_t handle)
+{
+    ota_job_t a = {.handle = handle};
+    oih_esp_call_internal(ota_end_job, &a);
+    return a.err;
+}
+
+static esp_err_t ota_call_abort(esp_ota_handle_t handle)
+{
+    ota_job_t a = {.handle = handle};
+    oih_esp_call_internal(ota_abort_job, &a);
+    return a.err;
+}
+
+static esp_err_t ota_call_set_boot(const esp_partition_t *part)
+{
+    ota_job_t a = {.part = part};
+    oih_esp_call_internal(ota_boot_job, &a);
+    return a.err;
+}
+
+static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partition_t *part, size_t expect, char *msg,
+                              size_t cap)
+{
+    esp_ota_handle_t handle = 0;
+    esp_err_t err;
+    char *buf;
+    size_t got = 0;
+    size_t mark = 0;
+    int again = 0;
+
+    /* ≤ SPIRAM_MALLOC_ALWAYSINTERNAL：写 Flash 关缓存时驱动会读这块缓冲。 */
+    buf = (char *)heap_caps_malloc(READ_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!buf) {
+        set_msg(msg, cap, "内存不足，无法下载固件");
+        return ESP_ERR_NO_MEM;
+    }
+    err = ota_call_begin(part, expect, &handle);
+    if (err != ESP_OK) {
+        free(buf);
+        ESP_LOGE(TAG, "ota_begin：%s", esp_err_to_name(err));
+        set_msg(msg, cap, err == ESP_ERR_NO_MEM ? "内存不足，无法下载固件" : "升级失败：不是本芯片的固件，或写入 Flash 出错");
+        return err;
+    }
+    while (got < expect) {
+        int want = (int)(expect - got);
+        int n;
+        if (want > READ_CHUNK) {
+            want = READ_CHUNK;
+        }
+        n = esp_http_client_read(client, buf, want);
+        if (n == -ESP_ERR_HTTP_EAGAIN) {
+            if (++again > 3) {
+                n = -1;
+            } else {
+                continue;
+            }
+        }
+        again = 0;
+        if (n <= 0) {
+            ota_call_abort(handle);
+            free(buf);
+            ESP_LOGW(TAG, "下载中断，已写入 %u / %u", (unsigned)got, (unsigned)expect);
+            set_msg(msg, cap, "升级失败：下载中断");
+            return ESP_FAIL;
+        }
+        err = ota_call_write(handle, buf, (size_t)n);
+        if (err != ESP_OK) {
+            ota_call_abort(handle);
+            free(buf);
+            ESP_LOGE(TAG, "ota_write：%s", esp_err_to_name(err));
+            set_msg(msg, cap, "升级失败：不是本芯片的固件，或写入 Flash 出错");
+            return err;
+        }
+        got += (size_t)n;
+        if (got - mark >= 65536 || got == expect) {
+            mark = got;
+            ESP_LOGI(TAG, "已写入 %u / %u", (unsigned)got, (unsigned)expect);
+        }
+    }
+    free(buf);
+    err = ota_call_end(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "ota_end：%s", esp_err_to_name(err));
+        set_msg(msg, cap, "升级失败：固件校验未通过");
+        return err;
+    }
+    err = ota_call_set_boot(part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "set_boot：%s", esp_err_to_name(err));
+        set_msg(msg, cap, "升级失败：固件校验未通过");
+        return err;
+    }
+    set_msg(msg, cap, "升级成功，设备正在重启…");
+    return ESP_OK;
+}
+
+static esp_err_t do_apply(char *msg, size_t cap)
+{
+    const esp_partition_t *part;
+    oih_fw_offer_t offer;
+    char err[64];
+    char url[192];
+    esp_http_client_handle_t client = NULL;
+    int64_t clen = -1;
+    esp_err_t rc;
+
+    s_cache_ok = 0;
+    err[0] = '\0';
+    rc = load_offer(&offer, err, sizeof(err));
+    if (rc != ESP_OK) {
+        set_msg(msg, cap, err[0] ? err : "暂时无法检查更新");
+        return rc == ESP_ERR_NO_MEM ? rc : ESP_FAIL;
+    }
+    if (!offer.update) {
+        set_msg(msg, cap, "已是最新固件");
+        return ESP_ERR_INVALID_STATE;
+    }
+    part = oih_esp_next_update_partition();
+    if (!part) {
+        set_msg(msg, cap, "分区表里没有可用的 OTA 分区");
+        return ESP_FAIL;
+    }
+    if (offer.size == 0 || offer.size > part->size) {
+        set_msg(msg, cap, "固件大小不合法（为空或超过 OTA 分区）");
+        return ESP_FAIL;
+    }
+    if (app_url(CONFIG_OIH_APP_FW_INDEX_URL, offer.path, url, sizeof(url)) != 0) {
+        set_msg(msg, cap, "固件清单无效");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "下载 %s（%u 字节）→ 分区 %s", url, (unsigned)offer.size, part->label);
+    rc = https_open(url, &client, &clen);
+    if (rc != ESP_OK) {
+        set_msg(msg, cap, rc == ESP_ERR_NO_MEM ? "内存不足，无法下载固件" : "固件下载失败");
+        return rc;
+    }
+    if (clen >= 0 && (uint64_t)clen != (uint64_t)offer.size) {
+        https_close(client);
+        ESP_LOGW(TAG, "Content-Length %ld 与清单 %u 不一致", (long)clen, (unsigned)offer.size);
+        set_msg(msg, cap, "下载的固件与清单不一致");
+        return ESP_FAIL;
+    }
+    rc = stream_image(client, part, offer.size, msg, cap);
+    https_close(client);
+    return rc;
+}
+
+typedef struct {
+    int op; /* 0 查询，1 下载写入 */
+    char *buf;
+    size_t cap;
+    esp_err_t err;
+    SemaphoreHandle_t done;
+} fw_job_t;
+
+static void fw_worker(void *arg)
+{
+    fw_job_t *job = (fw_job_t *)arg;
+
+    job->err = job->op == 0 ? do_query(job->buf, job->cap) : do_apply(job->buf, job->cap);
+    xSemaphoreGive(job->done);
+    /* 停在这里，等创建者用 vTaskDeleteWithCaps 回收片内栈。 */
+    for (;;) {
+        vTaskSuspend(NULL);
+    }
+}
+
+static esp_err_t run_job(int op, char *buf, size_t cap)
+{
+    fw_job_t job;
+    TaskHandle_t task = NULL;
+    const esp_app_desc_t *desc = esp_app_get_description();
+
+    memset(&job, 0, sizeof(job));
+    job.op = op;
+    job.buf = buf;
+    job.cap = cap;
+    job.err = ESP_FAIL;
+    job.done = xSemaphoreCreateBinary();
+    if (!job.done) {
+        if (op == 0) {
+            offer_json(desc->version, NULL, "内存不足，无法下载固件", buf, cap);
+            return ESP_OK;
+        }
+        set_msg(buf, cap, "内存不足，无法下载固件");
+        return ESP_ERR_NO_MEM;
+    }
+    /* TLS 握手的栈和云端登录同一量级。只在这一次检查或升级里占用，放在片内，写 Flash 时碰不到 PSRAM。 */
+    if (xTaskCreateWithCaps(fw_worker, "fw_upd", 12288, &job, 5, &task, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+        vSemaphoreDelete(job.done);
+        ESP_LOGW(TAG, "升级任务创建失败");
+        if (op == 0) {
+            offer_json(desc->version, NULL, "内存不足，无法下载固件", buf, cap);
+            return ESP_OK;
+        }
+        set_msg(buf, cap, "内存不足，无法下载固件");
+        return ESP_ERR_NO_MEM;
+    }
+    xSemaphoreTake(job.done, portMAX_DELAY);
+    vTaskDelay(pdMS_TO_TICKS(10)); /* 等工作任务进入 vTaskSuspend，再删掉它的片内栈 */
+    vTaskDeleteWithCaps(task);
+    vSemaphoreDelete(job.done);
+    return job.err;
+}
+
+esp_err_t fw_update_query(char *out, size_t cap)
+{
+    int64_t now;
+
+    if (!out || cap < 80) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    now = esp_timer_get_time();
+    if (s_cache_ok && now >= s_cache_us && now - s_cache_us < QUERY_CACHE_US && strlen(s_cache) + 1 <= cap) {
+        memcpy(out, s_cache, strlen(s_cache) + 1);
+        return ESP_OK;
+    }
+    return run_job(0, out, cap);
+}
+
+esp_err_t fw_update_apply(char *msg, size_t cap)
+{
+    esp_err_t rc;
+
+    if (!msg || cap < 16) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_busy) {
+        set_msg(msg, cap, "正在升级，请稍候");
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_busy = 1;
+    rc = run_job(1, msg, cap);
+    if (rc != ESP_OK) {
+        s_busy = 0;
+    }
+    return rc;
+}
+
+#else /* !CONFIG_OIH_APP_OTA */
+
+int fw_update_busy(void)
+{
+    return 0;
+}
+
+esp_err_t fw_update_query(char *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t fw_update_apply(char *msg, size_t cap)
+{
+    (void)msg;
+    (void)cap;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+#endif /* CONFIG_OIH_APP_OTA */

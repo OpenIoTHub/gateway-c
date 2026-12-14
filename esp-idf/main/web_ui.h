@@ -12,7 +12,9 @@
  *   POST /token_delete       删除一份已保存的配置（请求体为 RunId）
  *   POST /config_use         改用已保存的配置登录（旧的退出登录但仍保留）
  *   POST /cloud_login        向管理后端申请一份新配置并登录
- *   GET  /ota  POST /ota     固件升级（CONFIG_OIH_APP_OTA）
+ *   GET  /ota  POST /ota     固件升级（CONFIG_OIH_APP_OTA）：上传，或由设备从发布站点下载
+ *   GET  /api/firmware       对照发布站点，JSON：current / latest / update
+ *   POST /ota/fetch          下载发布固件并写入（确认后；进行中请勿断电）
  *   POST /factory_reset      恢复出厂
  *
  * 前两个路由与 gateway-go 一致。POST 路由在设置了 CONFIG_OIH_APP_WEB_PASSWORD 时需要

@@ -35,6 +35,10 @@ oih_add_test(test_access_log)  # 访问日志：环形缓冲、target 整理、J
 oih_add_test(test_prov_ble ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/prov_ble_proto.c)
 target_include_directories(test_prov_ble PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
+# 发布站点 firmware/index.json：认本芯片的应用镜像，决定要不要提示更新
+oih_add_test(test_fw_index ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/fw_index.c)
+target_include_directories(test_fw_index PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
 # 转发缓冲按实测内存取值：纯计算，不依赖 ESP-IDF
 oih_add_test(test_fwd_cache ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/fwd_cache.c)
 target_include_directories(test_fwd_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)

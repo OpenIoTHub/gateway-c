@@ -115,6 +115,18 @@ menu "OpenIoTHub gateway firmware"
     config OIH_APP_OTA
         bool "Firmware upgrade from the web page (/ota)"
         default y
+        help
+            管理页可以上传固件，也可以对照发布站点检查版本，由设备自己下载并写入。
+
+    config OIH_APP_FW_INDEX_URL
+        string "Published firmware index URL"
+        depends on OIH_APP_OTA
+        default "https://flash-gateway.pages.dev/firmware/index.json"
+        help
+            发布站点 https://flash-gateway.pages.dev/ 上的 firmware/index.json。
+            设备用其中的 version 判断自己是不是最新发布固件，并下载本芯片的
+            gateway-c-<芯片>-app.bin。必须以 https:// 开头，并以 /index.json 结尾。
+            下载不跟随重定向，证书用 ESP-IDF 自带的根证书包校验。
 
     config OIH_APP_CLOUD_LOGIN
         bool "Fetch a gateway token from the management server on the web page"

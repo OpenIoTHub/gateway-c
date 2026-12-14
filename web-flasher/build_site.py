@@ -115,8 +115,9 @@ def main() -> None:
 
     version = chips[0]["version"]
     commit = next((c["commit"] for c in chips if c.get("commit")), "")
-    # 清单里的版本带上提交号：同一个版本号下的不同构建在刷机对话框里分得开
-    shown = f"{version}+{commit[:7]}" if commit else version
+    # 发布版本已经是「日期-短提交号」时不再重复拼一次
+    short = commit[:7] if commit else ""
+    shown = f"{version}+{short}" if short and short not in version else version
     manifest = {
         "name": "OpenIoTHub Gateway",
         "version": shown,

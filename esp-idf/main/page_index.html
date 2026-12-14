@@ -22,6 +22,13 @@ small{color:#888}
 <body>
 <div class="bar"><label id="lang-label" for="lang">Language</label><select id="lang"></select></div>
 <h2 id="title">OpenIoTHub gateway</h2>
+<div class="card" id="fwbox" style="display:none">
+<b id="fw-title">New firmware</b>
+<p id="fw-msg"></p>
+<p class="bad" id="fw-warn"></p>
+<button id="btn-fw" onclick="fwUpdate()">Download and update</button>
+<div id="fwst"></div>
+</div>
 <div id="servers"></div>
 <div class="card"><b id="cfg-title">Configuration</b>
 <p id="cfg-help">Get a new configuration from the server and log in. Switching to another saved configuration logs out of the current one but keeps it in the list.</p>
@@ -77,6 +84,7 @@ function apply() {
   setText("btn-forget", "wifiForget");
   setText("ota-link", "otaLink");
   setText("btn-reboot", "reboot");
+  renderFw();
   if (tk) tk.placeholder = L("tokPh");
   if (manual) manual.placeholder = L("wifiManual");
   if (pass) pass.placeholder = L("wifiPass");
@@ -192,10 +200,42 @@ function reboot() {
   if (!confirm(L("confirmReboot"))) return;
   post("/reboot", "1").then(function (x) { show("nmsg", x.t); });
 }
+var fwInfo = null;
+function renderFw() {
+  var box = document.getElementById("fwbox");
+  var btn = document.getElementById("btn-fw");
+  if (!box) return;
+  if (!fwInfo || !fwInfo.update) { box.style.display = "none"; return; }
+  box.style.display = "block";
+  setText("fw-title", "fwTitle");
+  document.getElementById("fw-msg").textContent = F("fwAvail", fwInfo);
+  setText("fw-warn", "fwWarn");
+  if (btn) btn.textContent = L("fwBtn");
+}
+function checkFw() {
+  fetch("/api/firmware").then(function (r) { return r.json(); }).then(function (f) {
+    fwInfo = f;
+    renderFw();
+  }).catch(function () {});
+}
+function fwUpdate() {
+  var btn = document.getElementById("btn-fw");
+  var st = document.getElementById("fwst");
+  var latest = (fwInfo && fwInfo.latest) || "";
+  if (!confirm(F("fwConfirm", { latest: latest }))) return;
+  if (btn) btn.disabled = true;
+  st.textContent = L("fwWorking");
+  post("/ota/fetch", "1").then(function (x) {
+    show("fwst", x.t);
+    if (!x.ok && btn) btn.disabled = false;
+  }).catch(function () { st.textContent = L("otaDropped"); });
+}
 OIH_WEB.bind(document.getElementById("lang"), function () { sig = null; apply(); load(); });
 apply();
 load();
+checkFw();
 setInterval(load, 5000);
+setInterval(checkFw, 30 * 60 * 1000);
 </script>
 </body>
 </html>
