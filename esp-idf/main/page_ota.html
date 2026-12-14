@@ -11,6 +11,7 @@ body{font-family:sans-serif;max-width:480px;margin:16px auto;padding:0 14px}
 .bar select{width:auto}
 input,button{width:100%;box-sizing:border-box;font-size:1em;padding:10px;margin:6px 0;border-radius:8px;border:1px solid #bbb}
 button{background:#07c160;color:#fff;border:0}button.d{background:#d33}
+button:disabled{opacity:.55}
 .bad{color:#d33}
 </style>
 </head>
@@ -49,10 +50,33 @@ function apply() {
   document.getElementById("back").textContent = L("back");
 }
 var fwInfo = null;
+var fwBusy = false;
+var fwPhase = null;
+function fwStatusText(o) {
+  if (!o || o.phase === "check") return L("fwChecking");
+  if (o.phase === "download") return OIH_WEB.fmt("fwDlPct", { n: o.pct != null ? o.pct : 0 });
+  if (o.phase === "downloaded") return L("fwDownloaded");
+  if (o.phase === "write") return L("fwWriting");
+  if (o.phase === "done") return L("fwDone");
+  if (o.phase === "error") return OIH_WEB.tr(o.msg || "");
+  return L("fwDownloading");
+}
 function renderNet() {
   var msg = document.getElementById("netmsg");
   var btn = document.getElementById("btn-net");
+  var st = document.getElementById("netst");
+  var up = document.getElementById("btn-up");
+  var file = document.getElementById("f");
   if (!msg || !btn) return;
+  if (up) up.disabled = !!fwBusy;
+  if (file) file.disabled = !!fwBusy;
+  if (fwBusy) {
+    btn.style.display = "block";
+    btn.disabled = true;
+    btn.textContent = L("fwBtn");
+    if (st && fwPhase) st.textContent = fwStatusText(fwPhase);
+    return;
+  }
   if (!fwInfo) {
     msg.textContent = L("fwChecking");
     btn.style.display = "none";
@@ -73,29 +97,75 @@ function renderNet() {
     msg.textContent = OIH_WEB.fmt("fwLatest", { version: fwInfo.latest || fwInfo.current || BOOT.version });
     btn.style.display = "none";
   }
+  if (st && fwPhase && fwPhase.phase === "error") st.textContent = fwStatusText(fwPhase);
 }
 function checkFw() {
+  if (fwBusy) return;
   fetch("/api/firmware").then(function (r) { return r.json(); }).then(function (f) {
+    if (fwBusy) return;
     fwInfo = f || {};
     renderNet();
   }).catch(function () {
+    if (fwBusy) return;
     fwInfo = { failed: true, update: false };
     renderNet();
   });
+}
+function readFwLines(resp, onLine) {
+  if (!resp.body || typeof TextDecoder === "undefined") {
+    return resp.text().then(function (t) {
+      t.split("\n").forEach(function (line) { if (line) onLine(line); });
+    });
+  }
+  var reader = resp.body.getReader();
+  var dec = new TextDecoder();
+  var buf = "";
+  function pump() {
+    return reader.read().then(function (part) {
+      var i;
+      if (part.value) buf += dec.decode(part.value, { stream: !part.done });
+      while ((i = buf.indexOf("\n")) >= 0) {
+        var line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (line) onLine(line);
+      }
+      if (!part.done) return pump();
+    });
+  }
+  return pump();
 }
 function fwUpdate() {
   var btn = document.getElementById("btn-net");
   var st = document.getElementById("netst");
   var latest = (fwInfo && fwInfo.latest) || "";
+  if (fwBusy) return;
   if (!confirm(OIH_WEB.fmt("fwConfirm", { latest: latest }))) return;
+  fwBusy = true;
+  fwPhase = { phase: "check" };
   btn.disabled = true;
-  st.textContent = L("fwWorking");
+  document.getElementById("btn-up").disabled = true;
+  document.getElementById("f").disabled = true;
+  st.textContent = fwStatusText(fwPhase);
   fetch("/ota/fetch", { method: "POST", body: "1" }).then(function (r) {
-    return r.text().then(function (t) { return { ok: r.ok, t: t }; });
-  }).then(function (x) {
-    st.textContent = OIH_WEB.tr(x.t);
-    if (!x.ok) btn.disabled = false;
-  }).catch(function () { st.textContent = L("otaDropped"); });
+    if (!r.ok) {
+      return r.text().then(function (t) {
+        fwPhase = { phase: "error", msg: t };
+        st.textContent = OIH_WEB.tr(t);
+        fwBusy = false;
+        renderNet();
+      });
+    }
+    return readFwLines(r, function (line) {
+      var o;
+      try { o = JSON.parse(line); } catch (e) { o = { phase: "error", msg: line }; }
+      fwPhase = o;
+      st.textContent = fwStatusText(o);
+      if (o.phase === "error") { fwBusy = false; renderNet(); }
+    });
+  }).catch(function () {
+    if (fwPhase && fwPhase.phase === "done") return;
+    st.textContent = L("otaDropped");
+  });
 }
 function up() {
   var f = document.getElementById("f").files[0];

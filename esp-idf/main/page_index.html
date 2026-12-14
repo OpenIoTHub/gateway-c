@@ -14,6 +14,7 @@ img{display:block;width:min(70vw,300px);height:auto;margin:8px auto}
 .ok{color:#07c160}.bad{color:#d33}.tip{color:green;text-align:center;margin:6px 0}
 select,textarea,input,button{width:100%;box-sizing:border-box;font-size:1em;padding:8px;margin:4px 0;border-radius:8px;border:1px solid #bbb}
 button{background:#07c160;color:#fff;border:0}button.d{background:#d33;width:auto;padding:4px 10px}
+button:disabled{opacity:.55}
 button.alt{background:#444}#wbox{display:none}
 .bar select{width:auto}
 small{color:#888}
@@ -201,34 +202,99 @@ function reboot() {
   post("/reboot", "1").then(function (x) { show("nmsg", x.t); });
 }
 var fwInfo = null;
+var fwBusy = false;
+var fwPhase = null;
+function fwStatusText(o) {
+  if (!o || o.phase === "check") return L("fwChecking");
+  if (o.phase === "download") return F("fwDlPct", { n: o.pct != null ? o.pct : 0 });
+  if (o.phase === "downloaded") return L("fwDownloaded");
+  if (o.phase === "write") return L("fwWriting");
+  if (o.phase === "done") return L("fwDone");
+  if (o.phase === "error") return OIH_WEB.tr(o.msg || "");
+  return L("fwDownloading");
+}
 function renderFw() {
   var box = document.getElementById("fwbox");
   var btn = document.getElementById("btn-fw");
+  var st = document.getElementById("fwst");
   if (!box) return;
+  if (fwBusy) {
+    box.style.display = "block";
+    setText("fw-title", "fwTitle");
+    setText("fw-warn", "fwWarn");
+    if (btn) { btn.disabled = true; btn.textContent = L("fwBtn"); }
+    if (st && fwPhase) st.textContent = fwStatusText(fwPhase);
+    return;
+  }
   if (!fwInfo || !fwInfo.update) { box.style.display = "none"; return; }
   box.style.display = "block";
   setText("fw-title", "fwTitle");
   document.getElementById("fw-msg").textContent = F("fwAvail", fwInfo);
   setText("fw-warn", "fwWarn");
-  if (btn) btn.textContent = L("fwBtn");
+  if (btn) { btn.disabled = false; btn.textContent = L("fwBtn"); }
+  if (st && fwPhase && fwPhase.phase === "error") st.textContent = fwStatusText(fwPhase);
 }
 function checkFw() {
+  if (fwBusy) return;
   fetch("/api/firmware").then(function (r) { return r.json(); }).then(function (f) {
+    if (fwBusy) return;
     fwInfo = f;
     renderFw();
   }).catch(function () {});
+}
+function readFwLines(resp, onLine) {
+  if (!resp.body || typeof TextDecoder === "undefined") {
+    return resp.text().then(function (t) {
+      t.split("\n").forEach(function (line) { if (line) onLine(line); });
+    });
+  }
+  var reader = resp.body.getReader();
+  var dec = new TextDecoder();
+  var buf = "";
+  function pump() {
+    return reader.read().then(function (part) {
+      var i;
+      if (part.value) buf += dec.decode(part.value, { stream: !part.done });
+      while ((i = buf.indexOf("\n")) >= 0) {
+        var line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        if (line) onLine(line);
+      }
+      if (!part.done) return pump();
+    });
+  }
+  return pump();
 }
 function fwUpdate() {
   var btn = document.getElementById("btn-fw");
   var st = document.getElementById("fwst");
   var latest = (fwInfo && fwInfo.latest) || "";
+  if (fwBusy) return;
   if (!confirm(F("fwConfirm", { latest: latest }))) return;
+  fwBusy = true;
+  fwPhase = { phase: "check" };
   if (btn) btn.disabled = true;
-  st.textContent = L("fwWorking");
-  post("/ota/fetch", "1").then(function (x) {
-    show("fwst", x.t);
-    if (!x.ok && btn) btn.disabled = false;
-  }).catch(function () { st.textContent = L("otaDropped"); });
+  st.textContent = fwStatusText(fwPhase);
+  fetch("/ota/fetch", { method: "POST", body: "1" }).then(function (r) {
+    if (!r.ok) {
+      return r.text().then(function (t) {
+        fwPhase = { phase: "error", msg: t };
+        st.textContent = OIH_WEB.tr(t);
+        fwBusy = false;
+        if (btn) btn.disabled = false;
+      });
+    }
+    return readFwLines(r, function (line) {
+      var o;
+      try { o = JSON.parse(line); } catch (e) { o = { phase: "error", msg: line }; }
+      fwPhase = o;
+      st.textContent = fwStatusText(o);
+      if (o.phase === "error") { fwBusy = false; if (btn) btn.disabled = false; }
+    });
+  }).catch(function () {
+    if (fwPhase && fwPhase.phase === "done") return;
+    st.textContent = L("otaDropped");
+  });
 }
 OIH_WEB.bind(document.getElementById("lang"), function () { sig = null; apply(); load(); });
 apply();

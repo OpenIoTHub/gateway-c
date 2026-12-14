@@ -585,7 +585,10 @@ static esp_err_t firmware_get(httpd_req_t *req)
 static esp_err_t ota_fetch_post(httpd_req_t *req)
 {
     char msg[160];
-    esp_err_t rc;
+    char line[192];
+    int final = 0;
+    int send_ok = 1;
+    esp_err_t rc, step = ESP_FAIL;
 
     if (!authorized(req)) {
         return ESP_OK;
@@ -593,17 +596,33 @@ static esp_err_t ota_fetch_post(httpd_req_t *req)
     if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
         return ESP_OK;
     }
-    rc = fw_update_apply(msg, sizeof(msg));
-    if (rc == ESP_OK) {
-        send_text(req, "200 OK", msg);
-        vTaskDelay(pdMS_TO_TICKS(1500));
-        esp_restart();
-        return ESP_OK;
-    }
+    rc = fw_update_begin(msg, sizeof(msg));
     if (rc == ESP_ERR_INVALID_STATE) {
         return send_text(req, "409 Conflict", msg);
     }
-    return send_text(req, "502 Bad Gateway", msg[0] ? msg : "固件下载失败");
+    if (rc != ESP_OK) {
+        return send_text(req, "502 Bad Gateway", msg[0] ? msg : "固件下载失败");
+    }
+    /* 一行一个 JSON。浏览器边收边显示，按钮在这次请求结束前保持不可点。 */
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    while (!final) {
+        if (fw_update_next(line, sizeof(line), &final, &step) != ESP_OK) {
+            break;
+        }
+        if (send_ok && httpd_resp_send_chunk(req, line, strlen(line)) != ESP_OK) {
+            send_ok = 0; /* 页面关掉了也把升级做完 */
+        }
+    }
+    if (send_ok) {
+        httpd_resp_send_chunk(req, NULL, 0);
+    }
+    rc = fw_update_join();
+    if (rc == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        esp_restart();
+    }
+    return ESP_OK;
 }
 
 #endif /* CONFIG_OIH_APP_OTA */

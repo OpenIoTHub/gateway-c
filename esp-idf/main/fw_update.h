@@ -16,9 +16,15 @@ int fw_update_busy(void);
  * 查不到站点时 update 为 false、error 为简体中文说明，仍然返回 ESP_OK。 */
 esp_err_t fw_update_query(char *out, size_t cap);
 
-/* 重新拉取清单并下载写入。成功时 msg 为「升级成功，设备正在重启…」，返回 ESP_OK，调用方负责重启。
- * 已是最新、或已有一次升级在进行：ESP_ERR_INVALID_STATE。其它失败：ESP_FAIL 或 ESP_ERR_NO_MEM。
- * msg 都是简体中文，页面用 web_i18n.js 翻译。 */
-esp_err_t fw_update_apply(char *msg, size_t cap);
+/* 开始一次升级（后台任务）。ESP_OK 后用 fw_update_next 逐行取进度，最后 fw_update_join。
+ * 已在升级或内存不足时不启动任务，msg 是简体中文原因。 */
+esp_err_t fw_update_begin(char *msg, size_t cap);
+
+/* 取下一行 UTF-8 文本（一行一个 JSON，自带换行）。*final_out 为 1 时这是最后一行。
+ * phase 为 check / download / downloaded / write / done / error。 */
+esp_err_t fw_update_next(char *line, size_t cap, int *final_out, esp_err_t *err_out);
+
+/* 等后台任务停住并回收它。返回这次升级的结果；失败时清除“正在升级”。 */
+esp_err_t fw_update_join(void);
 
 #endif /* OIH_FW_UPDATE_H */

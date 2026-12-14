@@ -39,6 +39,21 @@ static int s_cache_ok;
 static int64_t s_cache_us;
 static char s_cache[384];
 
+/* 升级进度。网页在 httpd 任务里把这些行分块写回浏览器，下载本身在另一任务。 */
+#define FW_NOTE_LEN 192
+
+typedef struct {
+    char text[FW_NOTE_LEN];
+    int final;
+    esp_err_t err;
+} fw_note_t;
+
+static QueueHandle_t s_notes;
+static SemaphoreHandle_t s_worker_done;
+static TaskHandle_t s_worker;
+static esp_err_t s_worker_err;
+static int s_last_pct;
+
 int fw_update_busy(void)
 {
     return s_busy;
@@ -374,6 +389,48 @@ static esp_err_t ota_call_set_boot(const esp_partition_t *part)
     return a.err;
 }
 
+/* pct >= 0 是下载百分比，队列满了可以丢掉。阶段切换和最终结果必须送出。 */
+static void publish_phase(const char *phase, int pct, const char *msg, int final, esp_err_t err)
+{
+    fw_note_t note;
+    char body[160];
+
+    if (!s_notes || !phase) {
+        return;
+    }
+    if (msg && msg[0]) {
+        snprintf(body, sizeof(body), "{\"phase\":\"%s\",\"msg\":\"%s\"}", phase, msg);
+    } else if (pct >= 0) {
+        snprintf(body, sizeof(body), "{\"phase\":\"%s\",\"pct\":%d}", phase, pct);
+    } else {
+        snprintf(body, sizeof(body), "{\"phase\":\"%s\"}", phase);
+    }
+    memset(&note, 0, sizeof(note));
+    snprintf(note.text, sizeof(note.text), "%s\n", body);
+    note.final = final;
+    note.err = err;
+    /* 百分比可以丢掉；阶段切换和最后一行必须送到，否则页面会停在上一个状态。 */
+    xQueueSend(s_notes, &note, (final || pct < 0) ? portMAX_DELAY : 0);
+}
+
+static void note_download(size_t got, size_t expect)
+{
+    int pct;
+
+    if (expect == 0) {
+        return;
+    }
+    pct = (int)((got * 100u) / expect);
+    if (pct > 100) {
+        pct = 100;
+    }
+    if (pct < s_last_pct + 5 && got != expect) {
+        return;
+    }
+    s_last_pct = pct;
+    publish_phase("download", pct, NULL, 0, ESP_OK);
+}
+
 static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partition_t *part, size_t expect, char *msg,
                               size_t cap)
 {
@@ -388,6 +445,7 @@ static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partiti
     buf = (char *)heap_caps_malloc(READ_CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!buf) {
         set_msg(msg, cap, "内存不足，无法下载固件");
+        publish_phase("error", -1, msg, 1, ESP_ERR_NO_MEM);
         return ESP_ERR_NO_MEM;
     }
     err = ota_call_begin(part, expect, &handle);
@@ -395,6 +453,7 @@ static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partiti
         free(buf);
         ESP_LOGE(TAG, "ota_begin：%s", esp_err_to_name(err));
         set_msg(msg, cap, err == ESP_ERR_NO_MEM ? "内存不足，无法下载固件" : "升级失败：不是本芯片的固件，或写入 Flash 出错");
+        publish_phase("error", -1, msg, 1, err);
         return err;
     }
     while (got < expect) {
@@ -417,6 +476,7 @@ static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partiti
             free(buf);
             ESP_LOGW(TAG, "下载中断，已写入 %u / %u", (unsigned)got, (unsigned)expect);
             set_msg(msg, cap, "升级失败：下载中断");
+            publish_phase("error", -1, msg, 1, ESP_FAIL);
             return ESP_FAIL;
         }
         err = ota_call_write(handle, buf, (size_t)n);
@@ -425,6 +485,7 @@ static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partiti
             free(buf);
             ESP_LOGE(TAG, "ota_write：%s", esp_err_to_name(err));
             set_msg(msg, cap, "升级失败：不是本芯片的固件，或写入 Flash 出错");
+            publish_phase("error", -1, msg, 1, err);
             return err;
         }
         got += (size_t)n;
@@ -432,21 +493,27 @@ static esp_err_t stream_image(esp_http_client_handle_t client, const esp_partiti
             mark = got;
             ESP_LOGI(TAG, "已写入 %u / %u", (unsigned)got, (unsigned)expect);
         }
+        note_download(got, expect);
     }
     free(buf);
+    publish_phase("downloaded", -1, NULL, 0, ESP_OK);
+    publish_phase("write", -1, NULL, 0, ESP_OK);
     err = ota_call_end(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ota_end：%s", esp_err_to_name(err));
         set_msg(msg, cap, "升级失败：固件校验未通过");
+        publish_phase("error", -1, msg, 1, err);
         return err;
     }
     err = ota_call_set_boot(part);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "set_boot：%s", esp_err_to_name(err));
         set_msg(msg, cap, "升级失败：固件校验未通过");
+        publish_phase("error", -1, msg, 1, err);
         return err;
     }
     set_msg(msg, cap, "升级成功，设备正在重启…");
+    publish_phase("done", -1, NULL, 1, ESP_OK);
     return ESP_OK;
 }
 
@@ -462,38 +529,48 @@ static esp_err_t do_apply(char *msg, size_t cap)
 
     s_cache_ok = 0;
     err[0] = '\0';
+    publish_phase("check", -1, NULL, 0, ESP_OK);
     rc = load_offer(&offer, err, sizeof(err));
     if (rc != ESP_OK) {
         set_msg(msg, cap, err[0] ? err : "暂时无法检查更新");
+        publish_phase("error", -1, msg, 1, rc == ESP_ERR_NO_MEM ? rc : ESP_FAIL);
         return rc == ESP_ERR_NO_MEM ? rc : ESP_FAIL;
     }
     if (!offer.update) {
         set_msg(msg, cap, "已是最新固件");
+        publish_phase("error", -1, msg, 1, ESP_ERR_INVALID_STATE);
         return ESP_ERR_INVALID_STATE;
     }
     part = oih_esp_next_update_partition();
     if (!part) {
         set_msg(msg, cap, "分区表里没有可用的 OTA 分区");
+        publish_phase("error", -1, msg, 1, ESP_FAIL);
         return ESP_FAIL;
     }
     if (offer.size == 0 || offer.size > part->size) {
         set_msg(msg, cap, "固件大小不合法（为空或超过 OTA 分区）");
+        publish_phase("error", -1, msg, 1, ESP_FAIL);
         return ESP_FAIL;
     }
     if (app_url(CONFIG_OIH_APP_FW_INDEX_URL, offer.path, url, sizeof(url)) != 0) {
         set_msg(msg, cap, "固件清单无效");
+        publish_phase("error", -1, msg, 1, ESP_FAIL);
         return ESP_FAIL;
     }
     ESP_LOGI(TAG, "下载 %s（%u 字节）→ 分区 %s", url, (unsigned)offer.size, part->label);
+    s_last_pct = -1;
+    publish_phase("download", 0, NULL, 0, ESP_OK);
     rc = https_open(url, &client, &clen);
     if (rc != ESP_OK) {
         set_msg(msg, cap, rc == ESP_ERR_NO_MEM ? "内存不足，无法下载固件" : "固件下载失败");
+        publish_phase("error", -1, msg, 1, rc);
         return rc;
     }
     if (clen >= 0 && (uint64_t)clen != (uint64_t)offer.size) {
         https_close(client);
         ESP_LOGW(TAG, "Content-Length %ld 与清单 %u 不一致", (long)clen, (unsigned)offer.size);
         set_msg(msg, cap, "下载的固件与清单不一致");
+        publish_phase("error", -1, msg, 1, ESP_FAIL);
         return ESP_FAIL;
     }
     rc = stream_image(client, part, offer.size, msg, cap);
@@ -513,12 +590,39 @@ static void fw_worker(void *arg)
 {
     fw_job_t *job = (fw_job_t *)arg;
 
-    job->err = job->op == 0 ? do_query(job->buf, job->cap) : do_apply(job->buf, job->cap);
+    job->err = do_query(job->buf, job->cap);
     xSemaphoreGive(job->done);
     /* 停在这里，等创建者用 vTaskDeleteWithCaps 回收片内栈。 */
     for (;;) {
         vTaskSuspend(NULL);
     }
+}
+
+static char s_apply_msg[160];
+
+static void apply_worker(void *arg)
+{
+    (void)arg;
+    s_worker_err = do_apply(s_apply_msg, sizeof(s_apply_msg));
+    if (s_worker_done) {
+        xSemaphoreGive(s_worker_done);
+    }
+    for (;;) {
+        vTaskSuspend(NULL);
+    }
+}
+
+static void notes_stop(void)
+{
+    if (s_notes) {
+        vQueueDelete(s_notes);
+        s_notes = NULL;
+    }
+    if (s_worker_done) {
+        vSemaphoreDelete(s_worker_done);
+        s_worker_done = NULL;
+    }
+    s_worker = NULL;
 }
 
 static esp_err_t run_job(int op, char *buf, size_t cap)
@@ -574,10 +678,8 @@ esp_err_t fw_update_query(char *out, size_t cap)
     return run_job(0, out, cap);
 }
 
-esp_err_t fw_update_apply(char *msg, size_t cap)
+esp_err_t fw_update_begin(char *msg, size_t cap)
 {
-    esp_err_t rc;
-
     if (!msg || cap < 16) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -585,12 +687,66 @@ esp_err_t fw_update_apply(char *msg, size_t cap)
         set_msg(msg, cap, "正在升级，请稍候");
         return ESP_ERR_INVALID_STATE;
     }
+    s_notes = xQueueCreate(8, sizeof(fw_note_t));
+    s_worker_done = xSemaphoreCreateBinary();
+    if (!s_notes || !s_worker_done) {
+        notes_stop();
+        set_msg(msg, cap, "内存不足，无法下载固件");
+        return ESP_ERR_NO_MEM;
+    }
     s_busy = 1;
-    rc = run_job(1, msg, cap);
-    if (rc != ESP_OK) {
+    s_worker_err = ESP_FAIL;
+    s_worker = NULL;
+    s_last_pct = -1;
+    /* TLS 握手的栈和云端登录同一量级。只在这一次升级里占用，放在片内。 */
+    if (xTaskCreateWithCaps(apply_worker, "fw_upd", 12288, NULL, 5, &s_worker, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) !=
+        pdPASS) {
+        s_busy = 0;
+        notes_stop();
+        ESP_LOGW(TAG, "升级任务创建失败");
+        set_msg(msg, cap, "内存不足，无法下载固件");
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+esp_err_t fw_update_next(char *line, size_t cap, int *final_out, esp_err_t *err_out)
+{
+    fw_note_t note;
+
+    if (!line || cap < 2 || !s_notes) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xQueueReceive(s_notes, &note, portMAX_DELAY) != pdTRUE) {
+        return ESP_FAIL;
+    }
+    snprintf(line, cap, "%s", note.text);
+    if (final_out) {
+        *final_out = note.final;
+    }
+    if (err_out) {
+        *err_out = note.err;
+    }
+    return ESP_OK;
+}
+
+esp_err_t fw_update_join(void)
+{
+    esp_err_t err;
+
+    if (s_worker_done) {
+        xSemaphoreTake(s_worker_done, portMAX_DELAY);
+    }
+    if (s_worker) {
+        vTaskDelay(pdMS_TO_TICKS(10)); /* 等工作任务进入 vTaskSuspend，再删掉它的片内栈 */
+        vTaskDeleteWithCaps(s_worker);
+    }
+    err = s_worker_err;
+    notes_stop();
+    if (err != ESP_OK) {
         s_busy = 0;
     }
-    return rc;
+    return err;
 }
 
 #else /* !CONFIG_OIH_APP_OTA */
@@ -607,10 +763,24 @@ esp_err_t fw_update_query(char *out, size_t cap)
     return ESP_ERR_NOT_SUPPORTED;
 }
 
-esp_err_t fw_update_apply(char *msg, size_t cap)
+esp_err_t fw_update_begin(char *msg, size_t cap)
 {
     (void)msg;
     (void)cap;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t fw_update_next(char *line, size_t cap, int *final_out, esp_err_t *err_out)
+{
+    (void)line;
+    (void)cap;
+    (void)final_out;
+    (void)err_out;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t fw_update_join(void)
+{
     return ESP_ERR_NOT_SUPPORTED;
 }
 
