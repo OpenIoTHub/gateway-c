@@ -57,14 +57,13 @@ python3 -m http.server -d dist/site 8000                     # http://localhost:
 ```
 
 本目录单向同步到公开仓库 [OpenIoTHub/gateway-c](https://github.com/OpenIoTHub/gateway-c)，在那边位于仓库根。
-`.github/workflows/firmware.yml` 只在公开仓库里运行：每次推送为 esp32、esp32s3、esp32c3、esp32c6、esp32c5 各编一份固件，
-拼成站点；推送到 `main` 时再部署到 Cloudflare Pages。部署要在公开仓库的 Settings → Secrets and variables → Actions 里填：
+`.github/workflows/firmware.yml` 只在公开仓库里运行，这是 ESP32 系列发布固件的完整流程：每次推送到 `main` 为 esp32、esp32s3、esp32c3、esp32c6、esp32c5 各编一份固件，拼成刷机站点，并部署到 Cloudflare Pages 的 [https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/)。拉取请求只构建、不部署。部署要在公开仓库的 Settings → Secrets and variables → Actions 里填：
 
 | 名称 | 类型 | 说明 |
 | --- | --- | --- |
 | `CLOUDFLARE_API_TOKEN` | Secret | Cloudflare API 令牌，权限 Account → Cloudflare Pages → Edit |
 | `CLOUDFLARE_ACCOUNT_ID` | Secret | Cloudflare 账号 ID |
-| `CLOUDFLARE_PAGES_PROJECT` | Variable（可选） | Pages 项目名，缺省 `openiothub-gateway-firmware`；站点是 `https://<项目名>.pages.dev`。项目不存在时自动创建 |
+| `CLOUDFLARE_PAGES_PROJECT` | Variable（可选） | Pages 项目名，缺省 `flash-gateway`，站点是 [https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/)。项目不存在时自动创建 |
 
 两个 Secret 没填齐时跳过部署，固件和站点仍会作为 workflow 的 artifact 留存。
 改动请提交到 OIH 仓库的 `gateway/gateway-c`：`scripts/sync-gateway-c.sh` 把这个目录的历史拆出来快进推送到公开仓库，

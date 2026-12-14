@@ -6,8 +6,9 @@
 # 部署要在仓库的 Settings → Secrets and variables → Actions 里填：
 #   Secrets    CLOUDFLARE_API_TOKEN      Cloudflare API 令牌，权限 Account → Cloudflare Pages → Edit
 #              CLOUDFLARE_ACCOUNT_ID     Cloudflare 账号 ID
-#   Variables  CLOUDFLARE_PAGES_PROJECT  Pages 项目名（可选，缺省 openiothub-gateway-firmware）；
-#                                        站点地址是 https://<项目名>.pages.dev
+#   Variables  CLOUDFLARE_PAGES_PROJECT  Pages 项目名（可选，缺省 flash-gateway）；
+#                                        站点地址是 https://flash-gateway.pages.dev
+#                                        设备检查更新用的就是这个地址
 # 两个 Secret 没填齐时跳过部署，其余步骤照常跑。
 #
 # 这个文件在 OIH 仓库里位于 gateway/gateway-c/.github/，不会在那边运行；
@@ -88,7 +89,7 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'openiothub-gateway-firmware' }}
+      CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'flash-gateway' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
