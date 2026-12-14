@@ -144,13 +144,13 @@ static void bring_up_network(void)
     prov_ble_release_unused();
     ESP_ERROR_CHECK(net_wifi_start(ssid, pass));
     if (CONFIG_OIH_APP_WIFI_FALLBACK_SEC > 0 && stored) {
-        if (!net_wait_ip(CONFIG_OIH_APP_WIFI_FALLBACK_SEC * 1000)) {
+        if (!net_wait_ip_persistent(CONFIG_OIH_APP_WIFI_FALLBACK_SEC * 1000)) {
             prov_boot_request_fallback();
             ESP_LOGW(TAG, "%d 秒内没有连上 Wi-Fi，重启进入配网模式", CONFIG_OIH_APP_WIFI_FALLBACK_SEC);
             esp_restart();
         }
     } else {
-        net_wait_ip(-1);
+        net_wait_ip_persistent(-1);
     }
 
 #if CONFIG_OIH_APP_SNTP

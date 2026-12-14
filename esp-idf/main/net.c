@@ -352,16 +352,15 @@ char *net_wifi_scan_json(int max_ap, int keep_link)
  *   - 已关联但一直没有 IPv4，或默认网关不再应答 ARP：重新 DHCP，下一次改重连 Wi-Fi；
  *   - 局域网还在、到服务器却一直连不上：多半是出口 NAT 或协议栈卡住，重连一次 Wi-Fi；
  *   - 根本没关联上：断开事件里已经会重连；仍连不上就先断开再连，多次失败则重启 Wi-Fi；
- *   - 曾经连上过服务器，之后几秒内没再连上：重启。协议栈和 Wi-Fi 驱动一起回到干净状态，
- *     开机流程会重新关联并登录。还没第一次登录成功时不重启，避免上电就复位。
+ *   - 从启动起就重连，不要求已经成功过。有了地址之后几秒还登不上服务器就重启，
+ *     开机流程会重新关联并登录。还没有 IP 时只持续重连 Wi-Fi，不因此重启。
  */
 
 #define NET_NOADDR_MS       20000u  /* 已关联，但这么久还没有 IPv4 */
 #define NET_LAN_BAD_MS      45000u  /* 离线这么久且网关 ARP 失败，才动 DHCP / Wi-Fi */
 #define NET_WAN_STUCK_MS    180000u /* 局域网通、服务器仍连不上，重连一次 Wi-Fi */
-#define NET_LINK_RETRY_MS   15000u
-#define NET_RECYCLE_MIN_MS  45000u
-#define NET_RECYCLE_MAX_MS  600000u
+#define NET_LINK_RETRY_MS   3000u   /* 没关联上就按这个间隔一直重连，不拉长、不停止 */
+#define NET_RECYCLE_MIN_MS  5000u   /* DHCP / Wi-Fi 回收的固定间隔，不再越等越久 */
 #define NET_ARP_PAUSE_MS    60000u /* 局域网正常时，不要连着清 ARP */
 #define NET_RX_STALE_MS     60000u /* 在线标记还在，但这么久没收到服务器的帧 */
 #define NET_REBOOT_OFFLINE_MS 5000u /* 掉线后这么久还没回到服务器就重启 */
@@ -384,11 +383,8 @@ static uint64_t s_offline_since;
 static uint64_t s_noaddr_since;
 static uint64_t s_link_down_since;
 static uint64_t s_next_recycle_at;
-static uint32_t s_recycle_gap_ms = NET_RECYCLE_MIN_MS;
 static int s_recycle_phase; /* 偶数先 DHCP，奇数再重连链路 */
-static bool s_wan_recycled; /* 局域网正常时，整次离线只重连一次 Wi-Fi */
 static int s_link_nudges;
-static bool s_seen_online; /* 这次开机已经连上过服务器 */
 static uint64_t s_down_since;
 
 static bool net_id_eq(const net_id_t *a, const net_id_t *b)
@@ -645,16 +641,35 @@ static void nudge_link(void)
 #endif
 }
 
+bool net_wait_ip_persistent(int timeout_ms)
+{
+    uint64_t start = oih_pal_now_ms();
+
+    for (;;) {
+        int left = (int)NET_LINK_RETRY_MS;
+        if (timeout_ms >= 0) {
+            uint64_t elapsed = oih_pal_now_ms() - start;
+            if (elapsed >= (uint64_t)timeout_ms) {
+                return false;
+            }
+            if ((uint64_t)left > (uint64_t)timeout_ms - elapsed) {
+                left = (int)((uint64_t)timeout_ms - elapsed);
+            }
+        }
+        if (net_wait_ip(left)) {
+            return true;
+        }
+        /* 断开事件里已经会 connect。这里补上驱动不再出事件、停在“正在连接”的情况。 */
+        if (!associated()) {
+            nudge_link();
+        }
+    }
+}
+
 static void arm_recycle(uint64_t now)
 {
-    if (s_recycle_gap_ms < NET_RECYCLE_MIN_MS) {
-        s_recycle_gap_ms = NET_RECYCLE_MIN_MS;
-    }
-    s_next_recycle_at = now + s_recycle_gap_ms;
-    if (s_recycle_gap_ms < NET_RECYCLE_MAX_MS) {
-        uint32_t next = s_recycle_gap_ms * 2;
-        s_recycle_gap_ms = next > NET_RECYCLE_MAX_MS ? NET_RECYCLE_MAX_MS : next;
-    }
+    /* 固定间隔。拉长到几分钟就等于放弃，路由器地址没变回来之前不会再试。 */
+    s_next_recycle_at = now + NET_RECYCLE_MIN_MS;
 }
 
 static void reset_when_online(void)
@@ -662,9 +677,7 @@ static void reset_when_online(void)
     s_offline_since = 0;
     s_noaddr_since = 0;
     s_next_recycle_at = 0;
-    s_recycle_gap_ms = NET_RECYCLE_MIN_MS;
     s_recycle_phase = 0;
-    s_wan_recycled = false;
 }
 
 /* 拿到一份和上次不同的非 0 配置：给登录一轮机会，但保留 DHCP / Wi-Fi 的交替相位。
@@ -674,7 +687,6 @@ static void note_new_config(void)
     s_offline_since = 0;
     s_noaddr_since = 0;
     s_next_recycle_at = 0;
-    s_wan_recycled = false;
 }
 
 static void do_recycle(uint64_t now, bool lan_bad, const char *why)
@@ -688,13 +700,9 @@ static void do_recycle(uint64_t now, bool lan_bad, const char *why)
         return;
     }
     if (!lan_bad) {
-        if (s_wan_recycled) {
-            return;
-        }
-        ESP_LOGW(TAG, "%s，重连一次网络", why);
+        ESP_LOGW(TAG, "%s，继续重连网络", why);
         oih_gateway_reconnect(app_gateway());
         recycle_link();
-        s_wan_recycled = true;
         arm_recycle(now);
         return;
     }
@@ -709,24 +717,21 @@ static void do_recycle(uint64_t now, bool lan_bad, const char *why)
     arm_recycle(now);
 }
 
-/* 曾经在线、现在不在线。满几秒还没回来就重启，让 Wi-Fi 和登录从头走一遍。 */
-static void watch_server(uint64_t now, bool healthy)
+/* 有地址但服务器没连上。不要求这次开机已经成功过：从第一次尝试起就算。
+ * 还没有 IP 时只重连 Wi-Fi，不因登录没完成而重启。 */
+static void watch_server(uint64_t now, bool healthy, bool link_ready)
 {
-    if (healthy) {
-        s_seen_online = true;
+    if (healthy || !link_ready) {
         s_down_since = 0;
-        return;
-    }
-    if (!s_seen_online) {
         return;
     }
     if (s_down_since == 0) {
         s_down_since = now;
-        ESP_LOGW(TAG, "与服务器断开，%u 秒内重连不上就重启", (unsigned)(NET_REBOOT_OFFLINE_MS / 1000u));
+        ESP_LOGW(TAG, "服务器还没连上，继续重试，%u 秒内不行就重启", (unsigned)(NET_REBOOT_OFFLINE_MS / 1000u));
         return;
     }
     if (now - s_down_since >= NET_REBOOT_OFFLINE_MS) {
-        ESP_LOGE(TAG, "与服务器断开 %u 秒还没重连上，重启", (unsigned)((now - s_down_since) / 1000u));
+        ESP_LOGE(TAG, "服务器 %u 秒还没连上，重启", (unsigned)((now - s_down_since) / 1000u));
         esp_restart();
     }
 }
@@ -759,7 +764,8 @@ void net_maintain(void)
         return;
     }
     if (!s_have_id) {
-        ESP_LOGI(TAG, "网络监视已开：掉线 %u 秒还没回到服务器就重启", (unsigned)(NET_REBOOT_OFFLINE_MS / 1000u));
+        ESP_LOGI(TAG, "网络监视已开：Wi-Fi 与服务器从启动起一直重连；有地址后 %u 秒还不上就重启",
+                 (unsigned)(NET_REBOOT_OFFLINE_MS / 1000u));
     }
     now = oih_pal_now_ms();
     read_id(&id);
@@ -783,11 +789,11 @@ void net_maintain(void)
     watch_link(now);
     gw = app_gateway();
     if (gw && oih_gateway_logged(gw)) {
+        bool link_ready = associated() && id.ip != 0;
         bool healthy = false;
-        if (associated() && id.ip != 0 && oih_gateway_any_online(gw) &&
-            oih_gateway_rx_age_ms(gw) < NET_RX_STALE_MS) {
+        if (link_ready && oih_gateway_any_online(gw) && oih_gateway_rx_age_ms(gw) < NET_RX_STALE_MS) {
             healthy = true;
-        } else if (associated() && id.ip != 0 && oih_gateway_any_online(gw)) {
+        } else if (link_ready && oih_gateway_any_online(gw)) {
             /* 外网地址变了之后，本机 IPv4 往往不变，旧 TCP 仍被当成在线。 */
             if (s_down_since == 0) {
                 ESP_LOGW(TAG, "主连接 %u 秒没有收到服务器的数据，重新连接",
@@ -795,7 +801,7 @@ void net_maintain(void)
             }
             oih_gateway_reconnect(gw);
         }
-        watch_server(now, healthy);
+        watch_server(now, healthy, link_ready);
         if (healthy) {
             reset_when_online();
             return;
@@ -829,12 +835,10 @@ void net_maintain(void)
         return;
     }
     if (id.gw != 0 && gateway_reachable(id.gw)) {
-        if (!s_wan_recycled && now - s_offline_since >= NET_WAN_STUCK_MS) {
+        if (now - s_offline_since >= NET_WAN_STUCK_MS) {
             do_recycle(now, false, "到服务器一直连不上");
         } else {
-            /* 局域网是通的。已经为出口重连过一次就拉长间隔，避免服务器宕机时反复清 ARP。 */
-            uint32_t pause = s_wan_recycled ? NET_RECYCLE_MAX_MS : NET_ARP_PAUSE_MS;
-            s_next_recycle_at = now + pause;
+            s_next_recycle_at = now + NET_ARP_PAUSE_MS;
         }
         return;
     }

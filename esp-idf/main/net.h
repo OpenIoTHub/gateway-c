@@ -19,6 +19,8 @@ esp_err_t net_eth_start(void);
 
 /* 等到取得 IPv4 地址。timeout_ms < 0 一直等。 */
 bool net_wait_ip(int timeout_ms);
+/* 同上，但没关联上就每几秒再连一次，驱动停在“正在连接”时也不会停。timeout_ms < 0 一直试。 */
+bool net_wait_ip_persistent(int timeout_ms);
 bool net_has_ip(void);
 /* 主循环里大约每 2 秒调用一次。
  * 本机地址、掩码、网关或 DNS 变了，就拆掉到服务器的连接并马上重连。
