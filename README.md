@@ -6,6 +6,8 @@ A C implementation of the OpenIoTHub gateway, and a rewrite of [`gateway-go`](..
 and it can replace it in place. The core depends only on C99 and the platform abstraction layer (`oih_pal.h` and the rest under `include/oih`). It does not use 64-bit atomic operations,
 so that it can later be ported to the ESP32. The protocol specification is in [docs/PROTOCOL.md](../../docs/PROTOCOL.md).
 
+**ESP32 flashing site: [https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/).** Open it in Chrome or Edge, connect the board with a USB cable, and the page flashes the firmware that matches the chip. A device that is already on the network can also update from its management page against this site.
+
 ## Build and run
 
 ```bash

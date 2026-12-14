@@ -6,6 +6,8 @@ OpenIoTHub 网关的 C 实现，是 [`gateway-go`](../gateway-go) 的重写：�
 可以原地替换。核心只依赖 C99 和平台抽象层（`include/oih` 下的 `oih_pal.h` 等），不使用 64 位原子操作，
 便于以后移植到 ESP32。协议规范见 [docs/PROTOCOL.md](../../docs/PROTOCOL.md)。
 
+**ESP32 刷机站点：[https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/)。** 用 Chrome 或 Edge 打开，USB 接上开发板，页面会按芯片刷入对应固件。已经联网的设备也可以在管理页对照这个站点更新。
+
 ## 构建与运行
 
 ```bash
