@@ -9,6 +9,7 @@
 
 #include "sdkconfig.h"
 
+#include "esp_attr.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -350,20 +351,25 @@ char *net_wifi_scan_json(int max_ap, int keep_link)
  *   - 本机 IPv4 / 掩码 / 网关 / DNS / 全球 IPv6 变了：清 DNS 缓存，立刻拆会话重连；
  *   - 主连接还标记着在线，但超过一分钟没有收到服务器的任何帧：TCP 已经是黑洞，拆掉重连；
  *   - 已关联但一直没有 IPv4，或默认网关不再应答 ARP：重新 DHCP，下一次改重连 Wi-Fi；
- *   - 局域网还在、到服务器却一直连不上：多半是出口 NAT 或协议栈卡住，重连一次 Wi-Fi；
+ *   - 局域网还在、到服务器却一直连不上：多半是出口 NAT 或协议栈卡住，重连 Wi-Fi，之后每分钟至多一次；
  *   - 根本没关联上：断开事件里已经会重连；仍连不上就先断开再连，多次失败则重启 Wi-Fi；
- *   - 从启动起就重连，不要求已经成功过。有了地址之后几秒还登不上服务器就重启，
- *     开机流程会重新关联并登录。还没有 IP 时只持续重连 Wi-Fi，不因此重启。
+ *   - 从启动起就重连，不要求已经成功过。上面这些原地恢复都不重启：路由器重拨外网的几十秒里，
+ *     登录线程每隔两三秒就再试，外网一通马上回到服务器。有地址却一分钟还登不上才重启兜底，
+ *     开机流程会重新关联并登录。重启之后仍登不上（服务器本身停了），下一次重启前等得更久。
+ *     还没有 IP 时只持续重连 Wi-Fi，不因此重启。
  */
 
 #define NET_NOADDR_MS       20000u  /* 已关联，但这么久还没有 IPv4 */
-#define NET_LAN_BAD_MS      45000u  /* 离线这么久且网关 ARP 失败，才动 DHCP / Wi-Fi */
-#define NET_WAN_STUCK_MS    180000u /* 局域网通、服务器仍连不上，重连一次 Wi-Fi */
+#define NET_LAN_BAD_MS      15000u  /* 离线这么久且网关 ARP 失败，才动 DHCP / Wi-Fi */
+#define NET_WAN_STUCK_MS    30000u  /* 局域网通、服务器仍连不上，重连一次 Wi-Fi */
+#define NET_WAN_RECYCLE_MS  60000u  /* 之后再重连 Wi-Fi 的间隔：太频繁的话链路一直稳不下来 */
 #define NET_LINK_RETRY_MS   3000u   /* 没关联上就按这个间隔一直重连，不拉长、不停止 */
-#define NET_RECYCLE_MIN_MS  5000u   /* DHCP / Wi-Fi 回收的固定间隔，不再越等越久 */
-#define NET_ARP_PAUSE_MS    60000u /* 局域网正常时，不要连着清 ARP */
-#define NET_RX_STALE_MS     60000u /* 在线标记还在，但这么久没收到服务器的帧 */
-#define NET_REBOOT_OFFLINE_MS 5000u /* 掉线后这么久还没回到服务器就重启 */
+#define NET_RECYCLE_MIN_MS  5000u   /* 路由器不应答时 DHCP / Wi-Fi 交替回收的间隔 */
+#define NET_RX_STALE_MS     60000u  /* 在线标记还在，但这么久没收到服务器的帧 */
+#define NET_REBOOT_OFFLINE_MS 60000u  /* 有地址、掉线这么久还没回到服务器就重启 */
+#define NET_REBOOT_MAX_MS     600000u /* 连着几次重启都没登上时，等待最多拉长到这么久 */
+#define NET_REBOOT_READY_MS   20000u  /* 重新拿到地址后，至少给登录这么久再考虑重启 */
+#define NET_REBOOT_MAGIC      0x4f494852u
 #define NET_IP6_MAX         4
 
 typedef struct {
@@ -386,6 +392,12 @@ static uint64_t s_next_recycle_at;
 static int s_recycle_phase; /* 偶数先 DHCP，奇数再重连链路 */
 static int s_link_nudges;
 static uint64_t s_down_since;
+static uint64_t s_ready_since;
+static bool s_down_logged;
+static bool s_was_online;
+/* 软件重启后还在：连着几次因为登不上服务器而重启。登上之后清零。 */
+static __NOINIT_ATTR uint32_t s_reboot_magic;
+static __NOINIT_ATTR uint32_t s_reboot_streak;
 
 static bool net_id_eq(const net_id_t *a, const net_id_t *b)
 {
@@ -666,10 +678,10 @@ bool net_wait_ip_persistent(int timeout_ms)
     }
 }
 
-static void arm_recycle(uint64_t now)
+static void arm_recycle(uint64_t now, uint32_t gap_ms)
 {
     /* 固定间隔。拉长到几分钟就等于放弃，路由器地址没变回来之前不会再试。 */
-    s_next_recycle_at = now + NET_RECYCLE_MIN_MS;
+    s_next_recycle_at = now + gap_ms;
 }
 
 static void reset_when_online(void)
@@ -682,11 +694,14 @@ static void reset_when_online(void)
 
 /* 拿到一份和上次不同的非 0 配置：给登录一轮机会，但保留 DHCP / Wi-Fi 的交替相位。
  * 自己重启 DHCP 时地址会先变成 0 再回来；回来若还是同一租约，不走这里。 */
-static void note_new_config(void)
+static void note_new_config(uint64_t now)
 {
     s_offline_since = 0;
     s_noaddr_since = 0;
     s_next_recycle_at = 0;
+    if (s_down_since != 0) {
+        s_down_since = now;
+    }
 }
 
 static void do_recycle(uint64_t now, bool lan_bad, const char *why)
@@ -696,14 +711,14 @@ static void do_recycle(uint64_t now, bool lan_bad, const char *why)
     }
     if (!associated()) {
         nudge_link();
-        arm_recycle(now);
+        arm_recycle(now, NET_RECYCLE_MIN_MS);
         return;
     }
     if (!lan_bad) {
         ESP_LOGW(TAG, "%s，继续重连网络", why);
         oih_gateway_reconnect(app_gateway());
         recycle_link();
-        arm_recycle(now);
+        arm_recycle(now, NET_WAN_RECYCLE_MS);
         return;
     }
     ESP_LOGW(TAG, "%s", why);
@@ -714,24 +729,63 @@ static void do_recycle(uint64_t now, bool lan_bad, const char *why)
         recycle_link();
     }
     s_recycle_phase++;
-    arm_recycle(now);
+    arm_recycle(now, NET_RECYCLE_MIN_MS);
 }
 
-/* 有地址但服务器没连上。不要求这次开机已经成功过：从第一次尝试起就算。
- * 还没有 IP 时只重连 Wi-Fi，不因登录没完成而重启。 */
+static uint32_t reboot_window_ms(void)
+{
+    uint32_t ms = NET_REBOOT_OFFLINE_MS;
+    uint32_t n = s_reboot_magic == NET_REBOOT_MAGIC ? s_reboot_streak : 0;
+
+    while (n-- > 0 && ms < NET_REBOOT_MAX_MS) {
+        ms *= 2;
+    }
+    return ms < NET_REBOOT_MAX_MS ? ms : NET_REBOOT_MAX_MS;
+}
+
+/* 服务器没连上时的重启兜底。不要求这次开机已经成功过：从第一次尝试起就算。
+ * 计时从掉线算起，自己回收 Wi-Fi 造成的短暂断链不清零；但重启只在有地址
+ * 并且已经给了登录一段时间之后。还没有 IP 时只重连 Wi-Fi，不因此重启。 */
 static void watch_server(uint64_t now, bool healthy, bool link_ready)
 {
-    if (healthy || !link_ready) {
+    uint32_t window;
+
+    if (healthy) {
+        if (s_down_since != 0 && s_was_online) {
+            ESP_LOGI(TAG, "已回到服务器，离线 %u 秒，没有重启", (unsigned)((now - s_down_since) / 1000u));
+        }
+        s_was_online = true;
         s_down_since = 0;
+        s_ready_since = 0;
+        s_down_logged = false;
+        s_reboot_magic = NET_REBOOT_MAGIC;
+        s_reboot_streak = 0;
         return;
     }
     if (s_down_since == 0) {
         s_down_since = now;
-        ESP_LOGW(TAG, "服务器还没连上，继续重试，%u 秒内不行就重启", (unsigned)(NET_REBOOT_OFFLINE_MS / 1000u));
+    }
+    if (!link_ready) {
+        s_ready_since = 0;
         return;
     }
-    if (now - s_down_since >= NET_REBOOT_OFFLINE_MS) {
-        ESP_LOGE(TAG, "服务器 %u 秒还没连上，重启", (unsigned)((now - s_down_since) / 1000u));
+    if (s_ready_since == 0) {
+        s_ready_since = now;
+    }
+    window = reboot_window_ms();
+    if (!s_down_logged) {
+        s_down_logged = true;
+        ESP_LOGW(TAG, "服务器没连上，原地重连，%u 秒内不行再重启", (unsigned)(window / 1000u));
+        return;
+    }
+    if (now - s_down_since >= window && now - s_ready_since >= NET_REBOOT_READY_MS) {
+        if (s_reboot_magic != NET_REBOOT_MAGIC) {
+            s_reboot_magic = NET_REBOOT_MAGIC;
+            s_reboot_streak = 0;
+        }
+        s_reboot_streak++;
+        ESP_LOGE(TAG, "服务器 %u 秒还没连上，重启（连续第 %u 次）", (unsigned)((now - s_down_since) / 1000u),
+                 (unsigned)s_reboot_streak);
         esp_restart();
     }
 }
@@ -764,8 +818,8 @@ void net_maintain(void)
         return;
     }
     if (!s_have_id) {
-        ESP_LOGI(TAG, "网络监视已开：Wi-Fi 与服务器从启动起一直重连；有地址后 %u 秒还不上就重启",
-                 (unsigned)(NET_REBOOT_OFFLINE_MS / 1000u));
+        ESP_LOGI(TAG, "网络监视已开：Wi-Fi 与服务器从启动起一直原地重连；有地址后 %u 秒还连不上才重启",
+                 (unsigned)(reboot_window_ms() / 1000u));
     }
     now = oih_pal_now_ms();
     read_id(&id);
@@ -781,7 +835,7 @@ void net_maintain(void)
         s_id = id;
         oih_gateway_reconnect(app_gateway());
         if (id.ip != 0 && !net_id_eq(&id, &s_last_nonzero)) {
-            note_new_config();
+            note_new_config(now);
             s_last_nonzero = id;
         }
     }
@@ -838,7 +892,8 @@ void net_maintain(void)
         if (now - s_offline_since >= NET_WAN_STUCK_MS) {
             do_recycle(now, false, "到服务器一直连不上");
         } else {
-            s_next_recycle_at = now + NET_ARP_PAUSE_MS;
+            /* 局域网正常：不要连着清 ARP，到点再查一次。 */
+            s_next_recycle_at = s_offline_since + NET_WAN_STUCK_MS;
         }
         return;
     }

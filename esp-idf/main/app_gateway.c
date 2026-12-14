@@ -376,7 +376,7 @@ int app_gateway_start(void)
     cfg.version = OIH_GATEWAY_VERSION;
     /* 服务器大约 30 秒探一次活。这里更短，路由器换了外网地址、TCP 还显示连着的时候更快拆掉。
      * 登录失败一直按几秒重试，不把间隔拉到几十秒，启动后第一次没连上也会继续。 */
-    cfg.mux.keepalive_ms = 15000;
+    cfg.mux.keepalive_ms = 10000;
     cfg.mux.ping_timeout_ms = 8000;
     cfg.reconnect_min_ms = 1000;
     cfg.reconnect_max_ms = 3000;

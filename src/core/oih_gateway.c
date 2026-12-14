@@ -657,18 +657,46 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
 
 /* ---------------- 登录与重连 ---------------- */
 
+/* 先单独解析服务器域名：慢 DNS 不占用登录的连接超时，解析成功后拨号命中缓存。
+ * 路由器换外网地址后它的 DNS 转发常要过一阵才恢复，服务器地址其实没变：
+ * 这期间解析失败就用上次解析到的地址，不必等 DNS。 */
+static const char *login_host(oih_server_t *srv)
+{
+    oih_addr_t a;
+
+    if (oih_addr_parse(srv->claims.host, 0, &a) == 0) {
+        return srv->claims.host;
+    }
+    if (oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_UNSPEC, &a, 1) > 0) {
+        oih_addr_ip_str(&a, srv->last_ip, sizeof(srv->last_ip));
+        return srv->claims.host;
+    }
+    if (srv->last_ip[0] == '\0') {
+        return NULL;
+    }
+    OIH_LOGW(TAG, "解析不了 %s，改用上次解析到的 %s", srv->claims.host, srv->last_ip);
+    return srv->last_ip;
+}
+
 static oih_yamux_t *login_server(oih_server_t *srv)
 {
     oih_gateway_t *gw = srv->gw;
     char err[128];
+    const char *host;
     oih_stream_t *conn;
     oih_yamux_t *sess;
     cJSON *o;
     int rc;
 
-    conn = oih_stream_tcp_dial(srv->claims.host, srv->claims.tcp_port, gw->cfg.login_timeout_ms, err, sizeof(err));
+    host = login_host(srv);
+    if (!host) {
+        OIH_LOGW(TAG, "登录失败: 连接 %s:%d: lookup %s: no such host", srv->claims.host, srv->claims.tcp_port,
+                 srv->claims.host);
+        return NULL;
+    }
+    conn = oih_stream_tcp_dial(host, srv->claims.tcp_port, gw->cfg.login_timeout_ms, err, sizeof(err));
     if (!conn) {
-        OIH_LOGW(TAG, "登录失败: 连接 %s:%d: %s", srv->claims.host, srv->claims.tcp_port, err);
+        OIH_LOGW(TAG, "登录失败: 连接 %s:%d: %s", host, srv->claims.tcp_port, err);
         return NULL;
     }
     conn->write_timeout_ms = (int)gw->cfg.mux.conn_write_timeout_ms;

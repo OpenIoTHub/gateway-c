@@ -47,6 +47,19 @@
 
 static const char *TAG = "main";
 
+#if CONFIG_OIH_APP_SNTP
+static void on_time_sync(struct timeval *tv)
+{
+    static bool logged;
+
+    (void)tv;
+    if (!logged) {
+        logged = true;
+        ESP_LOGI(TAG, "已校时");
+    }
+}
+#endif
+
 /* 核心的日志经 ESP-IDF 的日志系统输出（级别、时间戳、颜色都由它处理） */
 static void log_sink(oih_log_level_t level, const char *tag, const char *line, void *user)
 {
@@ -155,13 +168,10 @@ static void bring_up_network(void)
 
 #if CONFIG_OIH_APP_SNTP
     {
+        /* 不在这里等校时：登录服务器不需要时间，外网不通时白等只会推迟上线。 */
         esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_OIH_APP_SNTP_SERVER);
+        sntp_cfg.sync_cb = on_time_sync;
         esp_netif_sntp_init(&sntp_cfg);
-        if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(10000)) == ESP_OK) {
-            ESP_LOGI(TAG, "已校时");
-        } else {
-            ESP_LOGW(TAG, "SNTP 校时超时（后台继续尝试，不影响网关运行）");
-        }
     }
 #endif
 }

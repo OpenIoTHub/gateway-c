@@ -18,6 +18,7 @@ typedef struct oih_server {
     bool removed;         /* 已被 del_server 移除 */
     bool online;          /* 主会话在线 */
     oih_yamux_t *session; /* 当前主会话（在线时非 NULL） */
+    char last_ip[46];     /* 上次解析到的服务器地址；只由本服务器的登录线程读写 */
     struct oih_server *next;
 } oih_server_t;
 
