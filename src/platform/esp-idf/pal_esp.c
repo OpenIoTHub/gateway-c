@@ -1380,9 +1380,112 @@ static void slot_release_fd(int fd)
     oih_mutex_unlock(s_slot_mx);
 }
 
+/* lwIP 的 IPv6 组播成员表和套接字表一样大（socket_ipv6_multicast_memberships[NUM_SOCKETS]）。
+ * 每成功一次 IPV6_JOIN_GROUP 占一项，关套接字才还。IPv4 的 mDNS 只在打开时加入一次；
+ * IPv6 查询每次发包都会再加入同一个 ff02::fb，几秒就把这张表占满，别的 IPv6 组播再也加不进去。
+ * 同一个套接字、同一个组和区域只向协议栈登记一次。 */
+#if LWIP_IPV6 && LWIP_IPV6_MLD
+#define MLD_REMEMBER 8
+static struct {
+    int fd;
+    uint32_t scope;
+    uint8_t ip[16];
+} s_mld_joined[MLD_REMEMBER];
+
+static void mld_lock(void)
+{
+    slot_init();
+    if (s_slot_mx) {
+        oih_mutex_lock(s_slot_mx);
+    }
+}
+
+static void mld_unlock(void)
+{
+    if (s_slot_mx) {
+        oih_mutex_unlock(s_slot_mx);
+    }
+}
+
+static int mld_already_unlocked(int fd, const oih_addr_t *group)
+{
+    int i;
+    for (i = 0; i < MLD_REMEMBER; i++) {
+        if (s_mld_joined[i].fd == fd && s_mld_joined[i].scope == group->scope_id &&
+            memcmp(s_mld_joined[i].ip, group->ip, 16) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void mld_remember_unlocked(int fd, const oih_addr_t *group)
+{
+    int i;
+    for (i = 0; i < MLD_REMEMBER; i++) {
+        if (s_mld_joined[i].fd <= 0) {
+            s_mld_joined[i].fd = fd;
+            s_mld_joined[i].scope = group->scope_id;
+            memcpy(s_mld_joined[i].ip, group->ip, 16);
+            return;
+        }
+    }
+}
+
+static void mld_forget_fd(int fd)
+{
+    int i;
+    mld_lock();
+    for (i = 0; i < MLD_REMEMBER; i++) {
+        if (s_mld_joined[i].fd == fd) {
+            s_mld_joined[i].fd = -1;
+        }
+    }
+    mld_unlock();
+}
+#else
+static void mld_forget_fd(int fd)
+{
+    (void)fd;
+}
+#endif
+
+/* lwIP 的 lwip_close：netconn_prepare_delete 失败（缺内存分不到 FIN、非阻塞套接字上
+ * SO_LINGER 还没到期）就直接返回，描述符留在套接字表里。IPv6 关的时候还要先逐项退出
+ * MLD，比 IPv4 更容易走到这条路径。失败时改成立刻复位再关一次，把描述符还回去。 */
+static void close_lwip_fd(int fd)
+{
+    int err;
+    if (closesocket(fd) == 0) {
+        mld_forget_fd(fd);
+        return;
+    }
+    err = errno;
+    if (err == EBADF) {
+        mld_forget_fd(fd);
+        return;
+    }
+    {
+        int fl = lwip_fcntl(fd, F_GETFL, 0);
+#if LWIP_SO_LINGER
+        struct linger ling;
+        ling.l_onoff = 1;
+        ling.l_linger = 0; /* 发 RST，不等 FIN，描述符马上可以再分配 */
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &ling, sizeof(ling));
+#endif
+        if (fl >= 0) {
+            lwip_fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        }
+        if (closesocket(fd) != 0) {
+            ESP_LOGW("pal", "套接字 %d 关闭失败，描述符还在表里: %s", fd, strerror(errno));
+        }
+    }
+    mld_forget_fd(fd);
+}
+
 static void close_counted_fd(int fd)
 {
-    closesocket(fd);
+    close_lwip_fd(fd);
     slot_release_fd(fd);
 }
 
@@ -1718,8 +1821,17 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
         set_nonblocking(fd);
         tune_tcp(fd);
         if (!slot_claim(0, "接受 TCP 连接")) {
-            /* 名额留给已经在进行的连接。这个已接受的描述符还没入账，直接关掉。 */
-            closesocket(fd);
+            /* 名额留给已经在进行的连接。这个已接受的描述符还没入账。
+             * 不设 SO_LINGER 的话，分不到 FIN 时 close 会占着它干等 20 秒。直接复位。 */
+#if LWIP_SO_LINGER
+            {
+                struct linger ling;
+                ling.l_onoff = 1;
+                ling.l_linger = 0;
+                setsockopt(fd, SOL_SOCKET, SO_LINGER, &ling, sizeof(ling));
+            }
+#endif
+            close_lwip_fd(fd);
             oih_pal_sleep_ms(20);
             continue;
         }
@@ -1835,10 +1947,25 @@ int oih_sock_udp_join_group(oih_sock_t *s, const oih_addr_t *group)
 #if LWIP_IPV6 && LWIP_IPV6_MLD
     if (group->family == OIH_AF_INET6) {
         struct ipv6_mreq mreq6;
+        int already;
+        mld_lock();
+        already = mld_already_unlocked(s->fd, group);
+        mld_unlock();
+        if (already) {
+            return OIH_OK; /* 已经占着一项成员记录，别再占新的 */
+        }
         memset(&mreq6, 0, sizeof(mreq6));
         memcpy(&mreq6.ipv6mr_multiaddr, group->ip, 16);
         mreq6.ipv6mr_interface = group->scope_id;
-        return setsockopt(s->fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq6, sizeof(mreq6)) == 0 ? OIH_OK : OIH_ERR;
+        if (setsockopt(s->fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq6, sizeof(mreq6)) != 0) {
+            return OIH_ERR;
+        }
+        mld_lock();
+        if (!mld_already_unlocked(s->fd, group)) {
+            mld_remember_unlocked(s->fd, group);
+        }
+        mld_unlock();
+        return OIH_OK;
     }
 #endif
     return OIH_ERR;
