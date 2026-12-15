@@ -1194,6 +1194,64 @@ static void test_ipv6_back_connect(oih_yamux_t *relay)
     oih_msg_free(&resp);
 }
 
+/* 上一条还活着时不再拨第二条；它结束后（对端关掉，或保活判死）下一次才再连 */
+static void test_ipv6_back_connect_single(oih_yamux_t *relay)
+{
+    oih_addr_t lo6, bound;
+    oih_sock_t *l, *c1, *extra, *c2 = NULL;
+    oih_stream_t *s1, *s2;
+    oih_msg_t resp, m;
+    char config[128];
+    int i;
+
+    REQUIRE(oih_addr_parse("::1", 0, &lo6) == OIH_OK);
+    l = oih_sock_tcp_listen(&lo6, 0, 4);
+    if (!l) {
+        fprintf(stderr, "        (no IPv6 loopback on this host, skipped)\n");
+        return;
+    }
+    REQUIRE(oih_sock_local_addr(l, &bound) == OIH_OK);
+    snprintf(config, sizeof(config), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"::1\",\"Ipv6AddrPort\":%u}",
+             (unsigned)bound.port);
+    CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("GetIPv6Addr", config), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+    c1 = oih_sock_tcp_accept(l, 5000, NULL);
+    REQUIRE(c1 != NULL);
+    s1 = oih_stream_from_sock(c1, 0);
+    REQUIRE(s1 != NULL);
+    REQUIRE(oih_msg_read(s1, &m, 5000) == OIH_OK);
+    CHECK(oih_msg_is(&m, OIH_MT_JSON_RESPONSE));
+    oih_msg_free(&m);
+
+    CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("GetIPv6Addr", config), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+    oih_pal_sleep_ms(200); /* 等回连线程跑起来；活着的那条会让它直接返回 */
+    extra = oih_sock_tcp_accept(l, 500, NULL);
+    CHECK(extra == NULL);
+    if (extra) {
+        oih_sock_close(extra);
+    }
+
+    oih_stream_destroy(s1); /* 对端关掉：和 IPv4 一样，这条会话结束之后才允许再拨 */
+    for (i = 0; i < 20 && !c2; i++) {
+        CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("GetIPv6Addr", config), OIH_MT_JSON_RESPONSE, &resp));
+        CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+        oih_msg_free(&resp);
+        c2 = oih_sock_tcp_accept(l, 300, NULL);
+    }
+    REQUIRE(c2 != NULL);
+    s2 = oih_stream_from_sock(c2, 0);
+    REQUIRE(s2 != NULL);
+    REQUIRE(oih_msg_read(s2, &m, 5000) == OIH_OK);
+    CHECK(oih_msg_is(&m, OIH_MT_JSON_RESPONSE));
+    oih_msg_free(&m);
+    oih_stream_destroy(s2);
+    oih_sock_shutdown(l);
+    oih_sock_close(l);
+}
+
 /* 经中转会话查询网关的 IPv6 直连监听端口（GetIPv6Addr 应答里的 Ipv6AddrPort） */
 static int query_ipv6_listen_port(oih_yamux_t *relay)
 {
@@ -2053,6 +2111,8 @@ int main(void)
     test_p2p(relay, false);
     fprintf(stderr, "[ RUN ] ipv6_back_connect\n");
     test_ipv6_back_connect(relay);
+    fprintf(stderr, "[ RUN ] ipv6_back_connect_single\n");
+    test_ipv6_back_connect_single(relay);
     fprintf(stderr, "[ RUN ] ipv6_listen\n");
     test_ipv6_listen(gw, relay);
     fprintf(stderr, "[ RUN ] delete_jwt\n");

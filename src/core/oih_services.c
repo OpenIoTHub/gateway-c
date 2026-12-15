@@ -800,41 +800,107 @@ typedef struct {
     oih_addr_t addr;
 } ipv6_task_t;
 
+/* 和到服务器的那条 IPv4 会话一样：同一时间只留一条。
+ * 死活靠这条会话自己的保活（yamux Ping、TCP keepalive）和空闲回收，
+ * 会话结束之后下一次 GetIPv6Addr 才再拨。不在新连接接通时拆掉还活着的那条。 */
+static oih_mutex_t *s_ipv6_back_mx;
+static int s_ipv6_back_live;
+
+static oih_mutex_t *ipv6_back_mx(void)
+{
+    oih_mutex_t *mx = __atomic_load_n(&s_ipv6_back_mx, __ATOMIC_ACQUIRE);
+    oih_mutex_t *cur = NULL;
+
+    if (mx) {
+        return mx;
+    }
+    mx = oih_mutex_new();
+    if (!mx) {
+        return NULL;
+    }
+    if (!__atomic_compare_exchange_n(&s_ipv6_back_mx, &cur, mx, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        oih_mutex_free(mx);
+        return cur;
+    }
+    return mx;
+}
+
+/* 占住回连名额。已经有一条还在（含正在拨号）则返回 0，调用者不再开套接字。 */
+static int ipv6_back_begin(void)
+{
+    oih_mutex_t *mx = ipv6_back_mx();
+
+    if (!mx) {
+        return 1; /* 锁建不起来时照常拨，避免直连整个不可用 */
+    }
+    oih_mutex_lock(mx);
+    if (s_ipv6_back_live) {
+        oih_mutex_unlock(mx);
+        return 0;
+    }
+    s_ipv6_back_live = 1;
+    oih_mutex_unlock(mx);
+    return 1;
+}
+
+static void ipv6_back_end(void)
+{
+    oih_mutex_t *mx = ipv6_back_mx();
+
+    if (!mx) {
+        return;
+    }
+    oih_mutex_lock(mx);
+    s_ipv6_back_live = 0;
+    oih_mutex_unlock(mx);
+}
+
 /* 主动连接访问端监听的地址：先发 models.JsonResponse{}，随后网关仍为 yamux Server */
 static void ipv6_connect_thread(void *p)
 {
     ipv6_task_t t = *(ipv6_task_t *)p;
-    char err[128], text[64];
+    char err[128], text[80];
     oih_sock_t *sock;
     oih_stream_t *io;
     oih_yamux_t *sess;
 
     free(p);
     oih_addr_str(&t.addr, text, sizeof(text));
+    if (!ipv6_back_begin()) {
+        OIH_LOGI(TAG, "IPv6 直连 %s 已有一条还活着，不再另开", text);
+        return;
+    }
+    oih_pal_socket_purpose("IPv6 直连");
     sock = oih_sock_tcp_connect(&t.addr, 5000, err, sizeof(err));
     if (!sock) {
         OIH_LOGI(TAG, "IPv6 直连 %s 失败: %s", text, err);
+        ipv6_back_end();
         return;
     }
     io = oih_stream_from_sock(sock, 0);
     if (!io) {
         oih_sock_close(sock);
+        ipv6_back_end();
         return;
     }
     io->write_timeout_ms = (int)t.gw->cfg.mux.conn_write_timeout_ms;
     if (oih_msg_write_json_response(io, 0, "", "") != OIH_OK) {
         oih_stream_destroy(io);
+        ipv6_back_end();
         return;
     }
     sess = oih_yamux_create(io, &t.gw->cfg.mux);
     if (!sess) {
         oih_stream_destroy(io);
+        ipv6_back_end();
         return;
     }
     OIH_LOGI(TAG, "IPv6 直连会话建立: %s", text);
-    /* 与 Go 版一致：直连会话不绑定 token（其上不能再建工作连接 / P2P） */
+    /* 与 Go 版一致：直连会话不绑定 token（其上不能再建工作连接 / P2P）。
+     * depth 1：没有流时空闲回收，和到服务器的工作连接一样。保活失败也会结束这条会话。 */
     oih_serve_session(t.gw, NULL, sess, 1, NULL);
     OIH_LOGI(TAG, "IPv6 直连会话结束: %s", text);
+    ipv6_back_end();
 }
 
 /* 本机的公网 IPv6 地址（文本）；没有全球单播地址时返回 false。
