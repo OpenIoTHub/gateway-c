@@ -61,7 +61,7 @@ python3 -m http.server -d dist/site 8000                     # http://localhost:
 ```
 
 This directory is synced one way to the public repository [OpenIoTHub/gateway-c](https://github.com/OpenIoTHub/gateway-c), where it sits at the repository root.
-`.github/workflows/firmware.yml` runs only in the public repository. This is the full flow that publishes firmware for the ESP32 family: every push to `main` builds one firmware each for esp32, esp32s3, esp32c3, esp32c6, and esp32c5, assembles the flasher site, and deploys it to Cloudflare Pages at [https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/). A pull request only builds and does not deploy. Deployment needs these filled in under the public repository's Settings → Secrets and variables → Actions:
+`.github/workflows/firmware.yml` runs only in the public repository. This is the full flow that publishes firmware for the ESP32 family: every push to `main` builds one firmware each for esp32, esp32s2, esp32s3, esp32c3, esp32c6, and esp32c5, assembles the flasher site, and deploys it to Cloudflare Pages at [https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/). A pull request only builds and does not deploy. Deployment needs these filled in under the public repository's Settings → Secrets and variables → Actions:
 
 | Name | Type | Description |
 | --- | --- | --- |

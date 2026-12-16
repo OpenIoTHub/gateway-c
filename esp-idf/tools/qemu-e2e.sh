@@ -107,6 +107,7 @@ if [ -z "${OIH_QEMU_SKIP_BUILD:-}" ]; then
         DEFAULTS="$DEFAULTS;sdkconfig.defaults.$TARGET"
     fi
     case "$TARGET" in
+        # esp32s2 没有蓝牙控制器，不附上 sdkconfig.defaults.ble。
         esp32s3|esp32c3|esp32c6|esp32c5) DEFAULTS="$DEFAULTS;sdkconfig.defaults.ble" ;;
     esac
     case "$TARGET" in

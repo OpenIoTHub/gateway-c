@@ -4,7 +4,7 @@
 #   esp-idf/tools/build-firmware.sh <芯片> [输出目录]
 #   esp-idf/tools/build-firmware.sh esp32c3 dist/firmware
 #
-# 芯片是 IDF_TARGET（esp32、esp32s3、esp32c3、esp32c6、esp32c5 …）。输出目录缺省 dist/firmware，
+# 芯片是 IDF_TARGET（esp32、esp32s2、esp32s3、esp32c3、esp32c6、esp32c5 …）。输出目录缺省 dist/firmware，
 # 相对路径按调用时的当前目录算。需要 ESP-IDF v5.5.x：已有 idf.py 就直接用，否则按 IDF_PATH 加载。
 #
 # 环境变量：
@@ -54,7 +54,8 @@ defaults="sdkconfig.defaults"
 if [[ -f "$proj/sdkconfig.defaults.$chip" ]]; then
   defaults="$defaults;sdkconfig.defaults.$chip"
 fi
-# 初代 esp32 的 DRAM 紧，不默认打开蓝牙。其余芯片在配网阶段用 NimBLE。
+# 初代 esp32 的 DRAM 紧，不默认打开蓝牙。esp32s2 没有蓝牙控制器。
+# 其余发布芯片在配网阶段用 NimBLE。
 case "$chip" in
   esp32s3 | esp32c3 | esp32c6 | esp32c5) defaults="$defaults;sdkconfig.defaults.ble" ;;
 esac

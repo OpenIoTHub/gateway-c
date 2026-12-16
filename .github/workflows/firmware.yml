@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        chip: [esp32, esp32s3, esp32c3, esp32c6, esp32c5]
+        chip: [esp32, esp32s2, esp32s3, esp32c3, esp32c6, esp32c5]
     steps:
       - uses: actions/checkout@v4
       - name: 构建

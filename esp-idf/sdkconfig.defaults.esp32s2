@@ -1,0 +1,4 @@
+# ESP32-S2 没有蓝牙控制器，发布构建不附上 sdkconfig.defaults.ble。
+# 外置 PSRAM 只有四线，由 sdkconfig.defaults.psram 打开；时钟用 IDF 缺省的 40 MHz。
+# 网关线程和内置网页的栈放在 PSRAM。初代 ESP32 的缺省是关的：栈在片外时不能调用 Wi-Fi / ROM。
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y

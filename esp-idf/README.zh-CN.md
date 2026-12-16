@@ -8,7 +8,7 @@ ESP32 系列上的 OpenIoTHub 网关。协议核心是仓库里的 `gateway/gate
 
 ## 构建
 
-缺省是 Wi-Fi STA。没有凭据、按键要求、或连不上已保存的网络时进入配网。芯片靠 `IDF_TARGET` 选。`scripts/release/build-esp32.sh` 会在 `sdkconfig.defaults` 之后附上 `sdkconfig.defaults.<芯片>`（若存在）；esp32s3、esp32c3、esp32c6、esp32c5 再附上 `sdkconfig.defaults.ble`。初代 esp32 不附带蓝牙，DRAM 较紧。
+缺省是 Wi-Fi STA。没有凭据、按键要求、或连不上已保存的网络时进入配网。芯片靠 `IDF_TARGET` 选。`scripts/release/build-esp32.sh` 会在 `sdkconfig.defaults` 之后附上 `sdkconfig.defaults.<芯片>`（若存在）；esp32s3、esp32c3、esp32c6、esp32c5 再附上 `sdkconfig.defaults.ble`。初代 esp32 不附带蓝牙，DRAM 较紧。ESP32-S2 没有蓝牙控制器，发布构建同样不附上这个文件（`sdkconfig.defaults.esp32s2`）。
 
 ```sh
 . tools/idf-env.sh
@@ -68,6 +68,7 @@ ESP32、S2、S3、C5、C61、P4 的构建会打开外置 PSRAM（`sdkconfig.defa
 | esp32c3，Wi-Fi + NimBLE（配网 + `ble`），2026-12-08 | 1,454,208 | 1,025,436 | 319,668 | 133,910 (42%) | 321,296 | 26% |
 | esp32s3，Wi-Fi + NimBLE（配网 + `ble`），2026-12-08 | 1,358,624 | 913,704 | 316,556 | 135,263 (40%) | 341,760 | 31% |
 | esp32，Wi-Fi（无蓝牙），2026-12-08 | 1,177,504 | 768,680 | 288,240 | 39,296 (22%) | 180,736 | 40% |
+| esp32s2，Wi-Fi（无蓝牙，四线 PSRAM），2026-12-17 | 1,218,928 | 780,222 | 335,688 | 45,440 (26%) | 172,032 | 38% |
 | esp32 + NimBLE（`ble`，不是缺省），2026-12-08 | 1,400,368 | 955,236 | 313,672 | 51,440 (41%) | 124,580 | 29% |
 | esp32c3，Wi-Fi + NimBLE | 1,321,664 | 962,164 | 250,252 | 131,808 (41%) | 321,296 | 33% |
 | esp32，Wi-Fi（无蓝牙） | 1,053,152 | 727,344 | 217,272 | 38,880 (22%) | 180,736 | 46% |
@@ -75,7 +76,7 @@ ESP32、S2、S3、C5、C61、P4 的构建会打开外置 PSRAM（`sdkconfig.defa
 
 2026-12-08 那几行是加入 `serialList` 与 `ble` 之后量的；同一天只加 `serialList`、还没编进 NimBLE 中心角色时，esp32c3 是 1,419,952 / 995,520 / 315,332 / 133,068，esp32s3 是 1,329,856 / 889,012 / 312,484 / 134,399。也就是说 `ble`（NimBLE 的中心与观察者角色、GATT 客户端、核心的 `oih_ble.c` 和平台层）让 C3 的镜像大了 34,256 字节、静态 DRAM 多 842 字节，S3 大了 28,768 字节、多 864 字节。更早的几行是此前的记录，留作对照。
 
-C3 的静态 DRAM 把 NimBLE 算了进去。关掉 `OIH_BLE` 时，正常联网前 `esp_bt_mem_release()` 会把控制器那一块还回堆，网关转发时不再占着；打开时它一直留着（见「蓝牙代理」）。初代 esp32 的静态 DRAM 几乎没变。esp32 的引导程序是 26,240 字节，引导分区只剩约 8%。同一套配网代码在 esp32s3、esp32c6、esp32c5 上也能编过（另加 `sdkconfig.defaults.ble`）：镜像大约 1.23 MB、1.51 MB、1.54 MB，OTA 分区分别剩 38%、23%、22%。
+C3 的静态 DRAM 把 NimBLE 算了进去。关掉 `OIH_BLE` 时，正常联网前 `esp_bt_mem_release()` 会把控制器那一块还回堆，网关转发时不再占着；打开时它一直留着（见「蓝牙代理」）。初代 esp32 的静态 DRAM 几乎没变。esp32 的引导程序是 26,240 字节，引导分区只剩约 8%。2026-12-17 量的 esp32s2 发布构建，引导程序是 21,904 字节，引导分区剩 24%，链接时片内堆大约 174 KB。没有上板运行。同一套配网代码在 esp32s3、esp32c6、esp32c5 上也能编过（另加 `sdkconfig.defaults.ble`）：镜像大约 1.23 MB、1.51 MB、1.54 MB，OTA 分区分别剩 38%、23%、22%。
 
 QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention + 10 KiB + 7 KiB RTC。初始化结束时空闲约 159 KiB。一次成功的 8 MiB 回显期间历史最低约 85 KiB，结束后空闲约 140 KiB。
 
@@ -85,7 +86,7 @@ QEMU 的 esp32c3 启动后，堆大约是 193 KiB 普通 RAM + 113 KiB retention
 
 访问端经网关扫描蓝牙广播、连接设备、读写特征、订阅通知（[PROTOCOL §6.6](../../../docs/PROTOCOL.md)），形状同 Home Assistant 的蓝牙代理。网关不认识设备，不配对、不绑定、不保存密钥。核心在 `src/core/oih_ble.c`（与桌面版同一份），NimBLE 实现的平台层在 `src/platform/esp-idf/ble_nimble.c`。
 
-- **开关**：Kconfig 的 `OIH_BLE`（Component config → OpenIoTHub gateway → Features），依赖 NimBLE 的中心与观察者角色，缺省打开。`sdkconfig.defaults.ble` 打开 NimBLE 与这两个角色，所以 esp32s3、esp32c3、esp32c6、esp32c5 的发布构建带 `ble`；初代 esp32 缺省不带蓝牙（见下面的内存）。运行期不想提供可以把 `ble` 写进 `OIH_DISABLED_CAPABILITIES`（这时不初始化 NimBLE，但控制器内存也不还，要还就关掉 `OIH_BLE`）。
+- **开关**：Kconfig 的 `OIH_BLE`（Component config → OpenIoTHub gateway → Features），依赖 NimBLE 的中心与观察者角色，缺省打开。`sdkconfig.defaults.ble` 打开 NimBLE 与这两个角色，所以 esp32s3、esp32c3、esp32c6、esp32c5 的发布构建带 `ble`；初代 esp32 缺省不带蓝牙（见下面的内存）。ESP32-S2 没有蓝牙控制器，发布构建同样不带。运行期不想提供可以把 `ble` 写进 `OIH_DISABLED_CAPABILITIES`（这时不初始化 NimBLE，但控制器内存也不还，要还就关掉 `OIH_BLE`）。
 - **与蓝牙配网共存**：配网期间不提供 `ble`。配网模式不启动网关核心，收下凭据就重启；正常联网时才由网关在创建时初始化 NimBLE（中心 + 观察者），这时不注册配网的 GATT 服务，也不广播。两者用同一份 NimBLE 配置，同一次开机里只有一方，不需要共用主机、也不会抢连接。要重新配网仍是按键或管理页，重启进入配网模式。
 - **能力参数**：`connections` 取 `BT_NIMBLE_MAX_CONNECTIONS`（`sdkconfig.defaults.ble` 设为 3，与 ESPHome 蓝牙代理的缺省相同）；`active` 为 `true`；`raw` 为 `true`（`data` 是 HCI 广播报告里的原始字节）。同一地址只能有一条连接：任何一条流已经连着它时再 `connect` 回 `busy`（NimBLE 不能对同一设备连两次，不共用连接）。
 - **扫描**：间隔 320 ms、窗口 30 ms（`OIH_BLE_SCAN_INTERVAL_MS` / `OIH_BLE_SCAN_WINDOW_MS`，约 10% 的射频时间给蓝牙）。有一条流要主动扫描就主动扫描，被动扫描的流也会收到扫描应答；都停了才停。控制器不去重（RSSI 要更新），核心把同一地址、内容相同的广播 1 秒内只转发一次，单独报上来的扫描应答并进同一地址最近的广播。NimBLE 在扫描中不能发起连接：连接期间暂停扫描，连完恢复。
