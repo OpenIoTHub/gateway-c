@@ -91,6 +91,14 @@ static void log_stats(void)
     ESP_LOGI(TAG, "内存：空闲 %u 字节，历史最低 %u；网关线程：存活 %u，峰值 %u，创建失败 %u",
              (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(), (unsigned)alive,
              (unsigned)peak, (unsigned)failed);
+    {
+        uint32_t idle = 0, reused = 0, created = 0;
+        oih_esp_thread_pool_stats(&idle, &reused, &created);
+        if (reused > 0 || idle > 0) {
+            ESP_LOGI(TAG, "线程池：新建任务 %u 个，复用 %u 次，现在停着 %u 个", (unsigned)created, (unsigned)reused,
+                     (unsigned)idle);
+        }
+    }
 #if CONFIG_OIH_MEM_GATE
     if (app_gateway()) {
         oih_mem_stats_t gate;

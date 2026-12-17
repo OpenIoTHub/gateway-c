@@ -31,3 +31,9 @@ CONFIG_ETH_OPENETH_DMA_TX_BUFFER_NUM=4
 # 内存闸门的余量：上面的收包缓冲启动时就分配好了，网卡收包不再临时向堆要内存，
 # 而真芯片上 Wi-Fi 的收包缓冲是随用随分配、要靠余量兜着的。这里只留协议栈之外的那部分。
 CONFIG_OIH_MEM_RESERVE=12288
+
+# 压回省内存的 TCP 窗口：仿真环境没有 PSRAM，避免芯片 defaults（如 esp32s3）放大窗口后挤占仿真堆
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5760
+CONFIG_LWIP_TCP_WND_DEFAULT=5760
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=6
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=4

@@ -56,6 +56,12 @@ static int ss_write(oih_stream_t *s, const void *buf, size_t len)
     return oih_sock_send(ss->sock, buf, len, s->write_timeout_ms);
 }
 
+static int ss_write2(oih_stream_t *s, const void *h, size_t hlen, const void *d, size_t dlen)
+{
+    sock_stream_t *ss = (sock_stream_t *)s;
+    return oih_sock_send2(ss->sock, h, hlen, d, dlen, s->write_timeout_ms);
+}
+
 /* close 只做 shutdown（唤醒阻塞的读写方），描述符留到 destroy 再关，
  * 避免其他线程还在使用时描述符编号被复用 */
 static void ss_close(oih_stream_t *s)
@@ -84,6 +90,7 @@ oih_stream_t *oih_stream_from_sock(oih_sock_t *sock, int datagram)
     }
     ss->base.read = ss_read;
     ss->base.write = ss_write;
+    ss->base.write2 = datagram ? NULL : ss_write2;
     ss->base.close = ss_close;
     ss->base.destroy = ss_destroy;
     ss->base.write_timeout_ms = 0;
@@ -291,7 +298,25 @@ static void pump_one_direction(void *arg)
     uint64_t quiet = 0;
 
     for (;;) {
-        int n = d->src->read(d->src, d->buf, d->bufsz, pump_read_wait(p, &quiet));
+        int n;
+        if (!d->buf) {
+            /* 零拷贝路径（字节流）：直接从源的内部缓冲写给目标，省掉一次中间缓冲拷贝与分配 */
+            n = d->src->splice_to(d->src, d->dst, d->bufsz, pump_read_wait(p, &quiet));
+            if (n == OIH_TIMEOUT) {
+                if (pump_read_wait(p, &quiet) == 0) {
+                    OIH_LOGI(TAG, "桥接空闲 %lu 秒，%s，关闭两边的连接", (unsigned long)(quiet / 1000),
+                             quiet >= PUMP_IDLE_MAX_MS ? "到了上限" : "套接字或内存紧张");
+                    break;
+                }
+                continue;
+            }
+            if (n <= 0) {
+                break;
+            }
+            pump_mark(p);
+            continue;
+        }
+        n = d->src->read(d->src, d->buf, d->bufsz, pump_read_wait(p, &quiet));
         if (n == OIH_TIMEOUT) {
             if (pump_read_wait(p, &quiet) == 0) {
                 OIH_LOGI(TAG, "桥接空闲 %lu 秒，%s，关闭两边的连接", (unsigned long)(quiet / 1000),
@@ -316,16 +341,18 @@ static void pump_one_direction(void *arg)
 oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, size_t buf_b2a, size_t stack_size)
 {
     oih_pump_t *p = (oih_pump_t *)calloc(1, sizeof(*p));
+    bool fwd_splice = a && b && a->splice_to && b->write2;
+    bool rev_splice = a && b && b->splice_to && a->write2;
 
     if (p) {
         p->fwd.src = a;
         p->fwd.dst = b;
         p->fwd.bufsz = buf_a2b;
-        p->fwd.buf = (uint8_t *)oih_pal_alloc_buffer(buf_a2b);
+        p->fwd.buf = fwd_splice ? NULL : (uint8_t *)oih_pal_alloc_buffer(buf_a2b);
         p->rev.src = b;
         p->rev.dst = a;
         p->rev.bufsz = buf_b2a;
-        p->rev.buf = (uint8_t *)oih_pal_alloc_buffer(buf_b2a);
+        p->rev.buf = rev_splice ? NULL : (uint8_t *)oih_pal_alloc_buffer(buf_b2a);
         p->fwd.pump = p;
         p->rev.pump = p;
         p->idle_ms = oih_pal_socket_budget() > 0 ? PUMP_IDLE_MS : 0;
@@ -341,7 +368,7 @@ oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, siz
         }
         pump_mark(p);
     }
-    if (!p || !p->fwd.buf || !p->rev.buf) {
+    if (!p || (!fwd_splice && !p->fwd.buf) || (!rev_splice && !p->rev.buf)) {
         OIH_LOGE(TAG, "pump buffer alloc failed (%lu + %lu bytes)", (unsigned long)buf_a2b, (unsigned long)buf_b2a);
     } else {
         /* 两个缓冲和这个线程是一条转发要的全部内存：都在这里分配，之后转发期间不再分配 */
@@ -352,8 +379,12 @@ oih_pump_t *oih_pump_start(oih_stream_t *a, oih_stream_t *b, size_t buf_a2b, siz
         OIH_LOGE(TAG, "pump thread create failed");
     }
     if (p) {
-        oih_pal_free_buffer(p->fwd.buf, p->fwd.bufsz);
-        oih_pal_free_buffer(p->rev.buf, p->rev.bufsz);
+        if (p->fwd.buf) {
+            oih_pal_free_buffer(p->fwd.buf, p->fwd.bufsz);
+        }
+        if (p->rev.buf) {
+            oih_pal_free_buffer(p->rev.buf, p->rev.bufsz);
+        }
         free(p);
     }
     a->close(a);
@@ -365,8 +396,12 @@ void oih_pump_run(oih_pump_t *p)
 {
     pump_one_direction(&p->fwd);
     oih_thread_join(p->th);
-    oih_pal_free_buffer(p->fwd.buf, p->fwd.bufsz);
-    oih_pal_free_buffer(p->rev.buf, p->rev.bufsz);
+    if (p->fwd.buf) {
+        oih_pal_free_buffer(p->fwd.buf, p->fwd.bufsz);
+    }
+    if (p->rev.buf) {
+        oih_pal_free_buffer(p->rev.buf, p->rev.bufsz);
+    }
     free(p);
 }
 

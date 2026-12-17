@@ -8,3 +8,7 @@
 # 网关的 ble 能力（OIH_BLE，蓝牙代理）另要 NimBLE 的中心与观察者角色，连接数建议 3
 # （CONFIG_BTDM_CTRL_BLE_MAX_CONN=3、CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3）。
 # 控制器会占掉 DRAM 区的五十多 KiB，代价见 README「蓝牙代理」。
+
+# CPU 跑满 240 MHz（IDF 缺省 160）。转发时 lwIP、Wi-Fi 驱动和网关的拷贝都在 CPU 上，
+# 网关多半插着电，功耗多出的这点不是问题。
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

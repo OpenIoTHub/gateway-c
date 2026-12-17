@@ -17,6 +17,9 @@ CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
 # ---- 任务与套接字 ----
 # 主任务负责初始化 Wi-Fi / 配网页面，之后只做后台杂务
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+# 每颗任务留 2 个通知槽：槽 0 留给 ESP-IDF / FreeRTOS / lwIP，槽 1 供 pal_esp.c 的条件变量与线程池
+# 直接切换任务，免去每次 cond_wait 在栈上建删二值信号量（每个 TCB 只多占约 5 字节）。
+CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES=2
 # 主会话、工作连接、转发流、内置网页、mDNS、datagram、P2P 会同时占套接字。
 # 32（网关自己能用 28）在并行打开网页和发现设备时不够。48 项里留 4 个给内置网页。
 CONFIG_LWIP_MAX_SOCKETS=48
@@ -27,6 +30,23 @@ CONFIG_LWIP_SO_LINGER=y
 # UDP 转发和 datagram 按 1500 字节的报文设计；超过一个 MTU 的报文到达时是分片，不重组就整个丢掉
 CONFIG_LWIP_IP4_REASSEMBLY=y
 CONFIG_LWIP_IP6_REASSEMBLY=y
+# Wi-Fi 收到的帧先拷进 lwIP 自己的 pbuf，驱动的接收缓冲当场还回去。不拷的话，接收缓冲一直挂在
+# 还没被读走的 TCP 数据上：转发多条下载时，目标连接各自把接收窗口收满（8 条 × 4 个报文 = 32，
+# 正好是缺省的动态接收缓冲数），Wi-Fi 就再也收不进任何帧，服务器连接的 ACK 与 Ping 应答都被丢掉，
+# 整个网关掉线。拷贝的内存同样受 TCP 窗口约束；有 PSRAM 时 lwIP 的 pbuf 在 PSRAM 里。
+CONFIG_LWIP_L2_TO_L3_COPY=y
+# 无线链路丢包时发 SACK，对端只重传丢掉的那几个分片，不把整条窗口打回慢启动
+CONFIG_LWIP_TCP_SACK_OUT=y
+# 套接字的收发直接拿 lwIP 内核锁在当前任务执行，免去每次向 tcpip 线程投递邮箱再切回来的开销
+# （只开 CORE_LOCKING，不开 CORE_LOCKING_INPUT：输入路径拿锁会卡住核 0 的 Wi-Fi 收包任务，反而降速）。
+CONFIG_LWIP_TCPIP_CORE_LOCKING=y
+# 放大 tcpip 线程收包邮箱（64 项比缺省 32 只多 128 字节）和乱序分片上限（空闲不占内存），减少突发丢包
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=12
+# 放大 Wi-Fi AMPDU 收发聚合窗口（不增静态内存：RX 16 ≤ 2×缺省 10 个静态接收缓冲，也是乐鑫
+# 打开 SPIRAM_TRY_ALLOCATE_WIFI_LWIP 时的推荐值；因 SPIRAM_IGNORE_NOTFOUND=y 会被降回 6，这里显式钉住）
+CONFIG_ESP_WIFI_RX_BA_WIN=16
+CONFIG_ESP_WIFI_TX_BA_WIN=12
 
 # ---- 稳定性 ----
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y

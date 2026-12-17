@@ -812,7 +812,7 @@ void provisioning_run(int timeout_sec)
 
 #else /* !CONFIG_OIH_APP_NET_WIFI */
 
-#include "esp_system.h"
+#include "pal_esp.h"
 
 void provisioning_run(int timeout_sec)
 {

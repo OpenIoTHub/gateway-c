@@ -794,6 +794,57 @@ int oih_sock_send(oih_sock_t *s, const void *buf, size_t len, int stall_timeout_
     return (int)len;
 }
 
+int oih_sock_send2(oih_sock_t *s, const void *h, size_t hlen, const void *d, size_t dlen, int stall_timeout_ms)
+{
+    const char *hp = (const char *)h;
+    const char *dp = (const char *)d;
+    size_t total = hlen + dlen;
+
+    if (sock_is_closed(s)) {
+        return OIH_ERR;
+    }
+    if (hlen == 0) {
+        return oih_sock_send(s, d, dlen, stall_timeout_ms);
+    }
+    if (dlen == 0) {
+        return oih_sock_send(s, h, hlen, stall_timeout_ms);
+    }
+    while (hlen > 0) {
+        WSABUF bufs[2];
+        DWORD sent_now = 0;
+        int rc;
+
+        bufs[0].buf = (char *)hp;
+        bufs[0].len = hlen > 0x40000000u ? 0x40000000u : (ULONG)hlen;
+        bufs[1].buf = (char *)dp;
+        bufs[1].len = dlen > 0x40000000u ? 0x40000000u : (ULONG)dlen;
+        rc = WSASend(s->fd, bufs, 2, &sent_now, 0, NULL, NULL);
+        if (rc == 0 && sent_now > 0) {
+            if ((size_t)sent_now >= hlen) {
+                size_t rem = (size_t)sent_now - hlen;
+                dp += rem;
+                dlen -= rem;
+                hlen = 0;
+                break;
+            }
+            hp += (size_t)sent_now;
+            hlen -= (size_t)sent_now;
+            continue;
+        }
+        if (rc == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+            if (wait_sock(s, false, true, false, stall_timeout_ms > 0 ? stall_timeout_ms : -1) != OIH_OK) {
+                return OIH_ERR;
+            }
+            continue;
+        }
+        return OIH_ERR;
+    }
+    if (dlen > 0 && oih_sock_send(s, dp, dlen, stall_timeout_ms) != (int)dlen) {
+        return OIH_ERR;
+    }
+    return (int)total;
+}
+
 int oih_sock_recvfrom(oih_sock_t *s, void *buf, size_t len, oih_addr_t *from, int timeout_ms)
 {
     uint64_t deadline = timeout_ms >= 0 ? oih_pal_now_ms() + (uint64_t)timeout_ms : 0;

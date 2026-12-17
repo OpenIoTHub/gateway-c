@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 
 /* 等待分片：阻塞中的调用最迟这么久能发现套接字已被 shutdown。
  * 已连接的 TCP 套接字 shutdown() 会立即唤醒 poll，分片只是兜底，可以取长一些；
@@ -875,6 +876,68 @@ int oih_sock_send(oih_sock_t *s, const void *buf, size_t len, int stall_timeout_
         return OIH_ERR;
     }
     return (int)len;
+}
+
+int oih_sock_send2(oih_sock_t *s, const void *h, size_t hlen, const void *d, size_t dlen, int stall_timeout_ms)
+{
+    const uint8_t *hp = (const uint8_t *)h;
+    const uint8_t *dp = (const uint8_t *)d;
+    size_t total = hlen + dlen;
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+
+    if (sock_is_closed(s)) {
+        return OIH_ERR;
+    }
+    if (hlen == 0) {
+        return oih_sock_send(s, d, dlen, stall_timeout_ms);
+    }
+    if (dlen == 0) {
+        return oih_sock_send(s, h, hlen, stall_timeout_ms);
+    }
+    while (hlen > 0) {
+        struct iovec iov[2];
+        struct msghdr msg;
+        ssize_t n;
+
+        iov[0].iov_base = (void *)hp;
+        iov[0].iov_len = hlen;
+        iov[1].iov_base = (void *)dp;
+        iov[1].iov_len = dlen;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = iov;
+        msg.msg_iovlen = 2;
+        n = sendmsg(s->fd, &msg, flags);
+        if (n > 0) {
+            if ((size_t)n >= hlen) {
+                size_t rem = (size_t)n - hlen;
+                dp += rem;
+                dlen -= rem;
+                hlen = 0;
+                break;
+            }
+            hp += (size_t)n;
+            hlen -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int rc = wait_fd(s, POLLOUT, stall_timeout_ms > 0 ? stall_timeout_ms : -1);
+            if (rc != OIH_OK) {
+                return OIH_ERR;
+            }
+            continue;
+        }
+        return OIH_ERR;
+    }
+    if (dlen > 0 && oih_sock_send(s, dp, dlen, stall_timeout_ms) != (int)dlen) {
+        return OIH_ERR;
+    }
+    return (int)total;
 }
 
 int oih_sock_recvfrom(oih_sock_t *s, void *buf, size_t len, oih_addr_t *from, int timeout_ms)

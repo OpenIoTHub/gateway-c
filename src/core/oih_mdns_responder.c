@@ -480,12 +480,19 @@ static bool netif_equal(const oih_netif_addr_t *a, const oih_netif_addr_t *b)
            oih_addr_equal(&a->addr, &b->addr);
 }
 
-/* 重新枚举接口；有变化时重建接口表并返回 true */
+/* 重新枚举接口；有变化时重建接口表并返回 true。
+ * 复用 r->rx 作为临时数组（9000 字节且此刻空闲），省去栈上近 2 KiB 的数组占用。 */
 static bool refresh_interfaces(oih_mdns_responder_t *r)
 {
-    oih_netif_addr_t fresh[MDNS_MAX_IFADDRS];
-    int n = oih_pal_netif_addrs(fresh, MDNS_MAX_IFADDRS), i, j;
+    oih_netif_addr_t *fresh = (oih_netif_addr_t *)(void *)r->rx;
+    int cap = (int)(MDNS_RX_BUF / sizeof(*fresh));
+    int n, i, j;
     bool same;
+
+    if (cap > MDNS_MAX_IFADDRS) {
+        cap = MDNS_MAX_IFADDRS;
+    }
+    n = oih_pal_netif_addrs(fresh, cap);
 
     if (n < 0) {
         n = 0;

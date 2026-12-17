@@ -16,8 +16,9 @@
 
 #define BUFPOOL_CLASSES 24
 #define BUFPOOL_LARGE 4096u
-/* 浏览器一次开六条连接，一起关掉、再一起打开时都能从池里拿 */
-#define BUFPOOL_LARGE_MAX 8
+/* 多连接并发转发（例如 16 条并发流或浏览器并行连接）关闭后再开时都能直接从池里拿；
+ * 总量仍受 oih_pal_buffer_pool_budget() 约束，内存不够时自动整池清空归还堆。 */
+#define BUFPOOL_LARGE_MAX 24
 #define QHDR 16u
 #define QGRAIN 256u
 #define QMAGIC 0x514B4350u /* 'PKCQ' */

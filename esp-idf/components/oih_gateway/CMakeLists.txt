@@ -98,6 +98,21 @@ idf_component_register(
 # 第三方代码保持原样，不套用工程的告警级别
 set_source_files_properties(${third_party_srcs} PROPERTIES COMPILE_OPTIONS "-w")
 
+# 固件整体用 -Os 保 Flash 余量；数据转发热路径单独用 -O2，换来内联与循环优化而只增加几 KiB Flash
+set(hot_srcs
+    "${GWC_CORE}/oih_yamux.c"
+    "${GWC_CORE}/oih_stream.c"
+    "${GWC_ROOT}/src/platform/bufpool.c"
+    "${GWC_PLAT}/pal_esp.c"
+)
+if(CONFIG_OIH_P2P)
+    list(APPEND hot_srcs
+        "${GWC_CORE}/oih_kcp.c"
+        "${GWC_CORE}/oih_rs.c"
+        "${GWC_CORE}/oih_fec.c")
+endif()
+set_source_files_properties(${hot_srcs} PROPERTIES COMPILE_OPTIONS "-O2")
+
 if(CONFIG_OIH_APP_CLOUD_LOGIN)
     # 桌面版的缺省缓冲对 ESP32 太大。只做一次申请凭据的客户端调用。
     target_compile_definitions(${COMPONENT_LIB} PUBLIC

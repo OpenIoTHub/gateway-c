@@ -34,6 +34,10 @@ int oih_esp_stack_stats(oih_esp_stack_stat_t *out, int max);
 /* 平台层创建的线程：当前存活数、历史峰值、创建失败次数（内存不足）。参数可为 NULL。 */
 void oih_esp_thread_counts(uint32_t *alive, uint32_t *peak, uint32_t *failed);
 
+/* 线程池（栈在 PSRAM 时）：现在停着等活的任务数、交给停着的任务的线程数、为线程新建的任务数。
+ * 参数可为 NULL。 */
+void oih_esp_thread_pool_stats(uint32_t *idle, uint32_t *reused, uint32_t *created);
+
 /* ---- 多核 ----
  * 网关线程不绑核，双核芯片（ESP32、ESP32-S3）上由调度器分到两个核。每个线程在开始和结束时
  * 各记一次自己所在的核，用来在实机上确认两个核都在干活。 */

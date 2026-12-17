@@ -60,9 +60,24 @@
 /* 2020-01-01 之前的墙上时间视为"尚未校时" */
 #define PAL_TIME_VALID_AFTER 1577836800
 
+/* 小块分配和 TCB 落在这类内存里。网关线程的栈在芯片允许时放在 PSRAM，不在这里。 */
+#define PAL_MEM_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+/* 片内空闲低于此阈值时不往线程池留空闲任务，把控制块还给堆 */
+#define PAL_THREAD_POOL_MIN_INTERNAL 32768u
+
+#if defined(configTASK_NOTIFICATION_ARRAY_ENTRIES) && (configTASK_NOTIFICATION_ARRAY_ENTRIES >= 2)
+/* 索引 0 留给 ESP-IDF / FreeRTOS StreamBuffer / lwIP / pthread；索引 1 专供条件变量与线程池。
+ * 两者不会在同一任务上嵌套使用，且每次等待返回前都把通知计数清回 0。 */
+#define OIH_USE_TASK_NOTIFY 1
+#define OIH_NOTIFY_IDX      1
+#else
+#define OIH_USE_TASK_NOTIFY 0
+#endif
+
 /* ---------------- 初始化 / 时钟 / 随机数 ---------------- */
 
 static void slot_init(void);
+static void slot_thread_reset(void);
 
 int oih_pal_init(void)
 {
@@ -349,19 +364,48 @@ bool oih_pal_queue_poolable(const void *p)
 #endif
 }
 
-/* ---------------- 线程 ---------------- */
+/* ---------------- 线程 ----------------
+ *
+ * oih_thread_t 是"一次线程函数的执行"；真正跑它的 FreeRTOS 任务是 pal_worker_t。
+ * 栈在 PSRAM 时，线程函数返回后任务不删除，停在空闲链表上等下一个同样栈大小的线程：
+ * 每条流要两个线程，省掉的是两次栈和控制块的分配、两次建任务，以及 vTaskDeleteWithCaps
+ * 为了回收片外栈临时再起的清理任务。栈在片内时照旧删除，栈还给堆，内存闸门才看得见。 */
+
+#ifndef CONFIG_OIH_THREAD_POOL_IDLE
+#define CONFIG_OIH_THREAD_POOL_IDLE 0
+#endif
+#ifndef CONFIG_OIH_THREAD_POOL_IDLE_MS
+#define CONFIG_OIH_THREAD_POOL_IDLE_MS 30000
+#endif
 
 struct oih_thread {
     oih_thread_fn fn;
     void *arg;
     uint32_t stack;
     bool detached;
-    bool ext_stack; /* 栈在 PSRAM，结束时要用 vTaskDeleteWithCaps */
     TaskHandle_t task;
     struct oih_thread *next_live; /* 存活线程链表（受 s_reg_lock 保护） */
-    StaticSemaphore_t done_buf;
-    SemaphoreHandle_t done; /* 线程函数返回后置位，供 join 等待 */
+    SemaphoreHandle_t done;       /* 仅 joinable 线程非 NULL：线程函数返回后置位 */
 };
+
+typedef struct {
+    oih_thread_t base; /* 必须是首成员 */
+    StaticSemaphore_t done_buf;
+} oih_thread_joinable_t;
+
+typedef struct pal_worker {
+    struct pal_worker *next_idle; /* 空闲链表（受 s_reg_lock 保护） */
+    oih_thread_t *job;            /* 要执行的线程；交给它之前在 s_reg_lock 下写好 */
+    oih_thread_t inline_job;      /* detached 线程直接复用此处，免去每次 calloc/free */
+    TaskHandle_t task;
+    uint32_t stack;
+    bool ext_stack; /* 栈在 PSRAM，结束时要用 vTaskDeleteWithCaps */
+    bool idle;      /* 在空闲链表上（受 s_reg_lock 保护） */
+#if !OIH_USE_TASK_NOTIFY
+    StaticSemaphore_t wake_buf;
+    SemaphoreHandle_t wake; /* 派了新线程时置位 */
+#endif
+} pal_worker_t;
 
 /* 线程登记表与栈水位统计：按申请的栈大小分档，记录出现过的最小剩余量。
  * 已退出的线程在退出时采样；存活的线程在查询时现场采样。 */
@@ -374,6 +418,10 @@ static uint32_t s_threads_alive;
 static uint32_t s_threads_peak;
 static uint32_t s_threads_failed;
 static uint32_t s_core_samples[OIH_ESP_MAX_CORES]; /* 线程开始、结束时所在的核 */
+static pal_worker_t *s_idle_workers;
+static uint32_t s_idle_count;
+static uint32_t s_pool_reused;  /* 线程交给了停着的任务 */
+static uint32_t s_pool_created; /* 为线程新建的任务 */
 
 static void reg_lock(void)
 {
@@ -482,14 +530,14 @@ int oih_esp_core_samples(uint32_t *out, int max)
     return n;
 }
 
-static void thread_trampoline(void *p)
+/* 在当前任务上执行一个线程，返回后它的句柄已经交还（detached 释放，否则交给 join）。 */
+static void run_job(pal_worker_t *w, oih_thread_t *t)
 {
-    oih_thread_t *t = (oih_thread_t *)p;
     oih_thread_t **pp;
     oih_esp_stack_stat_t *st;
     uint32_t min_free;
 
-    t->task = xTaskGetCurrentTaskHandle();
+    t->task = w->task;
     reg_lock();
     t->next_live = s_live;
     s_live = t;
@@ -497,7 +545,9 @@ static void thread_trampoline(void *p)
     reg_unlock();
 
     t->fn(t->arg);
+    slot_thread_reset(); /* 线程局部的名额状态不带给同一颗任务上的下一个线程 */
 
+    /* 任务复用时，高水位是这颗任务跑过的所有线程里栈用得最深的那次：只会偏保守 */
     min_free = (uint32_t)uxTaskGetStackHighWaterMark(NULL) * (uint32_t)sizeof(StackType_t);
     reg_lock();
     core_sample_locked();
@@ -517,80 +567,256 @@ static void thread_trampoline(void *p)
     s_threads_alive--;
     reg_unlock();
 
-    {
-        bool ext = t->ext_stack;
-        if (t->detached) {
+    if (t->detached) {
+        if (t != &w->inline_job) {
             free(t);
-        } else {
-            xSemaphoreGive(t->done); /* 之后不再访问 t：join 方可能立即释放它 */
         }
-#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
-        if (ext) {
-            /* 栈是我们用 heap_caps 分的，idle 任务不会收。自删会再起一个片内小任务来收。 */
-            vTaskDeleteWithCaps(NULL);
-        }
-#else
-        (void)ext;
-#endif
+    } else {
+        xSemaphoreGive(t->done); /* 之后不再访问 t：join 方可能立即释放它 */
     }
+}
+
+/* 线程跑完后停下来等下一个。返回 true 表示派来了新线程（w->job），false 表示该退出了。 */
+static bool worker_park(pal_worker_t *w)
+{
+    TickType_t wait = pdMS_TO_TICKS(CONFIG_OIH_THREAD_POOL_IDLE_MS);
+
+    if (!w->ext_stack || CONFIG_OIH_THREAD_POOL_IDLE <= 0 ||
+        heap_caps_get_free_size(PAL_MEM_CAPS) < PAL_THREAD_POOL_MIN_INTERNAL) {
+        return false;
+    }
+    reg_lock();
+    if (s_idle_count >= (uint32_t)CONFIG_OIH_THREAD_POOL_IDLE) {
+        reg_unlock();
+        return false;
+    }
+    w->job = NULL;
+    w->idle = true;
+    w->next_idle = s_idle_workers;
+    s_idle_workers = w;
+    s_idle_count++;
+    reg_unlock();
+
+    for (;;) {
+#if OIH_USE_TASK_NOTIFY
+        uint32_t got = ulTaskNotifyTakeIndexed(OIH_NOTIFY_IDX, pdTRUE, wait);
+        bool woke = got != 0;
+#else
+        bool woke = xSemaphoreTake(w->wake, wait) == pdTRUE;
+#endif
+        reg_lock();
+        if (w->job) {
+            /* 派线程的一方已经在锁里把它从空闲链表摘下 */
+            reg_unlock();
+#if OIH_USE_TASK_NOTIFY
+            if (!woke) {
+                /* 超时瞬间被派了新线程：等那一下通知送到并清零后再开工 */
+                ulTaskNotifyTakeIndexed(OIH_NOTIFY_IDX, pdTRUE, portMAX_DELAY);
+            }
+#endif
+            return true;
+        }
+        if (!woke && w->idle) {
+            pal_worker_t **pp;
+            for (pp = &s_idle_workers; *pp; pp = &(*pp)->next_idle) {
+                if (*pp == w) {
+                    *pp = w->next_idle;
+                    break;
+                }
+            }
+            w->idle = false;
+            s_idle_count--;
+            reg_unlock();
+            return false;
+        }
+        reg_unlock(); /* 上一次派线程时多给的一次置位：接着等 */
+    }
+}
+
+static void worker_main(void *p)
+{
+    pal_worker_t *w = (pal_worker_t *)p;
+    bool ext = w->ext_stack;
+
+    w->task = xTaskGetCurrentTaskHandle();
+    do {
+        oih_thread_t *t;
+        reg_lock();
+        t = w->job;
+        reg_unlock();
+        run_job(w, t);
+    } while (worker_park(w));
+
+#if !OIH_USE_TASK_NOTIFY
+    vSemaphoreDelete(w->wake);
+#endif
+    free(w);
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    if (ext) {
+        /* 栈是我们用 heap_caps 分的，idle 任务不会收。自删会再起一个片内小任务来收。 */
+        vTaskDeleteWithCaps(NULL);
+    }
+#else
+    (void)ext;
+#endif
     vTaskDelete(NULL); /* 动态创建的任务：TCB 与栈由 idle 任务回收 */
+}
+
+/* 调用者持 s_reg_lock。取一个栈大小相同、停着的任务，并把线程交给它。
+ * detached 且 t == NULL 时直接填进 w->inline_job，免去堆分配。 */
+static pal_worker_t *take_idle_locked(uint32_t stack, oih_thread_t *t, oih_thread_fn fn, void *arg)
+{
+    pal_worker_t **pp;
+    for (pp = &s_idle_workers; *pp; pp = &(*pp)->next_idle) {
+        pal_worker_t *w = *pp;
+        if (w->stack == stack) {
+            *pp = w->next_idle;
+            w->next_idle = NULL;
+            w->idle = false;
+            if (!t) {
+                memset(&w->inline_job, 0, sizeof(w->inline_job));
+                w->inline_job.fn = fn;
+                w->inline_job.arg = arg;
+                w->inline_job.stack = stack;
+                w->inline_job.detached = true;
+                t = &w->inline_job;
+            }
+            w->job = t;
+            s_idle_count--;
+            s_pool_reused++;
+            return w;
+        }
+    }
+    return NULL;
 }
 
 static oih_thread_t *thread_spawn(oih_thread_fn fn, void *arg, size_t stack_size, bool detached)
 {
-    oih_thread_t *t = (oih_thread_t *)calloc(1, sizeof(*t));
+    oih_thread_t *t = NULL;
+    pal_worker_t *w = NULL;
+    TaskHandle_t wake_task = NULL;
     BaseType_t created = pdFAIL;
-    if (!t) {
-        return NULL;
-    }
+
     if (stack_size == 0) {
         stack_size = CONFIG_OIH_DEFAULT_STACK;
+        if (oih_pal_thread_stack_external() && stack_size < 6144) {
+            stack_size = 6144;
+        }
     }
     if (stack_size < PAL_MIN_STACK) {
         stack_size = PAL_MIN_STACK;
     }
-    t->fn = fn;
-    t->arg = arg;
-    t->stack = (uint32_t)stack_size;
-    t->detached = detached;
     if (!detached) {
-        t->done = xSemaphoreCreateBinaryStatic(&t->done_buf);
+        oih_thread_joinable_t *jt = (oih_thread_joinable_t *)calloc(1, sizeof(*jt));
+        if (!jt) {
+            return NULL;
+        }
+        t = &jt->base;
+        t->fn = fn;
+        t->arg = arg;
+        t->stack = (uint32_t)stack_size;
+        t->done = xSemaphoreCreateBinaryStatic(&jt->done_buf);
     }
     reg_lock();
     s_threads_alive++;
     if (s_threads_alive > s_threads_peak) {
         s_threads_peak = s_threads_alive;
     }
-    reg_unlock();
-    /* 不绑核：双核芯片上由调度器分配。ESP-IDF 的栈深度以字节计。
-     * 有外置 PSRAM 且芯片允许时，栈放片外，TCB 仍在片内。标志要在任务跑起来之前写上。
-     * 初代 ESP32 不允许栈放片外。 */
-#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
     if (oih_pal_thread_stack_external()) {
-        t->ext_stack = true;
-        created = xTaskCreatePinnedToCoreWithCaps(thread_trampoline, "oih", (uint32_t)stack_size, t,
-                                                   CONFIG_OIH_TASK_PRIORITY, &t->task, tskNO_AFFINITY,
-                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (created != pdPASS) {
-            t->ext_stack = false;
-            ESP_LOGW("pal", "PSRAM 栈分配失败（%u 字节），退回片内", (unsigned)stack_size);
+        w = take_idle_locked((uint32_t)stack_size, t, fn, arg);
+        if (w) {
+            wake_task = w->task;
+            if (!t) {
+                t = w->job;
+            }
         }
     }
+    reg_unlock();
+    if (w) {
+#if OIH_USE_TASK_NOTIFY
+        xTaskNotifyGiveIndexed(wake_task, OIH_NOTIFY_IDX);
+#else
+        (void)wake_task;
+        xSemaphoreGive(w->wake);
 #endif
-    if (created != pdPASS &&
-        xTaskCreatePinnedToCore(thread_trampoline, "oih", (uint32_t)stack_size, t, CONFIG_OIH_TASK_PRIORITY, NULL,
-                                tskNO_AFFINITY) != pdPASS) {
+        return t;
+    }
+
+    w = (pal_worker_t *)calloc(1, sizeof(*w));
+    if (w) {
+        char name[configMAX_TASK_NAME_LEN];
+        /* 任务名带上栈大小：yamux 读写线程、流的处理线程在任务列表里分得开 */
+        snprintf(name, sizeof(name), "oih%u", (unsigned)stack_size);
+        w->stack = (uint32_t)stack_size;
+        if (!t) {
+            w->inline_job.fn = fn;
+            w->inline_job.arg = arg;
+            w->inline_job.stack = (uint32_t)stack_size;
+            w->inline_job.detached = true;
+            t = &w->inline_job;
+        }
+        w->job = t;
+#if !OIH_USE_TASK_NOTIFY
+        w->wake = xSemaphoreCreateBinaryStatic(&w->wake_buf);
+#endif
+        /* 不绑核：双核芯片上由调度器分配。ESP-IDF 的栈深度以字节计。
+         * 有外置 PSRAM 且芯片允许时，栈放片外，TCB 仍在片内。标志要在任务跑起来之前写上。
+         * 初代 ESP32 不允许栈放片外。 */
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        if (oih_pal_thread_stack_external()) {
+            w->ext_stack = true;
+            created = xTaskCreatePinnedToCoreWithCaps(worker_main, name, (uint32_t)stack_size, w,
+                                                       CONFIG_OIH_TASK_PRIORITY, NULL, tskNO_AFFINITY,
+                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (created != pdPASS) {
+                w->ext_stack = false;
+                ESP_LOGW("pal", "PSRAM 栈分配失败（%u 字节），退回片内", (unsigned)stack_size);
+            }
+        }
+#endif
+        if (created != pdPASS) {
+            created = xTaskCreatePinnedToCore(worker_main, name, (uint32_t)stack_size, w, CONFIG_OIH_TASK_PRIORITY,
+                                              NULL, tskNO_AFFINITY);
+        }
+    }
+    if (created != pdPASS) {
         reg_lock();
         s_threads_alive--;
         s_threads_failed++;
         reg_unlock();
-        if (t->done) {
+        if (t && t->done) {
             vSemaphoreDelete(t->done);
         }
-        free(t);
+        if (t && (!w || t != &w->inline_job)) {
+            free(t);
+        }
+        if (w) {
+#if !OIH_USE_TASK_NOTIFY
+            vSemaphoreDelete(w->wake);
+#endif
+            free(w);
+        }
         return NULL; /* 堆内存不足以分配 TCB + 栈 */
     }
+    reg_lock();
+    s_pool_created++;
+    reg_unlock();
     return t;
+}
+
+void oih_esp_thread_pool_stats(uint32_t *idle, uint32_t *reused, uint32_t *created)
+{
+    reg_lock();
+    if (idle) {
+        *idle = s_idle_count;
+    }
+    if (reused) {
+        *reused = s_pool_reused;
+    }
+    if (created) {
+        *created = s_pool_created;
+    }
+    reg_unlock();
 }
 
 oih_thread_t *oih_thread_create(oih_thread_fn fn, void *arg, size_t stack_size)
@@ -614,8 +840,6 @@ int oih_thread_detached(oih_thread_fn fn, void *arg, size_t stack_size)
 
 /* ---------------- 片内内存 ---------------- */
 
-/* 小块分配和 TCB 落在这类内存里。网关线程的栈在芯片允许时放在 PSRAM，不在这里。 */
-#define PAL_MEM_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #define PAL_MEM_POLL_MS 50
 
 /* 最大空闲块的读数留用这么久。找最大块要遍历整个堆，而 P2P 会话的 KCP 每收一批报文、每写一次
@@ -721,20 +945,31 @@ void oih_mutex_unlock(oih_mutex_t *m)
 
 /* ---------------- 条件变量 ----------------
  *
- * 每个等待者在自己的栈上放一个二值信号量并挂进条件变量的等待队列；signal / broadcast 把等待者
- * 摘下并置位它的信号量。队列与"置位"都在条件变量内部的互斥量保护下进行：等待者醒来后必须先拿到
- * 这把锁才能销毁栈上的信号量，因此唤醒方不可能还在访问它。
+ * 任务通知数组至少有两项时，直接用自旋锁 + FreeRTOS 直达任务通知（OIH_NOTIFY_IDX）：
+ *   - 队列空时的 signal / broadcast 只需进出临界区，不走 FreeRTOS 互斥量；
+ *   - 等待方不必在栈上建删 80 字节的 StaticSemaphore_t，唤醒也直接切换目标任务；
+ *   - 若超时瞬间恰好被唤醒方摘走，等待方多等一下通知并清零，确保栈上的节点与句柄在
+ *     对方完成 xTaskNotifyGiveIndexed 之前一直有效。
+ * 通知数组只有一项时退回到栈上二值信号量。
  */
 
 typedef struct cond_waiter {
     struct cond_waiter *next;
+#if OIH_USE_TASK_NOTIFY
+    TaskHandle_t task;
+#else
     SemaphoreHandle_t sem;
+#endif
     bool queued;
 } cond_waiter_t;
 
 struct oih_cond {
+#if OIH_USE_TASK_NOTIFY
+    portMUX_TYPE lock;
+#else
     StaticSemaphore_t lock_buf;
     SemaphoreHandle_t lock;
+#endif
     cond_waiter_t *head;
     cond_waiter_t *tail;
 };
@@ -743,7 +978,11 @@ oih_cond_t *oih_cond_new(void)
 {
     oih_cond_t *c = (oih_cond_t *)calloc(1, sizeof(*c));
     if (c) {
+#if OIH_USE_TASK_NOTIFY
+        portMUX_INITIALIZE(&c->lock);
+#else
         c->lock = xSemaphoreCreateMutexStatic(&c->lock_buf);
+#endif
     }
     return c;
 }
@@ -751,7 +990,9 @@ oih_cond_t *oih_cond_new(void)
 void oih_cond_free(oih_cond_t *c)
 {
     if (c) {
+#if !OIH_USE_TASK_NOTIFY
         vSemaphoreDelete(c->lock);
+#endif
         free(c);
     }
 }
@@ -775,6 +1016,44 @@ static void cond_unlink_locked(oih_cond_t *c, cond_waiter_t *w)
 
 static int cond_wait_ticks(oih_cond_t *c, oih_mutex_t *m, TickType_t ticks)
 {
+#if OIH_USE_TASK_NOTIFY
+    cond_waiter_t w;
+    int rc = OIH_OK;
+    uint32_t got;
+
+    w.next = NULL;
+    w.task = xTaskGetCurrentTaskHandle();
+    w.queued = true;
+
+    portENTER_CRITICAL(&c->lock);
+    if (c->tail) {
+        c->tail->next = &w;
+    } else {
+        c->head = &w;
+    }
+    c->tail = &w;
+    portEXIT_CRITICAL(&c->lock);
+
+    /* 先入队再放开外层互斥量：此后任何 signal 都能看到本等待者 */
+    oih_mutex_unlock(m);
+    got = ulTaskNotifyTakeIndexed(OIH_NOTIFY_IDX, pdTRUE, ticks);
+
+    portENTER_CRITICAL(&c->lock);
+    if (w.queued) {
+        /* 没有被任何 signal 摘走：超时 */
+        cond_unlink_locked(c, &w);
+        rc = OIH_TIMEOUT;
+    }
+    portEXIT_CRITICAL(&c->lock);
+
+    if (rc == OIH_OK && got == 0) {
+        /* 超时与 signal 交错：等对方把这一下通知发完并清零 */
+        ulTaskNotifyTakeIndexed(OIH_NOTIFY_IDX, pdTRUE, portMAX_DELAY);
+    }
+
+    oih_mutex_lock(m);
+    return rc;
+#else
     StaticSemaphore_t sem_buf;
     cond_waiter_t w;
     int rc = OIH_OK;
@@ -807,6 +1086,7 @@ static int cond_wait_ticks(oih_cond_t *c, oih_mutex_t *m, TickType_t ticks)
 
     oih_mutex_lock(m);
     return rc;
+#endif
 }
 
 void oih_cond_wait(oih_cond_t *c, oih_mutex_t *m)
@@ -821,6 +1101,23 @@ int oih_cond_timedwait(oih_cond_t *c, oih_mutex_t *m, uint32_t timeout_ms)
 
 void oih_cond_signal(oih_cond_t *c)
 {
+#if OIH_USE_TASK_NOTIFY
+    TaskHandle_t task = NULL;
+    portENTER_CRITICAL(&c->lock);
+    if (c->head) {
+        cond_waiter_t *w = c->head;
+        c->head = w->next;
+        if (!c->head) {
+            c->tail = NULL;
+        }
+        w->queued = false;
+        task = w->task;
+    }
+    portEXIT_CRITICAL(&c->lock);
+    if (task) {
+        xTaskNotifyGiveIndexed(task, OIH_NOTIFY_IDX);
+    }
+#else
     cond_waiter_t *w;
     xSemaphoreTake(c->lock, portMAX_DELAY);
     w = c->head;
@@ -833,10 +1130,28 @@ void oih_cond_signal(oih_cond_t *c)
         xSemaphoreGive(w->sem);
     }
     xSemaphoreGive(c->lock);
+#endif
 }
 
 void oih_cond_broadcast(oih_cond_t *c)
 {
+#if OIH_USE_TASK_NOTIFY
+    cond_waiter_t *list, *w;
+    portENTER_CRITICAL(&c->lock);
+    list = c->head;
+    c->head = NULL;
+    c->tail = NULL;
+    for (w = list; w; w = w->next) {
+        w->queued = false;
+    }
+    portEXIT_CRITICAL(&c->lock);
+    while (list) {
+        cond_waiter_t *next = list->next; /* 置位之前取：通知后等待者随时可能返回 */
+        TaskHandle_t task = list->task;
+        xTaskNotifyGiveIndexed(task, OIH_NOTIFY_IDX);
+        list = next;
+    }
+#else
     cond_waiter_t *w;
     xSemaphoreTake(c->lock, portMAX_DELAY);
     w = c->head;
@@ -849,6 +1164,7 @@ void oih_cond_broadcast(oih_cond_t *c)
         w = next;
     }
     xSemaphoreGive(c->lock);
+#endif
 }
 
 /* ---------------- 地址转换 ---------------- */
@@ -973,6 +1289,20 @@ int oih_pal_resolve(const char *host, uint16_t port, int family, oih_addr_t *out
         return 0;
     }
 #endif
+    {
+        /* 转发的目标几乎都是 IP 字面量：就地解析，不必绕 tcpip 线程一圈、再建一个信号量。
+         * 地址族对不上时照旧交给 lwIP（与 dns_gethostbyname_addrtype 的判断相同）。 */
+        ip_addr_t lit;
+        if (ipaddr_aton(host, &lit)) {
+            bool want = true;
+#if LWIP_IPV4 && LWIP_IPV6
+            want = !((family == OIH_AF_INET && IP_IS_V6_VAL(lit)) || (family == OIH_AF_INET6 && IP_IS_V4_VAL(lit)));
+#endif
+            if (want && addr_from_ip(&lit, port, out)) {
+                return 1;
+            }
+        }
+    }
     j = (resolve_job_t *)calloc(1, sizeof(*j));
     if (!j) {
         return 0;
@@ -1082,13 +1412,15 @@ void oih_pal_socket_purpose(const char *why)
     snprintf(s_slot_why, sizeof(s_slot_why), "%s", why);
 }
 
-/* 取出并清掉本线程标的用途。没标过时 out 为空串。 */
+/* 取出并清掉本线程标的用途。out 为 NULL 时仅清掉；没标过时 out 为空串。 */
 static void slot_purpose_take(char *out, size_t cap)
 {
     if (s_slot_why[0]) {
-        snprintf(out, cap, "%s", s_slot_why);
+        if (out && cap > 0) {
+            snprintf(out, cap, "%s", s_slot_why);
+        }
         s_slot_why[0] = '\0';
-    } else if (cap > 0) {
+    } else if (out && cap > 0) {
         out[0] = '\0';
     }
 }
@@ -1380,6 +1712,19 @@ static void slot_release_fd(int fd)
     oih_mutex_unlock(s_slot_mx);
 }
 
+/* 线程函数返回后调用：预留了没用掉的名额还回去，没取走的用途标签清掉。
+ * 以前任务随线程删除，这些名额就一直算在在用里；任务复用时还会被下一个线程误用。 */
+static void slot_thread_reset(void)
+{
+    if (s_slot_prepared > 0) {
+        oih_pal_socket_cancel(s_slot_prepared);
+    }
+    s_slot_prepared = 0;
+    s_prep_n = 0;
+    s_claim_idx = -1;
+    s_slot_why[0] = '\0';
+}
+
 /* lwIP 的 IPv6 组播成员表和套接字表一样大（socket_ipv6_multicast_memberships[NUM_SOCKETS]）。
  * 每成功一次 IPV6_JOIN_GROUP 占一项，关套接字才还。IPv4 的 mDNS 只在打开时加入一次；
  * IPv6 查询每次发包都会再加入同一个 ff02::fb，几秒就把这张表占满，别的 IPv6 组播再也加不进去。
@@ -1645,8 +1990,7 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
     }
     /* 在 socket() 之前拒绝。不占 lwIP 的套接字表，也不占网关自己的名额。 */
     if (oih_addr_is_ipv4_link_local(addr)) {
-        char discarded[8];
-        slot_purpose_take(discarded, sizeof(discarded));
+        slot_purpose_take(NULL, 0);
         set_err(err, errcap, "link-local address", 0);
         return NULL;
     }
@@ -1973,33 +2317,39 @@ int oih_sock_udp_join_group(oih_sock_t *s, const oih_addr_t *group)
 
 int oih_sock_recv(oih_sock_t *s, void *buf, size_t len, int timeout_ms)
 {
-    uint64_t deadline = timeout_ms >= 0 ? oih_pal_now_ms() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline = timeout_ms > 0 ? oih_pal_now_ms() + (uint64_t)timeout_ms : 0;
     for (;;) {
         ssize_t n;
         int t = -1, rc;
 
-        if (timeout_ms >= 0) {
-            uint64_t now = oih_pal_now_ms();
-            t = now >= deadline ? 0 : (int)(deadline - now);
-        }
-        rc = wait_fd(s, true, false, t);
-        if (rc != OIH_OK) {
-            return rc;
+        /* 先直接非阻塞读：转发中的套接字多半已经有数据，timeout_ms==0 时更完全绕过 lwip_select。 */
+        if (sock_is_closed(s)) {
+            return OIH_ERR;
         }
         n = recv(s->fd, buf, len, 0);
         if (n >= 0) {
             return (int)n;
         }
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-            if (timeout_ms >= 0 && oih_pal_now_ms() >= deadline) {
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            if (s->dgram && errno == ECONNREFUSED) {
+                continue; /* 已 connect 的 UDP 收到 ICMP 不可达：与 Go 一样不当作连接结束 */
+            }
+            return OIH_ERR;
+        }
+        if (timeout_ms == 0) {
+            return OIH_TIMEOUT;
+        }
+        if (timeout_ms > 0) {
+            uint64_t now = oih_pal_now_ms();
+            if (now >= deadline) {
                 return OIH_TIMEOUT;
             }
-            continue;
+            t = (int)(deadline - now);
         }
-        if (s->dgram && errno == ECONNREFUSED) {
-            continue; /* 已 connect 的 UDP 收到 ICMP 不可达：与 Go 一样不当作连接结束 */
+        rc = wait_fd(s, true, false, t);
+        if (rc != OIH_OK) {
+            return rc;
         }
-        return OIH_ERR;
     }
 }
 
@@ -2076,22 +2426,92 @@ int oih_sock_send(oih_sock_t *s, const void *buf, size_t len, int stall_timeout_
     return (int)len;
 }
 
+/* 两段流式合并写（lwip_writev → netconn_write_vectors_partly）：
+ * lwIP 在同一次 tcpip 调用里把帧头与负载装进同一个 MSS 段后一次 tcp_output，免去一次完整 memcpy。 */
+int oih_sock_send2(oih_sock_t *s, const void *h, size_t hlen, const void *d, size_t dlen, int stall_timeout_ms)
+{
+    const uint8_t *hp = (const uint8_t *)h;
+    const uint8_t *dp = (const uint8_t *)d;
+    size_t total = hlen + dlen;
+    uint64_t last_progress;
+
+    if (sock_is_closed(s)) {
+        return OIH_ERR;
+    }
+    if (hlen == 0) {
+        return oih_sock_send(s, d, dlen, stall_timeout_ms);
+    }
+    if (dlen == 0) {
+        return oih_sock_send(s, h, hlen, stall_timeout_ms);
+    }
+    last_progress = oih_pal_now_ms();
+    while (hlen > 0) {
+        struct iovec iov[2];
+        ssize_t n;
+        int e, left = -1;
+
+        iov[0].iov_base = (void *)hp;
+        iov[0].iov_len = hlen;
+        iov[1].iov_base = (void *)dp;
+        iov[1].iov_len = dlen;
+        n = lwip_writev(s->fd, iov, 2);
+        e = errno;
+
+        if (n > 0) {
+            last_progress = oih_pal_now_ms();
+            if ((size_t)n >= hlen) {
+                size_t rem = (size_t)n - hlen;
+                dp += rem;
+                dlen -= rem;
+                hlen = 0;
+                break;
+            }
+            hp += (size_t)n;
+            hlen -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && e == EINTR) {
+            continue;
+        }
+        if (n == 0 || (e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS && e != ENOMEM)) {
+            return OIH_ERR;
+        }
+        if (stall_timeout_ms > 0) {
+            uint64_t stalled = oih_pal_now_ms() - last_progress;
+            if (stalled >= (uint64_t)stall_timeout_ms) {
+                return OIH_ERR;
+            }
+            left = (int)((uint64_t)stall_timeout_ms - stalled);
+        }
+        if (e == ENOBUFS || e == ENOMEM) {
+            oih_pal_sleep_ms(10);
+            if (sock_is_closed(s)) {
+                return OIH_ERR;
+            }
+            continue;
+        }
+        if (wait_fd(s, false, true, left) != OIH_OK) {
+            return OIH_ERR;
+        }
+    }
+    if (dlen > 0 && oih_sock_send(s, dp, dlen, stall_timeout_ms) != (int)dlen) {
+        return OIH_ERR;
+    }
+    return (int)total;
+}
+
 int oih_sock_recvfrom(oih_sock_t *s, void *buf, size_t len, oih_addr_t *from, int timeout_ms)
 {
-    uint64_t deadline = timeout_ms >= 0 ? oih_pal_now_ms() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline = timeout_ms > 0 ? oih_pal_now_ms() + (uint64_t)timeout_ms : 0;
     for (;;) {
         struct sockaddr_storage ss;
         socklen_t slen = sizeof(ss);
         ssize_t n;
         int t = -1, rc;
 
-        if (timeout_ms >= 0) {
-            uint64_t now = oih_pal_now_ms();
-            t = now >= deadline ? 0 : (int)(deadline - now);
-        }
-        rc = wait_fd(s, true, false, t);
-        if (rc != OIH_OK) {
-            return rc;
+        /* 先直接非阻塞收：KCP 批量抽干队列时（timeout_ms == 0）完全绕过 lwip_select。 */
+        if (sock_is_closed(s)) {
+            return OIH_ERR;
         }
         n = recvfrom(s->fd, buf, len, 0, (struct sockaddr *)&ss, &slen);
         if (n >= 0) {
@@ -2100,13 +2520,23 @@ int oih_sock_recvfrom(oih_sock_t *s, void *buf, size_t len, oih_addr_t *from, in
             }
             return (int)n;
         }
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNREFUSED) {
-            if (timeout_ms >= 0 && oih_pal_now_ms() >= deadline) {
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNREFUSED) {
+            return OIH_ERR;
+        }
+        if (timeout_ms == 0) {
+            return OIH_TIMEOUT;
+        }
+        if (timeout_ms > 0) {
+            uint64_t now = oih_pal_now_ms();
+            if (now >= deadline) {
                 return OIH_TIMEOUT;
             }
-            continue;
+            t = (int)(deadline - now);
         }
-        return OIH_ERR;
+        rc = wait_fd(s, true, false, t);
+        if (rc != OIH_OK) {
+            return rc;
+        }
     }
 }
 

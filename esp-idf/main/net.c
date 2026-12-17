@@ -152,11 +152,12 @@ esp_err_t net_wifi_start(const char *ssid, const char *pass)
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &cfg));
-#if CONFIG_OIH_BLE
-    /* 网关的 ble 能力和 Wi-Fi 共用射频：ESP-IDF 要求共存时打开调制解调器休眠 */
-    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-#elif CONFIG_OIH_APP_WIFI_PS_NONE
+#if CONFIG_OIH_APP_WIFI_PS_NONE
+    /* 不休眠：转发的往返时间是几毫秒而不是一个信标间隔。打开 ble 能力时也可以，
+     * 共存模块在 Wi-Fi 醒着时按时间片把射频分给蓝牙。 */
     esp_wifi_set_ps(WIFI_PS_NONE);
+#else
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 #endif
     ESP_ERROR_CHECK(esp_wifi_start());
     net_wifi_apply_band_mode();

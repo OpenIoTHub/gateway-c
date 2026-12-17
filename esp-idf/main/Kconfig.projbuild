@@ -72,10 +72,13 @@ menu "OpenIoTHub gateway firmware"
 
         config OIH_APP_WIFI_PS_NONE
             bool "Disable Wi-Fi modem sleep (lower latency, higher power draw)"
-            depends on !OIH_BLE
             default y
             help
-                打开网关的 ble 能力时不可用：ESP-IDF 要求 Wi-Fi 与蓝牙共存时打开调制解调器休眠。
+                调制解调器休眠时，路由器发来的帧要攒到下一个信标（约 100 ms）才收：局域网 ping
+                从几毫秒涨到几十毫秒，TCP 的吞吐按窗口 / 往返时间算也跟着掉到几分之一。
+                打开网关的 ble 能力时同样可以关掉休眠：ESP-IDF 5.x 的共存模块在 Wi-Fi 不休眠时
+                按时间片把射频分给蓝牙（日志 "Coexist!!! Wi-Fi station would only keep waked
+                when available"）。在线升级固件一直是这样下载的。要省电时关掉本项。
 
         config OIH_APP_SNTP
             bool "Sync wall clock with SNTP after getting an address"

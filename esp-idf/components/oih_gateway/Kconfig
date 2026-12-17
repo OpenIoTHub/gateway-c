@@ -142,8 +142,8 @@ menu "OpenIoTHub gateway (gateway-c core)"
                 能力参数 connections 取 BT_NIMBLE_MAX_CONNECTIONS。
 
                 与蓝牙配网的关系：配网模式不启动网关，所以配网期间不提供 ble；正常联网时网关在创建时
-                初始化 NimBLE（中心设备 + 观察者），不再释放 BLE 控制器的内存（esp_bt_mem_release），
-                Wi-Fi 也要打开调制解调器休眠（ESP-IDF 对 Wi-Fi 与蓝牙共存的要求）。
+                初始化 NimBLE（中心设备 + 观察者），不再释放 BLE 控制器的内存（esp_bt_mem_release）。
+                Wi-Fi 与蓝牙共存由 ESP-IDF 按时间片分配射频，平时 Wi-Fi 仍可关闭休眠（OIH_APP_WIFI_PS_NONE）。
                 关掉这一项则和以前一样：蓝牙只在配网时用，联网后把控制器内存还给网关。
 
         if OIH_BLE
@@ -411,6 +411,22 @@ menu "OpenIoTHub gateway (gateway-c core)"
             depends on OIH_P2P
             range 2048 32768
             default 4096
+
+        config OIH_THREAD_POOL_IDLE
+            int "Idle gateway threads kept for reuse (0 = off)"
+            range 0 32
+            default 16
+            help
+                线程函数返回后，FreeRTOS 任务不删除，停下来等下一个同样栈大小的线程：
+                新流不用再分配栈和控制块、建任务，栈在 PSRAM 时也省掉 IDF 为了回收栈
+                额外起的清理任务。只在线程栈放在 PSRAM 且片内空闲充足时生效（片内的栈
+                要还给内存闸门）。停着的线程每个在片内只占控制块（约 0.4 KiB）。
+
+        config OIH_THREAD_POOL_IDLE_MS
+            int "How long an idle pooled thread waits before exiting (ms)"
+            depends on OIH_THREAD_POOL_IDLE > 0
+            range 1000 600000
+            default 30000
 
     endmenu
 

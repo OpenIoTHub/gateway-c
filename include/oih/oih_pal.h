@@ -156,6 +156,9 @@ int oih_sock_recv(oih_sock_t *s, void *buf, size_t len, int timeout_ms);
 /* 流式：写完 len 字节（stall_timeout_ms 内没有任何进展则失败，<=0 不限）；
  * 数据报：发送一个报文。成功返回 len。 */
 int oih_sock_send(oih_sock_t *s, const void *buf, size_t len, int stall_timeout_ms);
+/* 流式：把相邻的两段缓冲（如帧头 + 负载，或环形缓冲回绕的两段）拼在一起写出，
+ * 避免额外的拷贝与小包。成功返回 hlen + dlen，失败返回 OIH_ERR。仅用于流式套接字。 */
+int oih_sock_send2(oih_sock_t *s, const void *h, size_t hlen, const void *d, size_t dlen, int stall_timeout_ms);
 int oih_sock_recvfrom(oih_sock_t *s, void *buf, size_t len, oih_addr_t *from, int timeout_ms);
 int oih_sock_sendto(oih_sock_t *s, const void *buf, size_t len, const oih_addr_t *to);
 int oih_sock_local_addr(oih_sock_t *s, oih_addr_t *out);

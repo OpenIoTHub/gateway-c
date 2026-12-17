@@ -22,6 +22,12 @@ struct oih_stream {
     int (*read)(oih_stream_t *s, void *buf, size_t len, int timeout_ms);
     /* 完整写入 len 字节（数据报语义的流为一个报文）。返回 len 或 OIH_ERR。 */
     int (*write)(oih_stream_t *s, const void *buf, size_t len);
+    /* 可选（NULL 表示不支持）：将两段缓冲合为一次写出（避免帧头拼接或环形缓冲回绕时的拷贝）。
+     * 仅字节流实现，数据报流置 NULL。成功返回 hlen + dlen，失败返回 OIH_ERR。 */
+    int (*write2)(oih_stream_t *s, const void *h, size_t hlen, const void *d, size_t dlen);
+    /* 可选（NULL 表示不支持）：直接把内部缓冲中已就绪的数据（至多 max_len 字节）写出到 dst，
+     * 省去一次中间缓冲拷贝。返回值语义同 read（>0 字节数 / 0 EOF / OIH_TIMEOUT / OIH_ERR）。 */
+    int (*splice_to)(oih_stream_t *s, oih_stream_t *dst, size_t max_len, int timeout_ms);
     /* 关闭：唤醒其他线程中阻塞的读写并让它们失败（幂等，可在任意线程调用，不释放内存）。 */
     void (*close)(oih_stream_t *s);
     /* 释放资源（内部先 close）。调用时不得再有其他线程使用该流。 */

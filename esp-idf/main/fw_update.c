@@ -24,7 +24,9 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_timer.h"
+#if CONFIG_OIH_APP_NET_WIFI
 #include "esp_wifi.h"
+#endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 
@@ -647,8 +649,10 @@ static esp_err_t do_apply(char *msg, size_t cap)
     oih_fw_offer_t offer;
     char err[64];
     char url[192];
+#if CONFIG_OIH_APP_NET_WIFI
     wifi_ps_type_t ps = WIFI_PS_NONE;
     bool ps_saved;
+#endif
     esp_err_t rc;
 
     s_cache_ok = 0;
@@ -684,14 +688,18 @@ static esp_err_t do_apply(char *msg, size_t cap)
     ESP_LOGI(TAG, "下载 %s（%u 字节）→ 分区 %s", url, (unsigned)offer.size, part->label);
     s_last_pct = -1;
     publish_phase("download", 0, NULL, 0, ESP_OK);
+#if CONFIG_OIH_APP_NET_WIFI
     ps_saved = esp_wifi_get_ps(&ps) == ESP_OK && ps != WIFI_PS_NONE && esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
     if (ps_saved) {
         ESP_LOGI(TAG, "下载期间关闭 Wi-Fi 休眠");
     }
+#endif
     rc = stream_image(url, part, offer.size, msg, cap);
+#if CONFIG_OIH_APP_NET_WIFI
     if (ps_saved) {
         esp_wifi_set_ps(ps);
     }
+#endif
     return rc;
 }
 

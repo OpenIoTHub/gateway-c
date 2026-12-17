@@ -39,15 +39,18 @@ static int remaining_ms(int timeout_ms, uint64_t deadline)
     return now >= deadline ? 0 : (int)(deadline - now);
 }
 
-/* 读一个 msgio 帧到 malloc 缓冲（追加 '\0' 方便当字符串用） */
-static int read_frame(oih_stream_t *s, uint32_t max_len, uint8_t **out, uint32_t *out_len, int timeout_ms,
-                      uint64_t deadline)
+/* 读一个 msgio 帧：短帧直接落入调用方提供的栈缓冲，免去每次建流两次 malloc/free。
+ * *out 指向结果（可能是 sbuf，也可能是堆分配，由 *need_free 告知）。 */
+static int read_frame(oih_stream_t *s, uint32_t max_len, uint8_t *sbuf, size_t scap, uint8_t **out,
+                      uint32_t *out_len, bool *need_free, int timeout_ms, uint64_t deadline)
 {
     uint8_t hdr[4];
     uint32_t len;
     uint8_t *buf;
+    bool heap = false;
     int rc = oih_stream_read_full(s, hdr, 4, remaining_ms(timeout_ms, deadline));
 
+    *need_free = false;
     if (rc != 0) {
         return rc;
     }
@@ -55,48 +58,65 @@ static int read_frame(oih_stream_t *s, uint32_t max_len, uint8_t **out, uint32_t
     if (len > max_len) {
         return OIH_ERR;
     }
-    buf = (uint8_t *)malloc((size_t)len + 1);
-    if (!buf) {
-        return OIH_ERR;
+    if (sbuf && (size_t)len + 1 <= scap) {
+        buf = sbuf;
+    } else {
+        buf = (uint8_t *)malloc((size_t)len + 1);
+        if (!buf) {
+            return OIH_ERR;
+        }
+        heap = true;
     }
     if (len > 0) {
         rc = oih_stream_read_full(s, buf, len, remaining_ms(timeout_ms, deadline));
         if (rc != 0) {
-            free(buf);
+            if (heap) {
+                free(buf);
+            }
             return rc;
         }
     }
     buf[len] = '\0';
     *out = buf;
     *out_len = len;
+    *need_free = heap;
     return OIH_OK;
 }
 
 int oih_msg_read(oih_stream_t *s, oih_msg_t *out, int timeout_ms)
 {
+    uint8_t tsbuf[OIH_MSG_MAX_TYPE + 1];
+    uint8_t jsbuf[256];
     uint8_t *tbuf = NULL, *jbuf = NULL;
     uint32_t tlen = 0, jlen = 0;
+    bool tfree = false, jfree = false;
     uint64_t deadline = timeout_ms >= 0 ? oih_pal_now_ms() + (uint64_t)timeout_ms : 0;
     int rc;
 
     memset(out, 0, sizeof(*out));
-    rc = read_frame(s, OIH_MSG_MAX_TYPE, &tbuf, &tlen, timeout_ms, deadline);
+    rc = read_frame(s, OIH_MSG_MAX_TYPE, tsbuf, sizeof(tsbuf), &tbuf, &tlen, &tfree, timeout_ms, deadline);
     if (rc != 0) {
         return rc;
     }
     if (tlen == 0 || memchr(tbuf, '\0', tlen) != NULL || !oih_msg_type_known((const char *)tbuf)) {
-        free(tbuf);
+        if (tfree) {
+            free(tbuf);
+        }
         return OIH_ERR;
     }
     memcpy(out->type, tbuf, tlen + 1);
-    free(tbuf);
+    if (tfree) {
+        free(tbuf);
+    }
 
-    rc = read_frame(s, OIH_MSG_MAX_FRAME, &jbuf, &jlen, timeout_ms, deadline);
+    rc = read_frame(s, OIH_MSG_MAX_FRAME, jsbuf, sizeof(jsbuf), &jbuf, &jlen, &jfree, timeout_ms, deadline);
     if (rc != 0) {
         return rc;
     }
     out->json = cJSON_ParseWithLength((const char *)jbuf, (size_t)jlen + 1);
-    free(jbuf);
+    if (jfree) {
+        free(jbuf);
+    }
     if (!out->json) {
         return OIH_ERR;
     }
@@ -108,6 +128,7 @@ int oih_msg_write(oih_stream_t *s, const char *type, const cJSON *json)
     char *body = NULL;
     const char *jstr;
     size_t tlen, jlen, total;
+    uint8_t sbuf[256];
     uint8_t *buf;
     int n;
 
@@ -121,12 +142,16 @@ int oih_msg_write(oih_stream_t *s, const char *type, const cJSON *json)
     tlen = strlen(type);
     jlen = strlen(jstr);
 
-    /* 两帧拼一个缓冲一次写出，保证消息在流上的原子性 */
+    /* 两帧拼一个缓冲一次写出，保证消息在流上的原子性；短消息留在栈上，不走堆 */
     total = 4 + tlen + 4 + jlen;
-    buf = (uint8_t *)malloc(total);
-    if (!buf) {
-        free(body);
-        return OIH_ERR;
+    if (total <= sizeof(sbuf)) {
+        buf = sbuf;
+    } else {
+        buf = (uint8_t *)malloc(total);
+        if (!buf) {
+            free(body);
+            return OIH_ERR;
+        }
     }
     oih_put_be32(buf, (uint32_t)tlen);
     memcpy(buf + 4, type, tlen);
@@ -135,7 +160,9 @@ int oih_msg_write(oih_stream_t *s, const char *type, const cJSON *json)
     free(body);
 
     n = oih_stream_write(s, buf, total);
-    free(buf);
+    if (buf != sbuf) {
+        free(buf);
+    }
     return (n == (int)total) ? OIH_OK : OIH_ERR;
 }
 

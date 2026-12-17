@@ -1,6 +1,6 @@
 /*
  * 转发缓冲池：同样大小的块回收后再分配应命中；片内小块不进池；
- * 每种大小最多八块；槽位满时更大的块挤掉最小的；KCP 段按 256 字节取整后复用。
+ * 每种大小最多留 24 块；槽位满时更大的块挤掉最小的；KCP 段按 256 字节取整后复用。
  */
 #include "oih/oih_pal.h"
 #include "test_common.h"
@@ -39,28 +39,28 @@ static void test_small_not_pooled(void)
 static void test_reuse_same_size(void)
 {
     oih_buffer_pool_stats_t st;
-    void *p[9];
+    void *p[25];
     void *d;
     int i;
 
     begin();
-    for (i = 0; i < 9; i++) {
+    for (i = 0; i < 25; i++) {
         p[i] = oih_pal_alloc_buffer(20000);
         REQUIRE(p[i] != NULL);
     }
     for (i = 0; i < 20000; i++) {
         ((uint8_t *)p[0])[i] = (uint8_t)i;
     }
-    for (i = 0; i < 9; i++) {
+    for (i = 0; i < 25; i++) {
         oih_pal_free_buffer(p[i], 20000);
     }
     st = stats();
-    CHECK(st.misses == 9);
-    CHECK(st.recycled == 8);
+    CHECK(st.misses == 25);
+    CHECK(st.recycled == 24);
     CHECK(st.released == 1);
     CHECK(st.hits == 0);
-    CHECK(oih_pal_pooled_buffer(20000) == 160000u);
-    CHECK(st.bytes == 160000u);
+    CHECK(oih_pal_pooled_buffer(20000) == 480000u);
+    CHECK(st.bytes == 480000u);
 
     d = oih_pal_alloc_buffer(20000);
     REQUIRE(d != NULL);
@@ -68,8 +68,8 @@ static void test_reuse_same_size(void)
     CHECK(((uint8_t *)d)[0] == 0x3c && ((uint8_t *)d)[19999] == 0x3c);
     st = stats();
     CHECK(st.hits == 1);
-    CHECK(st.misses == 9);
-    CHECK(oih_pal_pooled_buffer(20000) == 140000u);
+    CHECK(st.misses == 25);
+    CHECK(oih_pal_pooled_buffer(20000) == 460000u);
     oih_pal_free_buffer(d, 20000);
 }
 

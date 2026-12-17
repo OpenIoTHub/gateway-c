@@ -417,6 +417,11 @@ int app_gateway_start(void)
                  (unsigned)cfg.mux.accept_backlog);
     }
     cfg.mux.thread_stack = CONFIG_OIH_YAMUX_STACK;
+    /* 实测大流量时 yamux 读线程的栈只剩四百多字节（缺省 3584：日志的格式化输出在帧处理里）。
+     * 栈在 PSRAM 时多给一些不占片内内存。 */
+    if (oih_pal_thread_stack_external() && cfg.mux.thread_stack < 5120) {
+        cfg.mux.thread_stack = 5120;
+    }
 #if CONFIG_OIH_P2P
     cfg.kcp.thread_stack = CONFIG_OIH_KCP_STACK;
     cfg.enable_p2p = true;

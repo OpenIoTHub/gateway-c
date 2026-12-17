@@ -293,6 +293,14 @@ static esp_err_t status_get(httpd_req_t *req)
     cJSON_AddNumberToObject(o, "alive", alive);
     cJSON_AddNumberToObject(o, "peak", peak);
     cJSON_AddNumberToObject(o, "create_failed", failed);
+    {
+        /* 线程池：栈在 PSRAM 时，线程跑完不删任务，留给下一个同样栈大小的线程 */
+        uint32_t idle = 0, reused = 0, created = 0;
+        oih_esp_thread_pool_stats(&idle, &reused, &created);
+        cJSON_AddNumberToObject(o, "pool_idle", idle);
+        cJSON_AddNumberToObject(o, "pool_reused", reused);
+        cJSON_AddNumberToObject(o, "tasks_created", created);
+    }
     /* 双核芯片上线程不绑核：开始和结束时所在的核各记一次，两个数都在涨说明两个核都在用 */
     arr = cJSON_AddArrayToObject(o, "core_samples");
     n = oih_esp_core_samples(cores, OIH_ESP_MAX_CORES);
