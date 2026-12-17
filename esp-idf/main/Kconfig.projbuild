@@ -141,6 +141,15 @@ menu "OpenIoTHub gateway firmware"
             调用 GenerateJwtQRCodePair（与 gateway-go 的 AutoLoginAndDisplayQRCode 相同）。
             不会在开机时自动申请。取得的 token 写入配置列表并登录，原来正在登录的配置退出但仍保留。
 
+    config OIH_APP_ESPCAM
+        bool "Built-in ESPCAM camera service (ESP32 / ESP32-S2 / ESP32-S3)"
+        depends on (IDF_TARGET_ESP32 || IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3) && !OIH_APP_NET_OPENETH
+        default y
+        help
+            内置可开关、可配置 GPIO 引脚的 ESP32 摄像头服务（默认关闭，不占内存与端口）。
+            开启后在独立端口提供 /capture、/stream、/status、/control，并声明为 _iotdevice._tcp
+            （model=cloud.iothub.devices.espcam），供云亿连“智能”列表发现并打开对应小程序。
+
     config OIH_APP_RESET_GPIO
         int "Factory reset button GPIO (-1 = disabled)"
         range -1 63

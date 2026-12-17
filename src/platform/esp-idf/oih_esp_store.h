@@ -114,6 +114,11 @@ int oih_store_active_get(oih_store_t *s, char run_id[OIH_STORE_RUNID_CAP]);
 /* run_id 为空则清除标记。 */
 int oih_store_active_set(oih_store_t *s, const char *run_id);
 
+/* 通用扩展配置字符串（如内置服务配置 "svc_espcam"、"svc_nas"，key 不超过 15 字节）。
+ * get 返回 1 表示读到，0 表示不存在，<0 出错。value 为 NULL 或空串时删除键。 */
+int oih_store_get_str(oih_store_t *s, const char *key, char *buf, size_t cap);
+int oih_store_set_str(oih_store_t *s, const char *key, const char *value);
+
 /* 恢复出厂：清空全部键（UUID 会在下次读取时重新生成）。 */
 int oih_store_factory_reset(oih_store_t *s);
 

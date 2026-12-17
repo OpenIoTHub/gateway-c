@@ -1406,6 +1406,33 @@ int oih_gateway_register_service(oih_gateway_t *gw, const oih_service_entry_t *e
     return OIH_OK;
 }
 
+int oih_gateway_unregister_service(oih_gateway_t *gw, const char *instance, const char *service, const char *domain)
+{
+    int i, found = -1;
+
+    if (!gw || !instance || !service || !domain) {
+        return OIH_ERR;
+    }
+    oih_mutex_lock(gw->mx);
+    for (i = 0; i < gw->n_services; i++) {
+        oih_service_rec_t *r = &gw->services[i];
+        if (r->instance && strcmp(r->instance, instance) == 0 && r->service && strcmp(r->service, service) == 0 &&
+            r->domain && strcmp(r->domain, domain) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found >= 0) {
+        free_service_rec(&gw->services[found]);
+        if (found < gw->n_services - 1) {
+            gw->services[found] = gw->services[gw->n_services - 1];
+        }
+        gw->n_services--;
+    }
+    oih_mutex_unlock(gw->mx);
+    return found >= 0 ? OIH_OK : OIH_ERR;
+}
+
 /* ---------------- 停止与释放 ---------------- */
 
 int oih_gateway_stop(oih_gateway_t *gw, int wait_ms)

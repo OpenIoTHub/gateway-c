@@ -380,6 +380,40 @@ int oih_store_active_set(oih_store_t *s, const char *run_id)
     return commit(s);
 }
 
+int oih_store_get_str(oih_store_t *s, const char *key, char *buf, size_t cap)
+{
+    int rc;
+
+    if (!s || !key || key[0] == '\0' || strlen(key) > 15 || !buf || cap == 0) {
+        return OIH_STORE_ERR_INVALID;
+    }
+    buf[0] = '\0';
+    rc = s->ops->get_str(s->ctx, key, buf, cap);
+    if (rc == OIH_KV_NOT_FOUND || buf[0] == '\0') {
+        buf[0] = '\0';
+        return 0;
+    }
+    return rc == OIH_KV_OK ? 1 : OIH_STORE_ERR_IO;
+}
+
+int oih_store_set_str(oih_store_t *s, const char *key, const char *value)
+{
+    int rc;
+
+    if (!s || !key || key[0] == '\0' || strlen(key) > 15) {
+        return OIH_STORE_ERR_INVALID;
+    }
+    if (!value || value[0] == '\0') {
+        rc = s->ops->erase(s->ctx, key);
+    } else {
+        rc = s->ops->set_str(s->ctx, key, value);
+    }
+    if (rc != OIH_KV_OK) {
+        return OIH_STORE_ERR_IO;
+    }
+    return commit(s);
+}
+
 int oih_store_factory_reset(oih_store_t *s)
 {
     if (s->ops->erase_all(s->ctx) != OIH_KV_OK) {

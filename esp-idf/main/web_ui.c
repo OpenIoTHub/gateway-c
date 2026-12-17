@@ -35,6 +35,7 @@
 #include "net.h"
 #include "prov_boot.h"
 #include "prov_env.h"
+#include "svc_espcam.h"
 #include "oih/oih_net.h"
 #include "oih/oih_pal.h"
 #include "oih/oih_util.h"
@@ -848,6 +849,74 @@ static esp_err_t access_log_get(httpd_req_t *req)
     return rc;
 }
 
+/* ---------------- /api/services（内置可扩展服务） ---------------- */
+
+static esp_err_t send_cjson(httpd_req_t *req, const char *status, cJSON *obj)
+{
+    char *text;
+    esp_err_t rc;
+
+    if (!obj) {
+        return httpd_resp_send_500(req);
+    }
+    text = cJSON_PrintUnformatted(obj);
+    cJSON_Delete(obj);
+    if (!text) {
+        return httpd_resp_send_500(req);
+    }
+    if (status) {
+        httpd_resp_set_status(req, status);
+    }
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    rc = httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
+    free(text);
+    return rc;
+}
+
+static esp_err_t services_get(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = root ? cJSON_AddArrayToObject(root, "services") : NULL;
+    cJSON *cam;
+
+    if (!root || !arr) {
+        cJSON_Delete(root);
+        return httpd_resp_send_500(req);
+    }
+    cam = svc_espcam_status_cjson(true);
+    if (cam) {
+        cJSON_AddItemToArray(arr, cam);
+    }
+    return send_cjson(req, "200 OK", root);
+}
+
+static esp_err_t service_espcam_get(httpd_req_t *req)
+{
+    return send_cjson(req, "200 OK", svc_espcam_status_cjson(true));
+}
+
+static esp_err_t service_espcam_post(httpd_req_t *req)
+{
+    char body[1024];
+    char err[160];
+    cJSON *resp;
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (read_body(req, body, sizeof(body)) < 0) {
+        return ESP_OK;
+    }
+    err[0] = '\0';
+    if (svc_espcam_configure_json(body, err, sizeof(err)) != 0) {
+        return send_text(req, svc_espcam_supported() ? "400 Bad Request" : "501 Not Implemented",
+                         err[0] ? err : "配置无效");
+    }
+    resp = svc_espcam_status_cjson(false);
+    return send_cjson(req, "200 OK", resp);
+}
+
 /* ---------------- 启动 ---------------- */
 
 esp_err_t web_ui_start(int port)
@@ -857,6 +926,9 @@ esp_err_t web_ui_start(int port)
         { .uri = "/DisplayQrHandler", .method = HTTP_GET, .handler = qr_get },
         { .uri = "/status", .method = HTTP_GET, .handler = status_get },
         { .uri = "/api/access-log", .method = HTTP_GET, .handler = access_log_get },
+        { .uri = "/api/services", .method = HTTP_GET, .handler = services_get },
+        { .uri = "/api/services/espcam", .method = HTTP_GET, .handler = service_espcam_get },
+        { .uri = "/api/services/espcam", .method = HTTP_POST, .handler = service_espcam_post },
         { .uri = "/token", .method = HTTP_POST, .handler = token_post },
         { .uri = "/token_delete", .method = HTTP_POST, .handler = token_delete_post },
         { .uri = "/config_use", .method = HTTP_POST, .handler = config_use_post },
@@ -890,7 +962,7 @@ esp_err_t web_ui_start(int port)
     if (oih_pal_thread_stack_external()) {
         cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     }
-    cfg.max_uri_handlers = 20; /* /api/firmware、/ota/progress 与 /ota/fetch 算在内 */
+    cfg.max_uri_handlers = 26; /* 含服务配置、固件检查与 OTA 路由 */
     err = httpd_start(&srv, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "内置网页启动失败：%s", esp_err_to_name(err));

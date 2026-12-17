@@ -23,6 +23,8 @@ idf_component_register(
         "qemu_diag.c"
         "fw_index.c"
         "fw_update.c"
+        "svc_espcam_cfg.c"
+        "svc_espcam.c"
     INCLUDE_DIRS "."
     EMBED_TXTFILES "web_i18n.js" "page_index.html" "page_ota.html" "page_portal.html"
     PRIV_REQUIRES
@@ -35,6 +37,11 @@ idf_component_register(
 # 只有打开外置 PSRAM 的芯片才有 esp_psram 组件。C3 / C6 没有，不能写进固定依赖。
 if(CONFIG_SPIRAM)
     idf_component_optional_requires(PRIVATE esp_psram)
+endif()
+
+# 内置 ESPCAM 服务（ESP32 / ESP32-S2 / ESP32-S3）。
+if(CONFIG_OIH_APP_ESPCAM)
+    idf_component_optional_requires(PRIVATE esp32-camera esp_driver_ledc)
 endif()
 
 # S3 在 esp_psram 里挂上四线/八线自动选择。--wrap 让 IDF 的调用进到 psram_auto_s3.c。

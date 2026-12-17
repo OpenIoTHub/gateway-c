@@ -2204,6 +2204,9 @@ static void test_login_verification_and_failures(void)
     CHECK(oih_gateway_register_service(gw, &svc) == OIH_OK);
     CHECK(gw->n_services == 1);
     CHECK(gw->services[0].n_ipv4 == 1 && strcmp(gw->services[0].ipv4[0], "10.0.0.2") == 0);
+    CHECK(oih_gateway_unregister_service(gw, "missing", "_http._tcp", "local") == OIH_ERR);
+    CHECK(oih_gateway_unregister_service(gw, "web", "_http._tcp", "local") == OIH_OK);
+    CHECK(gw->n_services == 0);
 
     REQUIRE(oih_gateway_add_server(gw, bh_token, NULL) == OIH_OK);
     accepted = oih_sock_tcp_accept(bh_listener, 5000, NULL);

@@ -47,6 +47,10 @@ target_include_directories(test_fwd_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..
 oih_add_test(test_net_recover ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/net_recover.c)
 target_include_directories(test_net_recover PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
+# ESP32 内置 ESPCAM 服务配置、开发板预设与校验：纯 C99，不依赖 ESP-IDF
+oih_add_test(test_espcam_cfg ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_espcam_cfg.c)
+target_include_directories(test_espcam_cfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
 oih_add_test(test_bufpool)
 
 # ---- 可裁剪能力的测试 ----

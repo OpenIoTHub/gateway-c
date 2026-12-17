@@ -43,6 +43,7 @@
 #include "prov_ble.h"
 #include "prov_boot.h"
 #include "provisioning.h"
+#include "svc_espcam.h"
 #include "web_ui.h"
 
 static const char *TAG = "main";
@@ -227,6 +228,7 @@ void app_main(void)
         esp_restart();
     }
     web_ui_start(app_config_http_port());
+    svc_espcam_init();
     mdns_gen = app_gateway_generation();
     mdns_svc_refresh();
 

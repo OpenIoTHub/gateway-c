@@ -28,6 +28,12 @@ button.alt{background:#444}#wbox{display:none}
 button.ghost{background:#fff;color:#333;border:1px solid #bbb}
 .bar select{width:auto}
 small{color:#888}
+.chk{display:flex;align-items:center;gap:8px;margin:6px 0}
+.chk input{width:auto;margin:0}
+.pin-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:6px 0}
+.pin-grid label{font-size:.82em;color:#555;display:block}
+.pin-grid input{padding:5px 6px;font-size:.9em}
+details summary{cursor:pointer;font-size:.92em;margin:6px 0;color:#444}
 </style>
 </head>
 <body>
@@ -57,6 +63,22 @@ small{color:#888}
 <button id="btn-wifi" onclick="saveWifi()">Save Wi-Fi and restart</button>
 <button id="btn-forget" class="alt" onclick="forget()">Set up Wi-Fi again</button>
 <div id="nmsg"></div></div></div>
+<div class="card" id="svc-card"><b id="svc-title">Built-in services</b>
+<p id="svc-help"><small>Enable optional device services on this ESP32.</small></p>
+<div id="cam-box">
+<div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
+<b id="cam-title">ESPCAM (Built-in camera)</b><span id="cam-badge"></span></div>
+<div id="cam-unavail" style="display:none"><small id="cam-unavail-text"></small></div>
+<div id="cam-form" style="display:none">
+<label class="chk"><input type="checkbox" id="cam-en"><span id="cam-en-lbl">Enable ESPCAM service</span></label>
+<small id="cam-name-lbl">Device name</small><input id="cam-name">
+<small id="cam-port-lbl">HTTP port</small><input id="cam-port" type="number" min="1" max="65535">
+<small id="cam-preset-lbl">Board preset</small><select id="cam-preset" onchange="camPresetChanged()"></select>
+<small id="cam-xclk-lbl">XCLK frequency (Hz)</small><input id="cam-xclk" type="number" min="5000000" max="24000000" step="1000000">
+<details><summary id="cam-pins-toggle">GPIO pin mapping</summary><div class="pin-grid" id="cam-pins"></div></details>
+<button id="btn-cam-save" onclick="saveCam()">Save and apply</button>
+<div id="cam-msg"></div>
+</div></div></div>
 <div class="card" id="info">Loading…</div>
 <div id="fw-mask" hidden>
 <div class="fw-panel">
@@ -107,6 +129,18 @@ function apply() {
   setText("btn-forget", "wifiForget");
   setText("ota-link", "otaLink");
   setText("btn-reboot", "reboot");
+  setText("svc-title", "svcTitle");
+  setText("svc-help", "svcHelp");
+  setText("cam-title", "camTitle");
+  setText("cam-unavail-text", "camUnsupported");
+  setText("cam-en-lbl", "camEnable");
+  setText("cam-name-lbl", "camName");
+  setText("cam-port-lbl", "camPort");
+  setText("cam-preset-lbl", "camPreset");
+  setText("cam-xclk-lbl", "camXclk");
+  setText("cam-pins-toggle", "camPinsToggle");
+  setText("btn-cam-save", "camSave");
+  renderCamMeta();
   renderFw();
   if (tk) tk.placeholder = L("tokPh");
   if (manual) manual.placeholder = L("wifiManual");
@@ -222,6 +256,136 @@ function forget() {
 function reboot() {
   if (!confirm(L("confirmReboot"))) return;
   post("/reboot", "1").then(function (x) { show("nmsg", x.t); });
+}
+var camPinsList = ["pwdn","reset","xclk","siod","sioc","d7","d6","d5","d4","d3","d2","d1","d0","vsync","href","pclk","led"];
+var camState = null;
+var camPresets = [];
+var camFormBound = false;
+function buildCamPinGrid() {
+  var box = document.getElementById("cam-pins");
+  if (!box || box.children.length) return;
+  var h = "";
+  camPinsList.forEach(function (k) {
+    h += '<div><label for="cp-' + k + '">' + k.toUpperCase() + '</label>'
+      + '<input id="cp-' + k + '" type="number" min="-1" max="48" oninput="camPinEdited()"></div>';
+  });
+  box.innerHTML = h;
+}
+function fillCamPins(pins) {
+  buildCamPinGrid();
+  if (!pins) return;
+  camPinsList.forEach(function (k) {
+    var el = document.getElementById("cp-" + k);
+    if (el && pins[k] != null) el.value = pins[k];
+  });
+}
+function camPinEdited() {
+  var sel = document.getElementById("cam-preset");
+  if (sel) sel.value = "custom";
+}
+function camPresetChanged() {
+  var sel = document.getElementById("cam-preset");
+  if (!sel) return;
+  var id = sel.value;
+  for (var i = 0; i < camPresets.length; i++) {
+    if (camPresets[i].id === id) {
+      fillCamPins(camPresets[i].pins);
+      break;
+    }
+  }
+}
+function renderCamMeta() {
+  var badge = document.getElementById("cam-badge");
+  var unavail = document.getElementById("cam-unavail");
+  var form = document.getElementById("cam-form");
+  var sel = document.getElementById("cam-preset");
+  if (!camState || !badge) return;
+  if (!camState.supported) {
+    badge.className = "bad";
+    badge.textContent = L("camStopped");
+    if (unavail) unavail.style.display = "block";
+    if (form) form.style.display = "none";
+    return;
+  }
+  if (unavail) unavail.style.display = "none";
+  if (form) form.style.display = "block";
+  if (camState.running) {
+    badge.className = "ok";
+    badge.textContent = L("camRunning") + (camState.sensor ? " (" + camState.sensor + " · :" + camState.port + ")" : " (:" + camState.port + ")");
+  } else {
+    badge.className = "bad";
+    badge.textContent = L("camStopped");
+  }
+  if (sel) {
+    var cur = sel.value || (camState.config && camState.config.preset) || "custom";
+    var opt = "";
+    camPresets.forEach(function (p) {
+      opt += '<option value="' + esc(p.id) + '">' + esc(p.label) + '</option>';
+    });
+    opt += '<option value="custom">' + esc(L("camCustom")) + '</option>';
+    sel.innerHTML = opt;
+    sel.value = cur;
+  }
+  if (camState.error) {
+    var msg = document.getElementById("cam-msg");
+    if (msg) msg.textContent = OIH_WEB.tr(camState.error);
+  }
+}
+function loadServices() {
+  fetch("/api/services/espcam", { cache: "no-store" }).then(function (r) {
+    if (!r.ok) throw new Error("svc");
+    return r.json();
+  }).then(function (s) {
+    camState = s;
+    if (Array.isArray(s.presets)) camPresets = s.presets;
+    renderCamMeta();
+    if (s.supported && s.config && !camFormBound) {
+      camFormBound = true;
+      document.getElementById("cam-en").checked = !!s.config.enabled;
+      document.getElementById("cam-name").value = s.config.name || "";
+      document.getElementById("cam-port").value = s.config.port || 8081;
+      document.getElementById("cam-xclk").value = s.config.xclk_hz || 20000000;
+      document.getElementById("cam-preset").value = s.config.preset || "custom";
+      fillCamPins(s.config.pins);
+    }
+  }).catch(function () {});
+}
+function saveCam() {
+  var pins = {};
+  camPinsList.forEach(function (k) {
+    var el = document.getElementById("cp-" + k);
+    pins[k] = el ? parseInt(el.value, 10) : -1;
+  });
+  var body = JSON.stringify({
+    enabled: document.getElementById("cam-en").checked,
+    name: document.getElementById("cam-name").value.trim(),
+    port: parseInt(document.getElementById("cam-port").value, 10),
+    preset: document.getElementById("cam-preset").value,
+    xclk_hz: parseInt(document.getElementById("cam-xclk").value, 10),
+    pins: pins
+  });
+  var msg = document.getElementById("cam-msg");
+  if (msg) msg.textContent = L("saving");
+  fetch("/api/services/espcam", { method: "POST", headers: { "Content-Type": "application/json" }, body: body })
+    .then(function (r) {
+      return r.text().then(function (t) { return { ok: r.ok, t: t }; });
+    }).then(function (x) {
+      if (!x.ok) {
+        if (msg) msg.textContent = OIH_WEB.tr(x.t);
+        return;
+      }
+      var st = null;
+      try { st = JSON.parse(x.t); } catch (e) {}
+      if (st) {
+        camState = st;
+        renderCamMeta();
+        if (msg) msg.textContent = st.error ? OIH_WEB.tr(st.error) : L("camSaved");
+      } else if (msg) {
+        msg.textContent = L("camSaved");
+      }
+    }).catch(function () {
+      if (msg) msg.textContent = L("scanFail");
+    });
 }
 var fwInfo = null;
 var fwBusy = false;
@@ -564,6 +728,7 @@ function fwUpdate() {
 OIH_WEB.bind(document.getElementById("lang"), function () { sig = null; apply(); load(); });
 apply();
 load();
+loadServices();
 checkFw();
 fwResume();
 window.addEventListener("pageshow", function () { fwResume(); });

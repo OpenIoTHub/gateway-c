@@ -32,6 +32,11 @@ int app_config_active_get(char run_id[OIH_STORE_RUNID_CAP]);
 /* 空串清除标记。 */
 int app_config_active_set(const char *run_id);
 
+/* 扩展服务等通用字符串配置（key 不超过 15 字节，例如 "svc_espcam"）。
+ * get 返回 1 有 / 0 无 / <0 出错；value 为 NULL 或空串时删除。 */
+int app_config_get_str(const char *key, char *buf, size_t cap);
+int app_config_set_str(const char *key, const char *value);
+
 /* 恢复出厂：清空全部配置。调用者随后应重启。 */
 int app_config_factory_reset(void);
 

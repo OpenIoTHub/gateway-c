@@ -114,6 +114,24 @@ int app_config_active_set(const char *run_id)
     return rc;
 }
 
+int app_config_get_str(const char *key, char *buf, size_t cap)
+{
+    int rc;
+    oih_mutex_lock(s_mx);
+    rc = oih_store_get_str(&s_store, key, buf, cap);
+    oih_mutex_unlock(s_mx);
+    return rc;
+}
+
+int app_config_set_str(const char *key, const char *value)
+{
+    int rc;
+    oih_mutex_lock(s_mx);
+    rc = oih_store_set_str(&s_store, key, value);
+    oih_mutex_unlock(s_mx);
+    return rc;
+}
+
 int app_config_factory_reset(void)
 {
     int rc;

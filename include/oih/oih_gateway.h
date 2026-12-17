@@ -186,6 +186,8 @@ const char *oih_gateway_capability_id(int index);
 
 /* 注册一个本机服务（内容会被复制）。0 成功。 */
 int oih_gateway_register_service(oih_gateway_t *gw, const oih_service_entry_t *entry);
+/* 注销一个本机服务（按 instance + service + domain 匹配）。0 成功，OIH_ERR 表示不存在。 */
+int oih_gateway_unregister_service(oih_gateway_t *gw, const char *instance, const char *service, const char *domain);
 
 /* 开启 IPv6 直连监听（PROTOCOL §9，实现在 oih_ipv6.c）：监听随机 TCP6 端口，访问端连入并发来
  * 任意一条消息后，网关在该连接上作为 yamux Server。
