@@ -41,6 +41,17 @@ typedef struct {
     int n_ipv6;
 } oih_service_rec_t;
 
+/* 入站 IPv6 直连尚未发来首条消息的连接数上限（oih_ipv6.c） */
+#ifndef OIH_IPV6_MAX_PENDING
+#define OIH_IPV6_MAX_PENDING 16
+#endif
+
+/* 已登记的 yamux 会话条目（受 gw->mx 保护） */
+typedef struct {
+    oih_yamux_t *sess;
+    oih_server_t *srv; /* 归属的服务器会话；无 token 绑定的直连会话为 NULL */
+} oih_session_rec_t;
+
 struct oih_gateway {
     oih_gateway_config_t cfg;
     char *version;
@@ -60,17 +71,20 @@ struct oih_gateway {
     uint32_t net_kick;
     int n_threads; /* 存活的服务器线程与处理线程数 */
 
-    /* 存活的 yamux 会话注册表：停止时逐个 shutdown */
-    oih_yamux_t **sessions;
+    /* 存活的 yamux 会话注册表：停止、重连或删除服务器时逐个 shutdown */
+    oih_session_rec_t *sessions;
     int n_sessions;
     int cap_sessions;
 
     oih_service_rec_t *services;
     int n_services;
 
-    /* IPv6 直连监听（oih_ipv6.c）：未开启时恒为 0。受 mx 保护 */
+    /* IPv6 直连监听（oih_ipv6.c）与回连（oih_services.c）：均受 mx 保护 */
     int ipv6_listen_port;
     int ipv6_pending; /* 尚未发来首条消息的入站连接数 */
+    oih_stream_t *ipv6_pending_ios[OIH_IPV6_MAX_PENDING]; /* 尚在等首条消息的入站连接 */
+    bool ipv6_back_live;       /* 正在回连或已建立一条 IPv6 回连会话 */
+    oih_stream_t *ipv6_back_io; /* 回连握手期间的底层流，停止/重连时立刻打断 */
     /* GetIPv6Addr 对外报告的本机地址；空串表示自动探测（oih_gateway_set_public_ipv6） */
     char public_ipv6[48];
 

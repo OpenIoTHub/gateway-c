@@ -1192,6 +1192,24 @@ static void test_ipv6_back_connect(oih_yamux_t *relay)
                OIH_MT_JSON_RESPONSE, &resp));
     CHECK(oih_msg_int(&resp, "Code", -1) == 0);
     oih_msg_free(&resp);
+
+    /* IPv4 地址不得触发回连（GetIPv6Addr 只拨 IPv6） */
+    {
+        uint16_t v4port = 0;
+        oih_sock_t *l4 = test_listen(&v4port), *unexpected;
+        snprintf(config, sizeof(config), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"127.0.0.1\",\"Ipv6AddrPort\":%u}",
+                 (unsigned)v4port);
+        CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("GetIPv6Addr", config), OIH_MT_JSON_RESPONSE, &resp));
+        CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+        oih_msg_free(&resp);
+        unexpected = oih_sock_tcp_accept(l4, 300, NULL);
+        CHECK(unexpected == NULL);
+        if (unexpected) {
+            oih_sock_close(unexpected);
+        }
+        oih_sock_shutdown(l4);
+        oih_sock_close(l4);
+    }
 }
 
 /* 上一条还活着时不再拨第二条；它结束后（对端关掉，或保活判死）下一次才再连 */
@@ -1348,6 +1366,101 @@ static void test_ipv6_listen(oih_gateway_t *gw, oih_yamux_t *relay)
     }
 }
 
+/* 独立网关上的 IPv6 回收路径：
+ *   1. 入站直连尚未发首条消息时调用 oih_gateway_stop，必须立刻打断（不空等 10 秒超时）；
+ *   2. 活跃的 IPv6 回连在 oih_gateway_reconnect 时立刻关闭，且名额释出后下一次 GetIPv6Addr 可重新回连。 */
+static void test_ipv6_reclamation(void)
+{
+    oih_gateway_t *gw;
+    oih_yamux_t *mux;
+    oih_addr_t lo6, bound;
+    oih_sock_t *l, *c1, *c2 = NULL;
+    oih_stream_t *idle_in = NULL, *s1, *s2;
+    oih_msg_t resp, m;
+    char config[128], err[128];
+    uint8_t b;
+    uint64_t t0;
+    int port, i;
+
+    REQUIRE(oih_addr_parse("::1", 0, &lo6) == OIH_OK);
+    l = oih_sock_tcp_listen(&lo6, 0, 4);
+    if (!l) {
+        fprintf(stderr, "        (no IPv6 loopback on this host, skipped)\n");
+        return;
+    }
+    REQUIRE(oih_sock_local_addr(l, &bound) == OIH_OK);
+
+    gw = start_trimmed_gateway("", &mux);
+    port = oih_gateway_start_ipv6_listener(gw);
+    REQUIRE(port > 0);
+
+    /* 1. 建一条活跃 IPv6 回连，然后触发网络切换重连：旧 IPv6 回连立即关闭，新登录之后允许再次回连 */
+    snprintf(config, sizeof(config), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"::1\",\"Ipv6AddrPort\":%u}",
+             (unsigned)bound.port);
+    CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("GetIPv6Addr", config), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+    c1 = oih_sock_tcp_accept(l, 5000, NULL);
+    REQUIRE(c1 != NULL);
+    s1 = oih_stream_from_sock(c1, 0);
+    REQUIRE(s1 != NULL);
+    REQUIRE(oih_msg_read(s1, &m, 5000) == OIH_OK);
+    CHECK(oih_msg_is(&m, OIH_MT_JSON_RESPONSE));
+    oih_msg_free(&m);
+
+    /* 同时挂一条不发首条消息的入站 IPv6 直连，确认 reconnect 立刻打断它 */
+    idle_in = oih_stream_tcp_dial("::1", port, 5000, err, sizeof(err));
+    REQUIRE(idle_in != NULL);
+    oih_pal_sleep_ms(100);
+
+    oih_gateway_reconnect(gw);
+    /* 会话关闭前会先发 12 字节 yamux GOAWAY 帧，读完后即 EOF */
+    {
+        uint8_t drain[32];
+        int r = 1;
+        for (i = 0; i < 8 && r > 0; i++) {
+            r = s1->read(s1, drain, sizeof(drain), 3000);
+        }
+        CHECK(r <= 0);
+    }
+    oih_stream_destroy(s1);
+    CHECK(idle_in->read(idle_in, &b, 1, 3000) <= 0);
+    oih_stream_destroy(idle_in);
+
+    oih_yamux_destroy(mux);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+
+    /* 旧回连名额已经释放：再次 GetIPv6Addr 立即拨出新连接 */
+    for (i = 0; i < 20 && !c2; i++) {
+        CHECK(call(mux, OIH_MT_NEW_SERVICE, service_body("GetIPv6Addr", config), OIH_MT_JSON_RESPONSE, &resp));
+        CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+        oih_msg_free(&resp);
+        c2 = oih_sock_tcp_accept(l, 300, NULL);
+    }
+    REQUIRE(c2 != NULL);
+    s2 = oih_stream_from_sock(c2, 0);
+    REQUIRE(s2 != NULL);
+    REQUIRE(oih_msg_read(s2, &m, 5000) == OIH_OK);
+    CHECK(oih_msg_is(&m, OIH_MT_JSON_RESPONSE));
+    oih_msg_free(&m);
+
+    /* 2. 再挂一条不发首条消息的入站 IPv6 直连，oih_gateway_stop 应在远短于 10s 内完成全部回收 */
+    idle_in = oih_stream_tcp_dial("::1", port, 5000, err, sizeof(err));
+    REQUIRE(idle_in != NULL);
+    oih_pal_sleep_ms(100);
+    t0 = oih_pal_now_ms();
+    CHECK(oih_gateway_stop(gw, 5000) == 0);
+    CHECK(oih_pal_now_ms() - t0 < 3000);
+
+    oih_stream_destroy(idle_in);
+    oih_stream_destroy(s2);
+    oih_yamux_destroy(mux);
+    oih_gateway_free(gw);
+    oih_sock_shutdown(l);
+    oih_sock_close(l);
+}
+
 static void test_delete_jwt(oih_gateway_t *gw, oih_yamux_t *mux, oih_yamux_t *relay)
 {
     oih_msg_t resp;
@@ -1363,11 +1476,12 @@ static void test_delete_jwt(oih_gateway_t *gw, oih_yamux_t *mux, oih_yamux_t *re
     CHECK(strcmp(g_deleted_run_id, g_run_id) == 0);
     oih_mutex_unlock(g_cb_mx);
 
-    /* 随后该服务器会话被停止：主会话关闭，且不再重连 */
-    for (i = 0; i < 100 && !oih_yamux_is_closed(mux); i++) {
+    /* 随后该服务器会话被停止：主会话与归属该服务器的工作连接都关闭，且不再重连 */
+    for (i = 0; i < 100 && (!oih_yamux_is_closed(mux) || !oih_yamux_is_closed(relay)); i++) {
         oih_pal_sleep_ms(20);
     }
     CHECK(oih_yamux_is_closed(mux));
+    CHECK(oih_yamux_is_closed(relay));
     CHECK(!oih_gateway_logged(gw));
     CHECK(!oih_gateway_is_online(gw, g_run_id));
     {
@@ -2126,6 +2240,8 @@ int main(void)
 
     fprintf(stderr, "[ RUN ] disabled_capabilities\n");
     test_disabled_capabilities(all_caps);
+    fprintf(stderr, "[ RUN ] ipv6_reclamation\n");
+    test_ipv6_reclamation();
     fprintf(stderr, "[ RUN ] access_log\n");
     test_access_log();
     fprintf(stderr, "[ RUN ] mem_gate\n");

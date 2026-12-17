@@ -239,6 +239,9 @@ static void dns_task(void *arg)
     addr.sin_port = htons(53);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     if (sock < 0 || bind(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        if (sock >= 0) {
+            closesocket(sock);
+        }
         ESP_LOGE(TAG, "DNS 劫持端口绑定失败");
         vTaskDelete(NULL);
         return;

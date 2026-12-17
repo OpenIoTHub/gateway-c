@@ -622,6 +622,41 @@ static void test_live(void)
     oih_mdns_responder_stop(r); /* 发 goodbye、回收线程 */
 }
 
+/* IPv4 组播入组与退组（网络切换时响应器会调用 leave_group_on 释放组播成员项） */
+static void test_multicast_join_leave(void)
+{
+    oih_netif_addr_t ifs[32];
+    oih_addr_t group, v6;
+    oih_sock_t *s;
+    int n_ifs, i;
+    bool tested = false;
+
+    REQUIRE(oih_addr_parse("224.0.0.251", 5353, &group) == OIH_OK);
+    REQUIRE(oih_addr_parse("ff02::fb", 5353, &v6) == OIH_OK);
+    s = oih_sock_udp_open(OIH_AF_INET, NULL, OIH_UDP_REUSEADDR);
+    REQUIRE(s != NULL);
+
+    /* 非 IPv4 参数应直接返回错误 */
+    CHECK(oih_sock_udp_leave_group_on(s, &v6, &group) == OIH_ERR);
+    CHECK(oih_sock_udp_leave_group_on(s, &group, &v6) == OIH_ERR);
+
+    n_ifs = oih_pal_netif_addrs(ifs, 32);
+    for (i = 0; i < n_ifs; i++) {
+        if (ifs[i].addr.family != OIH_AF_INET) {
+            continue;
+        }
+        if (oih_sock_udp_join_group_on(s, &group, &ifs[i].addr) == OIH_OK) {
+            CHECK(oih_sock_udp_leave_group_on(s, &group, &ifs[i].addr) == OIH_OK);
+            tested = true;
+            break;
+        }
+    }
+    if (!tested) {
+        fprintf(stderr, "        (no IPv4 multicast interface usable, join/leave check skipped)\n");
+    }
+    oih_sock_close(s);
+}
+
 int main(void)
 {
     test_init();
@@ -630,6 +665,7 @@ int main(void)
     RUN(test_known_answer);
     RUN(test_invalid_service);
     RUN(test_malformed);
+    RUN(test_multicast_join_leave);
     RUN(test_live);
     TEST_MAIN_END();
 }

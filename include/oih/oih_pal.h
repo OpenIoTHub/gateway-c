@@ -395,8 +395,9 @@ typedef struct {
 int oih_pal_netif_addrs(oih_netif_addr_t *out, int max);
 /* 第一个非回环接口的硬件地址。OIH_OK 成功，取不到返回 OIH_ERR。 */
 int oih_pal_mac_address(uint8_t mac[6]);
-/* IPv4：在地址为 ifaddr 的接口上加入组播组（oih_sock_udp_join_group 只加入默认接口）。 */
+/* IPv4：在地址为 ifaddr 的接口上加入 / 退出组播组（oih_sock_udp_join_group 只加入默认接口）。 */
 int oih_sock_udp_join_group_on(oih_sock_t *s, const oih_addr_t *group, const oih_addr_t *ifaddr);
+int oih_sock_udp_leave_group_on(oih_sock_t *s, const oih_addr_t *group, const oih_addr_t *ifaddr);
 /* IPv4：选择此后发送组播报文的出口接口（按接口地址）。 */
 int oih_sock_udp_set_multicast_if(oih_sock_t *s, const oih_addr_t *ifaddr);
 

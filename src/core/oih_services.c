@@ -682,7 +682,8 @@ static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char
     bind_addr.family = group.family;
     bind_addr.port = (uint16_t)port;
     oih_pal_socket_purpose("组播接收");
-    sock = oih_sock_udp_open(group.family, &bind_addr, OIH_UDP_REUSEADDR);
+    sock = oih_sock_udp_open(group.family, &bind_addr,
+                             OIH_UDP_REUSEADDR | (group.family == OIH_AF_INET6 ? OIH_UDP_V6ONLY : 0));
     if (!sock) {
         OIH_LOGW(TAG, "ListenMulticastUDP: 绑定端口 %d 失败", port);
         *why = "bind failed";
@@ -800,107 +801,114 @@ typedef struct {
     oih_addr_t addr;
 } ipv6_task_t;
 
-/* 和到服务器的那条 IPv4 会话一样：同一时间只留一条。
+/* 和到服务器的那条 IPv4 会话一样：每个网关同一时间只留一条 IPv6 回连。
  * 死活靠这条会话自己的保活（yamux Ping、TCP keepalive）和空闲回收，
  * 会话结束之后下一次 GetIPv6Addr 才再拨。不在新连接接通时拆掉还活着的那条。 */
-static oih_mutex_t *s_ipv6_back_mx;
-static int s_ipv6_back_live;
-
-static oih_mutex_t *ipv6_back_mx(void)
+static bool ipv6_back_begin(oih_gateway_t *gw)
 {
-    oih_mutex_t *mx = __atomic_load_n(&s_ipv6_back_mx, __ATOMIC_ACQUIRE);
-    oih_mutex_t *cur = NULL;
+    bool ok = false;
 
-    if (mx) {
-        return mx;
+    oih_mutex_lock(gw->mx);
+    if (!gw->stopping && !gw->ipv6_back_live) {
+        gw->ipv6_back_live = true;
+        ok = true;
     }
-    mx = oih_mutex_new();
-    if (!mx) {
-        return NULL;
-    }
-    if (!__atomic_compare_exchange_n(&s_ipv6_back_mx, &cur, mx, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-        oih_mutex_free(mx);
-        return cur;
-    }
-    return mx;
+    oih_mutex_unlock(gw->mx);
+    return ok;
 }
 
-/* 占住回连名额。已经有一条还在（含正在拨号）则返回 0，调用者不再开套接字。 */
-static int ipv6_back_begin(void)
+static void ipv6_back_end(oih_gateway_t *gw)
 {
-    oih_mutex_t *mx = ipv6_back_mx();
-
-    if (!mx) {
-        return 1; /* 锁建不起来时照常拨，避免直连整个不可用 */
-    }
-    oih_mutex_lock(mx);
-    if (s_ipv6_back_live) {
-        oih_mutex_unlock(mx);
-        return 0;
-    }
-    s_ipv6_back_live = 1;
-    oih_mutex_unlock(mx);
-    return 1;
-}
-
-static void ipv6_back_end(void)
-{
-    oih_mutex_t *mx = ipv6_back_mx();
-
-    if (!mx) {
-        return;
-    }
-    oih_mutex_lock(mx);
-    s_ipv6_back_live = 0;
-    oih_mutex_unlock(mx);
+    oih_mutex_lock(gw->mx);
+    gw->ipv6_back_io = NULL;
+    gw->ipv6_back_live = false;
+    oih_mutex_unlock(gw->mx);
 }
 
 /* 主动连接访问端监听的地址：先发 models.JsonResponse{}，随后网关仍为 yamux Server */
 static void ipv6_connect_thread(void *p)
 {
     ipv6_task_t t = *(ipv6_task_t *)p;
+    oih_gateway_t *gw = t.gw;
     char err[128], text[80];
     oih_sock_t *sock;
     oih_stream_t *io;
     oih_yamux_t *sess;
+    uint32_t kick;
+    bool abort = false;
 
     free(p);
     oih_addr_str(&t.addr, text, sizeof(text));
-    if (!ipv6_back_begin()) {
-        OIH_LOGI(TAG, "IPv6 直连 %s 已有一条还活着，不再另开", text);
+    oih_mutex_lock(gw->mx);
+    kick = gw->net_kick;
+    abort = gw->stopping;
+    oih_mutex_unlock(gw->mx);
+    if (abort) {
+        ipv6_back_end(gw);
         return;
     }
     oih_pal_socket_purpose("IPv6 直连");
     sock = oih_sock_tcp_connect(&t.addr, 5000, err, sizeof(err));
     if (!sock) {
         OIH_LOGI(TAG, "IPv6 直连 %s 失败: %s", text, err);
-        ipv6_back_end();
+        ipv6_back_end(gw);
         return;
     }
     io = oih_stream_from_sock(sock, 0);
     if (!io) {
         oih_sock_close(sock);
-        ipv6_back_end();
+        ipv6_back_end(gw);
         return;
     }
-    io->write_timeout_ms = (int)t.gw->cfg.mux.conn_write_timeout_ms;
-    if (oih_msg_write_json_response(io, 0, "", "") != OIH_OK) {
+    io->write_timeout_ms = (int)gw->cfg.mux.conn_write_timeout_ms;
+
+    oih_mutex_lock(gw->mx);
+    abort = gw->stopping || gw->net_kick != kick;
+    if (!abort) {
+        gw->ipv6_back_io = io;
+    }
+    oih_mutex_unlock(gw->mx);
+    if (abort) {
         oih_stream_destroy(io);
-        ipv6_back_end();
+        ipv6_back_end(gw);
         return;
     }
-    sess = oih_yamux_create(io, &t.gw->cfg.mux);
+
+    if (oih_msg_write_json_response(io, 0, "", "") != OIH_OK) {
+        abort = true;
+    }
+    oih_mutex_lock(gw->mx);
+    gw->ipv6_back_io = NULL;
+    if (gw->stopping || gw->net_kick != kick) {
+        abort = true;
+    }
+    oih_mutex_unlock(gw->mx);
+    if (abort) {
+        oih_stream_destroy(io);
+        ipv6_back_end(gw);
+        return;
+    }
+
+    sess = oih_yamux_create(io, &gw->cfg.mux);
     if (!sess) {
         oih_stream_destroy(io);
-        ipv6_back_end();
+        ipv6_back_end(gw);
+        return;
+    }
+    oih_mutex_lock(gw->mx);
+    abort = gw->stopping || gw->net_kick != kick;
+    oih_mutex_unlock(gw->mx);
+    if (abort) {
+        oih_yamux_destroy(sess);
+        ipv6_back_end(gw);
         return;
     }
     OIH_LOGI(TAG, "IPv6 直连会话建立: %s", text);
     /* 与 Go 版一致：直连会话不绑定 token（其上不能再建工作连接 / P2P）。
      * depth 1：没有流时空闲回收，和到服务器的工作连接一样。保活失败也会结束这条会话。 */
-    oih_serve_session(t.gw, NULL, sess, 1, NULL);
+    oih_serve_session(gw, NULL, sess, 1, NULL);
     OIH_LOGI(TAG, "IPv6 直连会话结束: %s", text);
-    ipv6_back_end();
+    ipv6_back_end(gw);
 }
 
 /* 本机的公网 IPv6 地址（文本）；没有全球单播地址时返回 false。
@@ -918,7 +926,7 @@ static bool local_global_ipv6(char *out, size_t cap)
         return false;
     }
     oih_pal_socket_purpose("查询本机 IPv6");
-    s = oih_sock_udp_open(OIH_AF_INET6, NULL, 0);
+    s = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
     if (!s) {
         return false;
     }
@@ -936,6 +944,7 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
 {
     cJSON *cfg = cJSON_Parse(config);
     char ip[64], my_ip[64], result[160];
+    oih_addr_t addr;
     int port, my_port;
     ipv6_task_t *task;
 
@@ -963,14 +972,27 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
     snprintf(result, sizeof(result), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"%s\",\"Ipv6AddrPort\":%d}", my_ip, my_port);
     svc_reply(gw, io, "GetIPv6Addr", 0, "Success", result);
 
+    if (port <= 0 || port > 65535 || oih_addr_parse(ip, (uint16_t)port, &addr) != OIH_OK ||
+        addr.family != OIH_AF_INET6) {
+        return; /* 访问端没有可用的 IPv6 地址 */
+    }
+    /* 先占回连名额再起线程：已有回连存活时不再分配任务对象与 8 KiB 线程栈 */
+    if (!ipv6_back_begin(gw)) {
+        char text[80];
+        oih_addr_str(&addr, text, sizeof(text));
+        OIH_LOGI(TAG, "IPv6 直连 %s 已有一条还活着，不再另开", text);
+        return;
+    }
     task = (ipv6_task_t *)calloc(1, sizeof(*task));
     if (!task) {
+        ipv6_back_end(gw);
         return;
     }
     task->gw = gw;
-    if (port <= 0 || port > 65535 || oih_addr_parse(ip, (uint16_t)port, &task->addr) != OIH_OK ||
-        oih_gw_spawn(gw, ipv6_connect_thread, task, gw->cfg.handler_stack) != OIH_OK) {
-        free(task); /* 访问端没有可用的公网地址，或线程起不来 */
+    task->addr = addr;
+    if (oih_gw_spawn(gw, ipv6_connect_thread, task, gw->cfg.handler_stack) != OIH_OK) {
+        free(task);
+        ipv6_back_end(gw);
     }
 }
 

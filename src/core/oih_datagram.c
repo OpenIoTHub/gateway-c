@@ -24,8 +24,10 @@ static const char *TAG = "datagram";
 #define DG_ZONE_MAX 64
 #define DG_IF_MAX 16
 #define DG_IF_AGE_MS 30000u
-/* 访问端常常开了 datagram 就不再关流。套接字表很小的时候，两边都没有报文就自己关掉。 */
-#define DG_IDLE_MS 15000u
+/* 访问端常常开了 datagram 就不再关流。套接字表很小的时候，两边都没有报文就自己关掉；
+ * 套接字紧缺时再收紧空闲回收时间，尽早归还 IPv4/IPv6 UDP 套接字。 */
+#define DG_IDLE_MS        15000u
+#define DG_SCARCE_IDLE_MS 5000u
 
 typedef struct {
     uint8_t ip[16];
@@ -35,7 +37,7 @@ typedef struct {
 typedef struct {
     oih_stream_t *io;
     oih_sock_t *v4;
-    oih_sock_t *v6;
+    oih_sock_t *v6;     /* port==0 且 v4 已打开时延迟到首帧 IPv6 再开，受 mx + 原子发布保护 */
     oih_mutex_t *mx;
     dg_zone_t zones[DG_ZONE_MAX];
     int n_zones;
@@ -48,6 +50,9 @@ typedef struct {
     size_t cap;
     size_t max_payload;
     uint64_t active_ms;
+    uint64_t v6_retry_at; /* 延迟打开 IPv6 失败后的下次重试时刻（仅读线程访问） */
+    bool v6_lazy;         /* 允许按需打开 v6（仅 port==0 且已有 v4 时为 true） */
+    bool stopped;         /* 受 mx 保护：流已停止，不再延迟打开新套接字 */
 } dg_t;
 
 static bool ipv6_link_local(const uint8_t ip[16])
@@ -62,27 +67,68 @@ static void dg_touch(dg_t *d)
 
 static bool dg_idle(dg_t *d)
 {
-    uint64_t last, now;
+    uint64_t last, now, limit;
 
     if (oih_pal_socket_budget() <= 0) {
         return false;
     }
+    limit = oih_pal_socket_scarce() ? DG_SCARCE_IDLE_MS : DG_IDLE_MS;
     last = __atomic_load_n(&d->active_ms, __ATOMIC_RELAXED);
     now = oih_pal_now_ms();
-    return now > last && now - last >= DG_IDLE_MS;
+    return now > last && now - last >= limit;
 }
 
 static void dg_stop(dg_t *d)
 {
+    oih_sock_t *v6;
+
+    oih_mutex_lock(d->mx);
+    d->stopped = true;
+    v6 = d->v6;
+    oih_mutex_unlock(d->mx);
     if (d->v4) {
         oih_sock_shutdown(d->v4);
     }
-    if (d->v6) {
-        oih_sock_shutdown(d->v6);
+    if (v6) {
+        oih_sock_shutdown(v6);
     }
     if (d->io && d->io->close) {
         d->io->close(d->io);
     }
+}
+
+/* port==0 且 v4 已打开时，直到访问端真正发送 IPv6 帧才打开 IPv6 UDP 套接字，
+ * 避免仅发 IPv4 报文的 datagram 流白占一个 IPv6 套接字与 lwIP UDP PCB。仅由读线程调用。 */
+static oih_sock_t *dg_ensure_v6(dg_t *d)
+{
+    oih_sock_t *s = __atomic_load_n(&d->v6, __ATOMIC_ACQUIRE);
+    oih_addr_t b6;
+    uint64_t now;
+
+    if (s || !d->v6_lazy) {
+        return s;
+    }
+    now = oih_pal_now_ms();
+    if (now < d->v6_retry_at) {
+        return NULL;
+    }
+    memset(&b6, 0, sizeof(b6));
+    b6.family = OIH_AF_INET6;
+    oih_pal_socket_purpose("datagram");
+    s = oih_sock_udp_open(OIH_AF_INET6, &b6, OIH_UDP_V6ONLY);
+    if (!s) {
+        d->v6_retry_at = now + 5000u;
+        return NULL;
+    }
+    oih_mutex_lock(d->mx);
+    if (d->stopped) {
+        oih_mutex_unlock(d->mx);
+        oih_sock_close(s);
+        return NULL;
+    }
+    __atomic_store_n(&d->v6, s, __ATOMIC_RELEASE);
+    oih_mutex_unlock(d->mx);
+    return s;
 }
 
 /* 解析 Config。*port 是要绑定的本地端口（没给为 0）；port 不合规时 *bad_port 为 true（原因要写进 Msg） */
@@ -253,6 +299,7 @@ static void learn_zone(dg_t *d, const uint8_t ip[16], uint32_t scope)
 static void dg_send(dg_t *d, uint8_t family, const uint8_t *ip, uint16_t port, const uint8_t *payload, size_t plen)
 {
     oih_addr_t to;
+    oih_sock_t *v6;
 
     memset(&to, 0, sizeof(to));
     to.family = family;
@@ -265,11 +312,12 @@ static void dg_send(dg_t *d, uint8_t family, const uint8_t *ip, uint16_t port, c
         return;
     }
     memcpy(to.ip, ip, 16);
-    if (!d->v6) {
+    v6 = dg_ensure_v6(d);
+    if (!v6) {
         return;
     }
     if (!ipv6_link_local(ip)) {
-        oih_sock_sendto(d->v6, payload, plen, &to);
+        oih_sock_sendto(v6, payload, plen, &to);
         return;
     }
     {
@@ -280,7 +328,7 @@ static void dg_send(dg_t *d, uint8_t family, const uint8_t *ip, uint16_t port, c
         oih_mutex_unlock(d->mx);
         for (i = 0; i < n; i++) {
             to.scope_id = scopes[i];
-            oih_sock_sendto(d->v6, payload, plen, &to);
+            oih_sock_sendto(v6, payload, plen, &to);
         }
     }
 }
@@ -346,10 +394,12 @@ static void dg_recv_thread(void *arg)
     dg_t *d = (dg_t *)arg;
 
     for (;;) {
-        if (pump_sock(d, d->v4, d->v6 ? 20 : 50) < 0) {
+        oih_sock_t *v6 = __atomic_load_n(&d->v6, __ATOMIC_ACQUIRE);
+        if (pump_sock(d, d->v4, v6 ? 20 : 50) < 0) {
             break;
         }
-        if (pump_sock(d, d->v6, 20) < 0) {
+        v6 = __atomic_load_n(&d->v6, __ATOMIC_ACQUIRE);
+        if (pump_sock(d, v6, 20) < 0) {
             break;
         }
     }
@@ -482,15 +532,24 @@ bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config,
         dg_free(d);
         return dg_fail(gw, io, msg, true);
     }
-    /* IPV6_V6ONLY：不和 IPv4 的同一端口冲突；绑不上就是 IPv6 不可用 */
-    oih_pal_socket_purpose("datagram");
-    d->v6 = oih_sock_udp_open(OIH_AF_INET6, &b6, OIH_UDP_V6ONLY);
-    if (!d->v6 && port) {
-        OIH_LOGI(TAG, "IPv6 绑不上 UDP 端口 %u，这条流只用 IPv4", (unsigned)port);
+    /* 指定了端口或 IPv4 不可用时立即打开 IPv6（收发 unsolicited IPv6 报文需要绑在指定端口）；
+     * port==0 且 IPv4 已打开时，延迟到首帧 IPv6 再开，省去仅 IPv4 场景的 IPv6 套接字开销。 */
+    if (port || !d->v4) {
+        /* IPV6_V6ONLY：不和 IPv4 的同一端口冲突；绑不上就是 IPv6 不可用 */
+        oih_pal_socket_purpose("datagram");
+        d->v6 = oih_sock_udp_open(OIH_AF_INET6, &b6, OIH_UDP_V6ONLY);
+        if (!d->v6 && port) {
+            OIH_LOGI(TAG, "IPv6 绑不上 UDP 端口 %u，这条流只用 IPv4", (unsigned)port);
+        }
+    } else {
+        d->v6_lazy = true;
     }
     if (!d->v4 && !d->v6) {
         dg_free(d);
         return dg_fail(gw, io, "cannot open a UDP socket", false);
+    }
+    if (oih_pal_socket_budget() > 0 && io->write_timeout_ms <= 0) {
+        io->write_timeout_ms = (int)DG_IDLE_MS;
     }
     th = oih_thread_create(dg_recv_thread, d, gw->cfg.handler_stack);
     if (!th) {

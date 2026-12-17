@@ -355,10 +355,26 @@ static void probe_idle_sessions_locked(oih_gateway_t *gw)
 
     for (i = 0; i < gw->n_sessions; i++) {
         oih_server_t *srv;
-        for (srv = gw->servers; srv && srv->session != gw->sessions[i]; srv = srv->next) {
+        oih_yamux_t *sess = gw->sessions[i].sess;
+        for (srv = gw->servers; srv && srv->session != sess; srv = srv->next) {
         }
         if (!srv) {
-            oih_yamux_probe(gw->sessions[i], MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
+            oih_yamux_probe(sess, MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
+        }
+    }
+}
+
+/* 停止或网络切换时立即打断尚未升级成 yamux 的 IPv6 直连/回连套接字。调用者持 gw->mx。 */
+static void close_pending_ipv6_locked(oih_gateway_t *gw)
+{
+    int i;
+
+    if (gw->ipv6_back_io && gw->ipv6_back_io->close) {
+        gw->ipv6_back_io->close(gw->ipv6_back_io);
+    }
+    for (i = 0; i < OIH_IPV6_MAX_PENDING; i++) {
+        if (gw->ipv6_pending_ios[i] && gw->ipv6_pending_ios[i]->close) {
+            gw->ipv6_pending_ios[i]->close(gw->ipv6_pending_ios[i]);
         }
     }
 }
@@ -586,21 +602,23 @@ void oih_gateway_mem_stats(oih_gateway_t *gw, oih_mem_stats_t *out)
 /* ---------------- 会话注册表与接受循环 ---------------- */
 
 /* 登记会话；网关正在停止（或该服务器已被删除）时返回 false。 */
-static bool session_register(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_t *main_of)
+static bool session_register(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_t *srv, oih_server_t *main_of)
 {
     bool ok = false;
     oih_mutex_lock(gw->mx);
-    if (!gw->stopping && !(main_of && main_of->stop)) {
+    if (!gw->stopping && !(srv && srv->stop) && !(main_of && main_of->stop)) {
         if (gw->n_sessions == gw->cap_sessions) {
             int ncap = gw->cap_sessions ? gw->cap_sessions * 2 : 8;
-            oih_yamux_t **n = (oih_yamux_t **)realloc(gw->sessions, (size_t)ncap * sizeof(*n));
+            oih_session_rec_t *n = (oih_session_rec_t *)realloc(gw->sessions, (size_t)ncap * sizeof(*n));
             if (n) {
                 gw->sessions = n;
                 gw->cap_sessions = ncap;
             }
         }
         if (gw->n_sessions < gw->cap_sessions) {
-            gw->sessions[gw->n_sessions++] = sess;
+            gw->sessions[gw->n_sessions].sess = sess;
+            gw->sessions[gw->n_sessions].srv = srv ? srv : main_of;
+            gw->n_sessions++;
             if (main_of) {
                 main_of->session = sess;
                 main_of->online = true;
@@ -617,7 +635,7 @@ static void session_unregister(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_
     int i;
     oih_mutex_lock(gw->mx);
     for (i = 0; i < gw->n_sessions; i++) {
-        if (gw->sessions[i] == sess) {
+        if (gw->sessions[i].sess == sess) {
             gw->sessions[i] = gw->sessions[gw->n_sessions - 1];
             gw->n_sessions--;
             break;
@@ -631,29 +649,38 @@ static void session_unregister(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_
 }
 
 /* 工作连接只在访问端登录时由服务器现要（PROTOCOL §5.2），服务器不要求提前留着。
- * 访问端自己的保活大约 120s 开一条 Ping 流。超过这个间隔还一条流都没有，就自己关掉。 */
-#define WORK_CONN_IDLE_MS 180000
+ * 访问端自己的保活大约 120s 开一条 Ping 流。超过这个间隔还一条流都没有，就自己关掉。
+ * 套接字紧缺时（在用接近上限或有请求在等名额），无流的辅助会话更快回收。 */
+#define WORK_CONN_IDLE_MS        180000u
+#define WORK_CONN_SCARCE_IDLE_MS 15000u
 
 void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, int depth, oih_server_t *main_of)
 {
     uint64_t empty_since = 0;
 
-    if (session_register(gw, sess, main_of)) {
+    if (session_register(gw, sess, srv, main_of)) {
         for (;;) {
-            int wait = depth > 0 ? 5000 : -1;
+            int wait = depth > 0 ? (oih_pal_socket_budget() > 0 ? 2000 : 5000) : -1;
             oih_yamux_stream_t *st = oih_yamux_accept(sess, wait);
             oih_mem_resv_t resv;
             if (!st) {
                 if (oih_yamux_is_closed(sess)) {
                     break;
                 }
-                /* 登录用的主会话要一直留着。工作连接上空了就收回那条到服务器的 TCP。 */
+                /* 登录用的主会话要一直留着。工作连接、IPv6 直连、P2P 等辅助会话空了就收回底层套接字。 */
                 if (depth > 0 && oih_yamux_num_streams(sess) == 0) {
                     uint64_t now = oih_pal_now_ms();
+                    bool scarce = oih_pal_socket_budget() > 0 && oih_pal_socket_scarce();
+                    uint64_t idle_limit = scarce ? WORK_CONN_SCARCE_IDLE_MS : WORK_CONN_IDLE_MS;
                     if (empty_since == 0) {
                         empty_since = now;
                     }
-                    if (now - empty_since >= WORK_CONN_IDLE_MS) {
+                    if (scarce) {
+                        /* 套接字紧缺时主动探活：对端已静默断开的 IPv6/P2P/工作连接在 ~1 秒内回收，
+                         * 即使片内或外置内存仍充裕（未触发内存闸门等待）也能及时腾出名额。 */
+                        oih_yamux_probe(sess, MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
+                    }
+                    if (now - empty_since >= idle_limit) {
                         OIH_LOGI(TAG, "工作连接上没有流，关闭");
                         oih_yamux_shutdown(sess);
                         break;
@@ -664,6 +691,11 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
                 continue;
             }
             empty_since = 0;
+            if (oih_pal_socket_budget() > 0 && oih_pal_socket_scarce()) {
+                oih_mutex_lock(gw->mx);
+                probe_idle_sessions_locked(gw);
+                oih_mutex_unlock(gw->mx);
+            }
             /* 内存闸门：不够开工就在这里等。等的时候本会话后面的新流留在 accept 队列里，按先后顺序来 */
             if (!oih_gw_mem_admit(gw, st, &resv)) {
                 oih_stream_destroy(oih_yamux_stream_io(st)); /* 访问端读到 EOF */
@@ -912,8 +944,15 @@ int oih_gateway_del_server(oih_gateway_t *gw, const char *run_id)
     oih_mutex_lock(gw->mx);
     for (it = gw->servers; it; it = it->next) {
         if (!it->removed && strcmp(it->claims.run_id, run_id) == 0) {
+            int i;
             it->removed = true;
             it->stop = true;
+            /* 主会话之外，归属该服务器的工作连接、P2P 会话和子会话也一并关闭，不留到 180 秒空闲回收 */
+            for (i = 0; i < gw->n_sessions; i++) {
+                if (gw->sessions[i].srv == it) {
+                    oih_yamux_shutdown(gw->sessions[i].sess);
+                }
+            }
             if (it->session) {
                 oih_yamux_shutdown(it->session);
             }
@@ -942,8 +981,9 @@ void oih_gateway_reconnect(oih_gateway_t *gw)
     /* 持着网关锁调用 shutdown：登录线程要等这把锁才能把会话从链表里摘掉再销毁，
      * 所以这里看到的指针都还活着。shutdown 等发送线程的时候会放开会话自己的锁。 */
     for (i = 0; i < gw->n_sessions; i++) {
-        oih_yamux_shutdown(gw->sessions[i]);
+        oih_yamux_shutdown(gw->sessions[i].sess);
     }
+    close_pending_ipv6_locked(gw);
     oih_cond_broadcast(gw->cond);
     oih_mutex_unlock(gw->mx);
 }
@@ -1126,10 +1166,11 @@ int oih_gateway_stop(oih_gateway_t *gw, int wait_ms)
     for (it = gw->servers; it; it = it->next) {
         it->stop = true;
     }
-    /* 关闭所有存活的会话：其上的流随之失效，处理线程陆续退出 */
+    /* 关闭所有存活的会话与握手中的 IPv6 连接：其上的流随之失效，处理线程陆续退出 */
     for (i = 0; i < gw->n_sessions; i++) {
-        oih_yamux_shutdown(gw->sessions[i]);
+        oih_yamux_shutdown(gw->sessions[i].sess);
     }
+    close_pending_ipv6_locked(gw);
     oih_cond_broadcast(gw->cond);
     while (gw->n_threads > 0) {
         uint64_t now = oih_pal_now_ms();
@@ -1139,8 +1180,9 @@ int oih_gateway_stop(oih_gateway_t *gw, int wait_ms)
         oih_cond_timedwait(gw->cond, gw->mx, (uint32_t)(deadline - now));
         /* 停止期间新登记的会话在 register 处已被拒绝；这里再扫一遍以防万一 */
         for (i = 0; i < gw->n_sessions; i++) {
-            oih_yamux_shutdown(gw->sessions[i]);
+            oih_yamux_shutdown(gw->sessions[i].sess);
         }
+        close_pending_ipv6_locked(gw);
     }
     left = gw->n_threads;
     oih_mutex_unlock(gw->mx);

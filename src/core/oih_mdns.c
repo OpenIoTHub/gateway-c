@@ -983,7 +983,7 @@ static void send_mdns(oih_sock_t *sock, const oih_addr_t *group, const uint8_t *
     }
 }
 
-static void join_mdns(oih_sock_t *sock, const oih_addr_t *group)
+static int join_mdns(oih_sock_t *sock, const oih_addr_t *group)
 {
     oih_netif_addr_t ifs[16];
     int n, i, joined = 0;
@@ -997,12 +997,35 @@ static void join_mdns(oih_sock_t *sock, const oih_addr_t *group)
             joined++;
         }
     }
-    if (joined == 0) {
-        oih_sock_udp_join_group(sock, group);
+    if (joined == 0 && oih_sock_udp_join_group(sock, group) == OIH_OK) {
+        joined = 1;
     }
+    return joined;
 }
 
 /* ---------------- 浏览 ---------------- */
+
+/* 本机是否有可用于链路本地组播（ff02::fb）的 IPv6 非回环接口 */
+static bool has_ipv6_link_local(void)
+{
+    oih_netif_addr_t ifs[16];
+    int n = oih_pal_netif_addrs(ifs, 16), i;
+
+    for (i = 0; i < n; i++) {
+        uint32_t scope;
+        if (ifs[i].loopback || ifs[i].addr.family != OIH_AF_INET6) {
+            continue;
+        }
+        if (!(ifs[i].addr.ip[0] == 0xfe && (ifs[i].addr.ip[1] & 0xc0) == 0x80)) {
+            continue;
+        }
+        scope = ifs[i].addr.scope_id ? ifs[i].addr.scope_id : ifs[i].index;
+        if (scope != 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /* Matter 设备经常只在 IPv6 链路本地组播（ff02::fb）上应答。 */
 static void send_mdns_v6(oih_sock_t *sock, const uint8_t *pkt, size_t len)
@@ -1141,8 +1164,6 @@ static void finish_waiters(int rc)
 
 static void session_close(void)
 {
-    bool cancel = s_br.ready;
-
     if (s_br.v4) {
         oih_sock_shutdown(s_br.v4);
         oih_sock_close(s_br.v4);
@@ -1156,9 +1177,6 @@ static void session_close(void)
     free(s_br.buf);
     s_br.buf = NULL;
     s_br.ready = false;
-    if (cancel) {
-        oih_pal_socket_cancel(2); /* 没用来建套接字的预留还回去；已经建上的由 close 归还 */
-    }
 }
 
 static int session_open(void)
@@ -1169,6 +1187,8 @@ static int session_open(void)
     uint8_t *buf;
     uint64_t now;
     int prepare_ms = 1;
+    bool need_v6 = has_ipv6_link_local();
+    int want = need_v6 ? 2 : 1;
     bool legacy = false;
 
     buf = (uint8_t *)malloc(MDNS_MAX_PKT);
@@ -1190,9 +1210,9 @@ static int session_open(void)
     if (prepare_ms > 30000) {
         prepare_ms = 30000;
     }
-    /* IPv4 和 IPv6 各要一个套接字。先一起预留，避免只拿到一个再卡在第二个名额上。 */
+    /* 有可用的 IPv6 链路本地接口时才预留并打开 IPv6 套接字；先一起预留，避免只拿到一个再卡住。 */
     oih_pal_socket_purpose("mDNS 查询");
-    if (!oih_pal_socket_prepare(2, prepare_ms)) {
+    if (!oih_pal_socket_prepare(want, prepare_ms)) {
         free(buf);
         return 0;
     }
@@ -1203,22 +1223,28 @@ static int session_open(void)
     memset(&bind5353, 0, sizeof(bind5353));
     bind5353.family = OIH_AF_INET;
     bind5353.port = MDNS_PORT;
+    oih_pal_socket_purpose("mDNS 查询");
     v4 = oih_sock_udp_open(OIH_AF_INET, &bind5353, OIH_UDP_REUSEADDR | OIH_UDP_NOREUSEPORT | OIH_UDP_BROADCAST);
-    if (v4 && oih_sock_udp_join_group(v4, &group) != OIH_OK) {
+    if (v4 && join_mdns(v4, &group) == 0) {
         oih_sock_close(v4);
         v4 = NULL;
     }
     if (!v4) {
+        oih_pal_socket_purpose("mDNS 查询");
         v4 = oih_sock_udp_open(OIH_AF_INET, NULL, OIH_UDP_BROADCAST);
-        legacy = true;
+        if (v4) {
+            legacy = true;
+            join_mdns(v4, &group);
+        }
     }
-    if (v4) {
-        join_mdns(v4, &group);
+    if (need_v6) {
+        oih_pal_socket_purpose("mDNS 查询");
+        v6 = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
     }
-    v6 = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
+    /* 预留的名额绑定在当前线程：未消耗完的立刻归还，避免并发浏览交接给别的线程后在 session_close 里漏还。 */
+    oih_pal_socket_cancel(want);
     if (!v4 && !v6) {
         OIH_LOGW(TAG, "无法创建 mDNS 套接字");
-        oih_pal_socket_cancel(2);
         free(buf);
         return 0;
     }

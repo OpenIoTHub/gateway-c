@@ -128,6 +128,20 @@ int oih_sock_udp_join_group_on(oih_sock_t *s, const oih_addr_t *group, const oih
     return OIH_OK;
 }
 
+int oih_sock_udp_leave_group_on(oih_sock_t *s, const oih_addr_t *group, const oih_addr_t *ifaddr)
+{
+    SOCKET fd = (SOCKET)oih_sock_native(s);
+    struct ip_mreq mreq;
+
+    if (group->family != OIH_AF_INET || ifaddr->family != OIH_AF_INET) {
+        return OIH_ERR;
+    }
+    memset(&mreq, 0, sizeof(mreq));
+    memcpy(&mreq.imr_multiaddr, group->ip, 4);
+    memcpy(&mreq.imr_interface, ifaddr->ip, 4);
+    return setsockopt(fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) == 0 ? OIH_OK : OIH_ERR;
+}
+
 int oih_sock_udp_set_multicast_if(oih_sock_t *s, const oih_addr_t *ifaddr)
 {
     SOCKET fd = (SOCKET)oih_sock_native(s);

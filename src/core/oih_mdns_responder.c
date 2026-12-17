@@ -507,7 +507,7 @@ static bool refresh_interfaces(oih_mdns_responder_t *r)
     memcpy(r->addrs, fresh, (size_t)n * sizeof(fresh[0]));
     r->n_addrs = n;
     r->n_ifs = 0;
-    /* 不再存在的地址从"已加入"表里去掉，以便它回来时重新加入组播组 */
+    /* 不再存在的地址主动退组并从"已加入"表里去掉：既释放 lwIP 的 IGMP 成员项，也方便地址回来时重新加入 */
     for (i = 0; i < r->n_joined;) {
         bool present = false;
         for (j = 0; j < n && !present; j++) {
@@ -516,6 +516,7 @@ static bool refresh_interfaces(oih_mdns_responder_t *r)
         if (present) {
             i++;
         } else {
+            oih_sock_udp_leave_group_on(r->sock, &r->group, &r->joined[i]);
             r->joined[i] = r->joined[--r->n_joined];
         }
     }

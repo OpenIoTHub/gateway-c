@@ -401,6 +401,7 @@ typedef struct pal_worker {
     uint32_t stack;
     bool ext_stack; /* 栈在 PSRAM，结束时要用 vTaskDeleteWithCaps */
     bool idle;      /* 在空闲链表上（受 s_reg_lock 保护） */
+    bool quit;      /* 内存紧张时提前唤醒退出，把片内 TCB 与信号量还给堆（受 s_reg_lock 保护） */
 #if !OIH_USE_TASK_NOTIFY
     StaticSemaphore_t wake_buf;
     SemaphoreHandle_t wake; /* 派了新线程时置位 */
@@ -591,6 +592,7 @@ static bool worker_park(pal_worker_t *w)
         return false;
     }
     w->job = NULL;
+    w->quit = false;
     w->idle = true;
     w->next_idle = s_idle_workers;
     s_idle_workers = w;
@@ -616,6 +618,10 @@ static bool worker_park(pal_worker_t *w)
 #endif
             return true;
         }
+        if (w->quit) {
+            reg_unlock();
+            return false;
+        }
         if (!woke && w->idle) {
             pal_worker_t **pp;
             for (pp = &s_idle_workers; *pp; pp = &(*pp)->next_idle) {
@@ -633,6 +639,34 @@ static bool worker_park(pal_worker_t *w)
     }
 }
 
+/* 唤醒所有停在线程池里的空闲任务，让它们立刻退出，把片内 TCB、lwIP 线程信号量和 PSRAM 栈还给堆。 */
+static int pool_drain_idle(void)
+{
+    int drained = 0;
+
+    if (!s_reg_lock) {
+        return 0;
+    }
+    reg_lock();
+    while (s_idle_workers) {
+        pal_worker_t *w = s_idle_workers;
+        s_idle_workers = w->next_idle;
+        w->next_idle = NULL;
+        w->idle = false;
+        w->quit = true;
+        s_idle_count--;
+        drained++;
+        /* 在 reg_lock 内发出唤醒：工作线程醒来后还要拿 reg_lock 才能继续退出和释放 w，不会悬空。 */
+#if OIH_USE_TASK_NOTIFY
+        xTaskNotifyGiveIndexed(w->task, OIH_NOTIFY_IDX);
+#else
+        xSemaphoreGive(w->wake);
+#endif
+    }
+    reg_unlock();
+    return drained;
+}
+
 static void worker_main(void *p)
 {
     pal_worker_t *w = (pal_worker_t *)p;
@@ -647,6 +681,8 @@ static void worker_main(void *p)
         run_job(w, t);
     } while (worker_park(w));
 
+    /* 立刻释放 lwIP 的每线程信号量，不等 FreeRTOS 空闲任务跑 TLS 清理回调。 */
+    lwip_socket_thread_cleanup();
 #if !OIH_USE_TASK_NOTIFY
     vSemaphoreDelete(w->wake);
 #endif
@@ -768,6 +804,13 @@ static oih_thread_t *thread_spawn(oih_thread_fn fn, void *arg, size_t stack_size
             created = xTaskCreatePinnedToCoreWithCaps(worker_main, name, (uint32_t)stack_size, w,
                                                        CONFIG_OIH_TASK_PRIORITY, NULL, tskNO_AFFINITY,
                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (created != pdPASS && pool_drain_idle() > 0) {
+                /* 片内 TCB 或 PSRAM 栈不够：先清掉不同栈大小的空闲工作任务再试一次 */
+                oih_pal_sleep_ms(20);
+                created = xTaskCreatePinnedToCoreWithCaps(worker_main, name, (uint32_t)stack_size, w,
+                                                           CONFIG_OIH_TASK_PRIORITY, NULL, tskNO_AFFINITY,
+                                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            }
             if (created != pdPASS) {
                 w->ext_stack = false;
                 ESP_LOGW("pal", "PSRAM 栈分配失败（%u 字节），退回片内", (unsigned)stack_size);
@@ -886,6 +929,13 @@ size_t oih_esp_mem_free(size_t min_block)
     return free_now;
 }
 
+static void largest_free_invalidate(void)
+{
+    portENTER_CRITICAL(&s_largest_lock);
+    s_largest_valid = false;
+    portEXIT_CRITICAL(&s_largest_lock);
+}
+
 bool oih_esp_mem_wait(size_t need, size_t min_block, int timeout_ms)
 {
     uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
@@ -894,6 +944,10 @@ bool oih_esp_mem_wait(size_t need, size_t min_block, int timeout_ms)
         uint64_t now;
         if (oih_esp_mem_free(min_block) >= need) {
             return true;
+        }
+        /* 先把停着等复用的空闲任务退掉，尽快腾出片内 TCB 和 lwIP 线程信号量 */
+        if (pool_drain_idle() > 0) {
+            largest_free_invalidate();
         }
         now = oih_pal_now_ms();
         if (now >= deadline) {
@@ -1712,6 +1766,22 @@ static void slot_release_fd(int fd)
     oih_mutex_unlock(s_slot_mx);
 }
 
+static void slot_mark_leaked_fd(int fd)
+{
+    int i;
+    if (!s_slot_mx) {
+        return;
+    }
+    oih_mutex_lock(s_slot_mx);
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (s_slot_ent[i].used && s_slot_ent[i].fd == fd) {
+            snprintf(s_slot_ent[i].why, sizeof(s_slot_ent[i].why), "关闭失败(残留 fd=%d)", fd);
+            break;
+        }
+    }
+    oih_mutex_unlock(s_slot_mx);
+}
+
 /* 线程函数返回后调用：预留了没用掉的名额还回去，没取走的用途标签清掉。
  * 以前任务随线程删除，这些名额就一直算在在用里；任务复用时还会被下一个线程误用。 */
 static void slot_thread_reset(void)
@@ -1725,113 +1795,240 @@ static void slot_thread_reset(void)
     s_slot_why[0] = '\0';
 }
 
-/* lwIP 的 IPv6 组播成员表和套接字表一样大（socket_ipv6_multicast_memberships[NUM_SOCKETS]）。
- * 每成功一次 IPV6_JOIN_GROUP 占一项，关套接字才还。IPv4 的 mDNS 只在打开时加入一次；
- * IPv6 查询每次发包都会再加入同一个 ff02::fb，几秒就把这张表占满，别的 IPv6 组播再也加不进去。
- * 同一个套接字、同一个组和区域只向协议栈登记一次。 */
-#if LWIP_IPV6 && LWIP_IPV6_MLD
-#define MLD_REMEMBER 8
+/* lwIP 的 IPv4 / IPv6 组播成员表各与套接字表一样大（LWIP_SOCKET_MAX_MEMBERSHIPS = CONFIG_LWIP_MAX_SOCKETS）：
+ *   1. lwIP 不去重：同一套接字重复 IP_ADD_MEMBERSHIP / IPV6_JOIN_GROUP 会连续占掉多项；
+ *   2. lwIP 先登记成员项再调 igmp_joingroup / mld6_joingroup_netif，后者失败时不撤回，该项会一直占到关套接字。
+ * 这里用独立静态互斥量串行化登记与退出，大小与 lwIP 表对齐；失败时主动退组清掉残留项，关套接字时清空该 fd 的记录。 */
+static StaticSemaphore_t s_mcast_mx_buf;
+static SemaphoreHandle_t s_mcast_mx;
+
+static void mcast_lock(void)
+{
+    if (!s_mcast_mx) {
+        portENTER_CRITICAL(&s_init_lock);
+        if (!s_mcast_mx) {
+            s_mcast_mx = xSemaphoreCreateMutexStatic(&s_mcast_mx_buf);
+        }
+        portEXIT_CRITICAL(&s_init_lock);
+    }
+    xSemaphoreTake(s_mcast_mx, portMAX_DELAY);
+}
+
+static void mcast_unlock(void)
+{
+    xSemaphoreGive(s_mcast_mx);
+}
+
+#if LWIP_IGMP
 static struct {
+    bool used;
     int fd;
-    uint32_t scope;
-    uint8_t ip[16];
-} s_mld_joined[MLD_REMEMBER];
+    uint8_t if_ip[4];
+    uint8_t group[4];
+} s_igmp_joined[CONFIG_LWIP_MAX_SOCKETS];
 
-static void mld_lock(void)
+int oih_esp_igmp_join(int fd, const uint8_t group[4], const uint8_t ifaddr[4])
 {
-    slot_init();
-    if (s_slot_mx) {
-        oih_mutex_lock(s_slot_mx);
-    }
-}
+    struct ip_mreq mreq;
+    int i, empty = -1;
 
-static void mld_unlock(void)
-{
-    if (s_slot_mx) {
-        oih_mutex_unlock(s_slot_mx);
-    }
-}
-
-static int mld_already_unlocked(int fd, const oih_addr_t *group)
-{
-    int i;
-    for (i = 0; i < MLD_REMEMBER; i++) {
-        if (s_mld_joined[i].fd == fd && s_mld_joined[i].scope == group->scope_id &&
-            memcmp(s_mld_joined[i].ip, group->ip, 16) == 0) {
-            return 1;
+    mcast_lock();
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (s_igmp_joined[i].used) {
+            if (s_igmp_joined[i].fd == fd && memcmp(s_igmp_joined[i].if_ip, ifaddr, 4) == 0 &&
+                memcmp(s_igmp_joined[i].group, group, 4) == 0) {
+                mcast_unlock();
+                return OIH_OK;
+            }
+        } else if (empty < 0) {
+            empty = i;
         }
     }
-    return 0;
+    memset(&mreq, 0, sizeof(mreq));
+    memcpy(&mreq.imr_multiaddr, group, 4);
+    memcpy(&mreq.imr_interface, ifaddr, 4);
+    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+        /* igmp_joingroup 失败（EADDRNOTAVAIL）时 lwIP 已经把该项记进成员表，主动 DROP 撤回。 */
+        if (errno == EADDRNOTAVAIL) {
+            setsockopt(fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq));
+        }
+        mcast_unlock();
+        return OIH_ERR;
+    }
+    if (empty >= 0) {
+        s_igmp_joined[empty].used = true;
+        s_igmp_joined[empty].fd = fd;
+        memcpy(s_igmp_joined[empty].if_ip, ifaddr, 4);
+        memcpy(s_igmp_joined[empty].group, group, 4);
+    }
+    mcast_unlock();
+    return OIH_OK;
 }
 
-static void mld_remember_unlocked(int fd, const oih_addr_t *group)
+int oih_esp_igmp_leave(int fd, const uint8_t group[4], const uint8_t ifaddr[4])
 {
-    int i;
-    for (i = 0; i < MLD_REMEMBER; i++) {
-        if (s_mld_joined[i].fd <= 0) {
-            s_mld_joined[i].fd = fd;
-            s_mld_joined[i].scope = group->scope_id;
-            memcpy(s_mld_joined[i].ip, group->ip, 16);
-            return;
-        }
-    }
-}
+    struct ip_mreq mreq;
+    int i, rc;
 
-static void mld_forget_fd(int fd)
-{
-    int i;
-    mld_lock();
-    for (i = 0; i < MLD_REMEMBER; i++) {
-        if (s_mld_joined[i].fd == fd) {
-            s_mld_joined[i].fd = -1;
+    mcast_lock();
+    memset(&mreq, 0, sizeof(mreq));
+    memcpy(&mreq.imr_multiaddr, group, 4);
+    memcpy(&mreq.imr_interface, ifaddr, 4);
+    rc = setsockopt(fd, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq));
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (s_igmp_joined[i].used && s_igmp_joined[i].fd == fd &&
+            memcmp(s_igmp_joined[i].if_ip, ifaddr, 4) == 0 && memcmp(s_igmp_joined[i].group, group, 4) == 0) {
+            s_igmp_joined[i].used = false;
+            break;
         }
     }
-    mld_unlock();
+    mcast_unlock();
+    return rc == 0 ? OIH_OK : OIH_ERR;
 }
 #else
-static void mld_forget_fd(int fd)
+int oih_esp_igmp_join(int fd, const uint8_t group[4], const uint8_t ifaddr[4])
 {
     (void)fd;
+    (void)group;
+    (void)ifaddr;
+    return OIH_ERR;
+}
+
+int oih_esp_igmp_leave(int fd, const uint8_t group[4], const uint8_t ifaddr[4])
+{
+    (void)fd;
+    (void)group;
+    (void)ifaddr;
+    return OIH_ERR;
 }
 #endif
 
-/* lwIP 的 lwip_close：netconn_prepare_delete 失败（缺内存分不到 FIN、非阻塞套接字上
- * SO_LINGER 还没到期）就直接返回，描述符留在套接字表里。IPv6 关的时候还要先逐项退出
- * MLD，比 IPv4 更容易走到这条路径。失败时改成立刻复位再关一次，把描述符还回去。 */
-static void close_lwip_fd(int fd)
+#if LWIP_IPV6 && LWIP_IPV6_MLD
+static struct {
+    bool used;
+    int fd;
+    uint32_t scope;
+    uint8_t ip[16];
+} s_mld_joined[CONFIG_LWIP_MAX_SOCKETS];
+
+static int mld_join_one(int fd, const uint8_t ip[16], uint32_t scope)
 {
-    int err;
-    if (closesocket(fd) == 0) {
-        mld_forget_fd(fd);
-        return;
+    struct ipv6_mreq mreq6;
+    int i, empty = -1;
+
+    if (scope == 0 || scope > 0xFFu) {
+        return OIH_ERR;
+    }
+    mcast_lock();
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (s_mld_joined[i].used) {
+            if (s_mld_joined[i].fd == fd && s_mld_joined[i].scope == scope &&
+                memcmp(s_mld_joined[i].ip, ip, 16) == 0) {
+                mcast_unlock();
+                return OIH_OK;
+            }
+        } else if (empty < 0) {
+            empty = i;
+        }
+    }
+    memset(&mreq6, 0, sizeof(mreq6));
+    memcpy(&mreq6.ipv6mr_multiaddr, ip, 16);
+    mreq6.ipv6mr_interface = scope;
+    if (setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq6, sizeof(mreq6)) != 0) {
+        /* mld6_joingroup_netif 失败（EADDRNOTAVAIL）时 lwIP 已经把该项记进成员表，主动 LEAVE 撤回。 */
+        if (errno == EADDRNOTAVAIL) {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_LEAVE_GROUP, &mreq6, sizeof(mreq6));
+        }
+        mcast_unlock();
+        return OIH_ERR;
+    }
+    if (empty >= 0) {
+        s_mld_joined[empty].used = true;
+        s_mld_joined[empty].fd = fd;
+        s_mld_joined[empty].scope = scope;
+        memcpy(s_mld_joined[empty].ip, ip, 16);
+    }
+    mcast_unlock();
+    return OIH_OK;
+}
+#endif
+
+static void mcast_forget_fd(int fd)
+{
+#if LWIP_IGMP || (LWIP_IPV6 && LWIP_IPV6_MLD)
+    int i;
+    mcast_lock();
+#if LWIP_IGMP
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (s_igmp_joined[i].used && s_igmp_joined[i].fd == fd) {
+            s_igmp_joined[i].used = false;
+        }
+    }
+#endif
+#if LWIP_IPV6 && LWIP_IPV6_MLD
+    for (i = 0; i < CONFIG_LWIP_MAX_SOCKETS; i++) {
+        if (s_mld_joined[i].used && s_mld_joined[i].fd == fd) {
+            s_mld_joined[i].used = false;
+        }
+    }
+#endif
+    mcast_unlock();
+#else
+    (void)fd;
+#endif
+}
+
+/* lwIP 的 lwip_close：netconn_prepare_delete 失败（缺内存分不到 FIN、非阻塞套接字上
+ * SO_LINGER 还没到期、或并发全双工调用返回 EINPROGRESS）会直接返回，描述符留在套接字表里。
+ * 失败时对非监听 TCP 改成立刻复位并切回阻塞再重试（监听 PCB 是较短的 tcp_pcb_listen，
+ * lwIP 在 linger >= 0 时会越界读 unsent/unacked，因此 allow_linger_abort 必须为 0）。
+ * 返回 1 表示描述符已确认释放（含 EBADF），0 表示仍留在 lwIP 表里。 */
+static int close_lwip_fd(int fd, int allow_linger_abort)
+{
+    int attempt, err = 0;
+
+    if (closesocket(fd) == 0 || errno == EBADF) {
+        mcast_forget_fd(fd);
+        return 1;
     }
     err = errno;
-    if (err == EBADF) {
-        mld_forget_fd(fd);
-        return;
-    }
-    {
+    for (attempt = 0; attempt < 3; attempt++) {
         int fl = lwip_fcntl(fd, F_GETFL, 0);
 #if LWIP_SO_LINGER
-        struct linger ling;
-        ling.l_onoff = 1;
-        ling.l_linger = 0; /* 发 RST，不等 FIN，描述符马上可以再分配 */
-        setsockopt(fd, SOL_SOCKET, SO_LINGER, &ling, sizeof(ling));
+        if (allow_linger_abort) {
+            struct linger ling;
+            ling.l_onoff = 1;
+            ling.l_linger = 0; /* 发 RST，不等 FIN，描述符马上可以再分配 */
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &ling, sizeof(ling));
+        }
+#else
+        (void)allow_linger_abort;
 #endif
         if (fl >= 0) {
             lwip_fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
         }
-        if (closesocket(fd) != 0) {
-            ESP_LOGW("pal", "套接字 %d 关闭失败，描述符还在表里: %s", fd, strerror(errno));
+        if (closesocket(fd) == 0 || errno == EBADF) {
+            mcast_forget_fd(fd);
+            return 1;
         }
+        err = errno;
+        if (err != EINPROGRESS && err != EAGAIN && err != ENOMEM) {
+            break;
+        }
+        vTaskDelay(1);
     }
-    mld_forget_fd(fd);
+    ESP_LOGW("pal", "套接字 %d 关闭失败，描述符还在表里: %s", fd, strerror(err));
+    return 0;
 }
 
-static void close_counted_fd(int fd)
+static void close_counted_fd(int fd, int allow_linger_abort)
 {
-    close_lwip_fd(fd);
-    slot_release_fd(fd);
+    if (close_lwip_fd(fd, allow_linger_abort)) {
+        slot_release_fd(fd);
+    } else {
+        /* 描述符没还给 lwIP 时不能扣减名额，否则网关预算会高于实际剩余槽位 */
+        slot_mark_leaked_fd(fd);
+    }
 }
 
 static int open_counted_socket(int domain, int type, int proto, int timeout_ms, const char *why)
@@ -1854,9 +2051,12 @@ static int open_counted_socket(int domain, int type, int proto, int timeout_ms, 
 
 struct oih_sock {
     int fd;
-    int dgram;
+    uint8_t dgram;
+    uint8_t listening;
+    uint8_t connected;
     int slice_ms;
-    int closed; /* 原子访问：shutdown 置位，阻塞中的调用轮询到后退出 */
+    int closed;      /* 原子访问：shutdown 置位，阻塞中的调用轮询到后退出 */
+    int abort_close; /* 原子访问：收发遇错或写停滞超时，关闭时直接 RST 不再等 1 秒 linger */
 };
 
 static int sock_is_closed(const oih_sock_t *s)
@@ -1872,15 +2072,16 @@ static void set_nonblocking(int fd)
     }
 }
 
-static oih_sock_t *sock_wrap(int fd, int dgram, int slice_ms)
+static oih_sock_t *sock_wrap(int fd, int dgram, int listening, int slice_ms)
 {
     oih_sock_t *s = (oih_sock_t *)calloc(1, sizeof(*s));
     if (!s) {
-        close_counted_fd(fd);
+        close_counted_fd(fd, !dgram && !listening);
         return NULL;
     }
     s->fd = fd;
-    s->dgram = dgram;
+    s->dgram = (uint8_t)dgram;
+    s->listening = (uint8_t)listening;
     s->slice_ms = slice_ms;
     return s;
 }
@@ -1985,6 +2186,7 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
         err[0] = '\0';
     }
     if (slen == 0) {
+        slot_purpose_take(NULL, 0);
         set_err(err, errcap, "invalid address", 0);
         return NULL;
     }
@@ -2032,7 +2234,7 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
     }
     set_nonblocking(fd);
     tune_tcp(fd);
-    s = sock_wrap(fd, 0, PAL_SLICE_MS); /* 连接建立前 shutdown 不保证能唤醒 */
+    s = sock_wrap(fd, 0, 0, PAL_SLICE_MS); /* 连接建立前 shutdown 不保证能唤醒 */
     if (!s) {
         set_err(err, errcap, "out of memory", 0);
         return NULL;
@@ -2065,6 +2267,7 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
             return NULL;
         }
     }
+    s->connected = 1;
     s->slice_ms = PAL_SLICE_TCP_MS;
     return s;
 }
@@ -2122,10 +2325,10 @@ oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int 
 #endif
     slen = to_sockaddr(&any, &ss);
     if (slen == 0 || bind(fd, (struct sockaddr *)&ss, slen) != 0 || listen(fd, backlog > 0 ? backlog : 4) != 0) {
-        close_counted_fd(fd);
+        close_counted_fd(fd, 0);
         return NULL;
     }
-    return sock_wrap(fd, 0, PAL_SLICE_MS);
+    return sock_wrap(fd, 0, 1, PAL_SLICE_MS);
 }
 
 oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
@@ -2167,6 +2370,7 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
         if (!slot_claim(0, "接受 TCP 连接")) {
             /* 名额留给已经在进行的连接。这个已接受的描述符还没入账。
              * 不设 SO_LINGER 的话，分不到 FIN 时 close 会占着它干等 20 秒。直接复位。 */
+            int fl = lwip_fcntl(fd, F_GETFL, 0);
 #if LWIP_SO_LINGER
             {
                 struct linger ling;
@@ -2175,7 +2379,10 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
                 setsockopt(fd, SOL_SOCKET, SO_LINGER, &ling, sizeof(ling));
             }
 #endif
-            close_lwip_fd(fd);
+            if (fl >= 0) {
+                lwip_fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+            }
+            close_lwip_fd(fd, 1);
             oih_pal_sleep_ms(20);
             continue;
         }
@@ -2183,7 +2390,13 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
         if (peer) {
             from_sockaddr((struct sockaddr *)&ss, peer);
         }
-        return sock_wrap(fd, 0, PAL_SLICE_TCP_MS);
+        {
+            oih_sock_t *cs = sock_wrap(fd, 0, 0, PAL_SLICE_TCP_MS);
+            if (cs) {
+                cs->connected = 1;
+            }
+            return cs;
+        }
     }
 }
 
@@ -2203,6 +2416,7 @@ oih_sock_t *oih_sock_udp_open_err(int family, const oih_addr_t *bind_addr, int f
     }
     slen = to_sockaddr(&any, &ss);
     if (slen == 0) {
+        slot_purpose_take(NULL, 0);
         set_err(err, errcap, "IPv6 is not enabled in this firmware", 0); /* CONFIG_LWIP_IPV6=n */
         return NULL;
     }
@@ -2244,10 +2458,10 @@ oih_sock_t *oih_sock_udp_open_err(int family, const oih_addr_t *bind_addr, int f
      * 设了 IPV6_V6ONLY 的 IPv6 套接字只按 IPv6 登记，不和 IPv4 的同一端口冲突 */
     if (bind(fd, (struct sockaddr *)&ss, slen) != 0) {
         set_err(err, errcap, "bind", errno);
-        close_counted_fd(fd);
+        close_counted_fd(fd, 0);
         return NULL;
     }
-    s = sock_wrap(fd, 1, PAL_SLICE_MS);
+    s = sock_wrap(fd, 1, 0, PAL_SLICE_MS);
     if (!s) {
         set_err(err, errcap, "out of memory", 0);
     }
@@ -2273,12 +2487,9 @@ int oih_sock_udp_join_group(oih_sock_t *s, const oih_addr_t *group)
 {
     if (group->family == OIH_AF_INET) {
 #if LWIP_IGMP
-        struct ip_mreq mreq;
+        static const uint8_t any_if[4] = { 0, 0, 0, 0 }; /* INADDR_ANY：lwIP 在所有支持 IGMP 的接口上加入 */
         uint8_t ttl = 255;
-        memset(&mreq, 0, sizeof(mreq));
-        memcpy(&mreq.imr_multiaddr, group->ip, 4);
-        mreq.imr_interface.s_addr = htonl(INADDR_ANY); /* lwIP：在所有支持 IGMP 的接口上加入 */
-        if (setsockopt(s->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+        if (oih_esp_igmp_join(s->fd, group->ip, any_if) != OIH_OK) {
             return OIH_ERR;
         }
         /* 从该套接字发出的组播报文用 TTL 255（mDNS 的要求；对只收不发的用途无影响） */
@@ -2290,26 +2501,40 @@ int oih_sock_udp_join_group(oih_sock_t *s, const oih_addr_t *group)
     }
 #if LWIP_IPV6 && LWIP_IPV6_MLD
     if (group->family == OIH_AF_INET6) {
-        struct ipv6_mreq mreq6;
-        int already;
-        mld_lock();
-        already = mld_already_unlocked(s->fd, group);
-        mld_unlock();
-        if (already) {
-            return OIH_OK; /* 已经占着一项成员记录，别再占新的 */
+        if (group->scope_id != 0) {
+            return mld_join_one(s->fd, group->ip, group->scope_id);
         }
-        memset(&mreq6, 0, sizeof(mreq6));
-        memcpy(&mreq6.ipv6mr_multiaddr, group->ip, 16);
-        mreq6.ipv6mr_interface = group->scope_id;
-        if (setsockopt(s->fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq6, sizeof(mreq6)) != 0) {
-            return OIH_ERR;
+        /* lwIP 的 netif_get_by_index(0) 恒为 NULL：未指定接口索引时枚举有 IPv6 地址的非回环接口逐一加入。 */
+        {
+            oih_netif_addr_t ifs[16];
+            uint32_t seen[16];
+            int n = oih_pal_netif_addrs(ifs, 16);
+            int i, k, nseen = 0, joined = 0;
+
+            for (i = 0; i < n && nseen < 16; i++) {
+                uint32_t scope;
+                if (ifs[i].loopback || ifs[i].addr.family != OIH_AF_INET6) {
+                    continue;
+                }
+                scope = ifs[i].addr.scope_id ? ifs[i].addr.scope_id : ifs[i].index;
+                if (scope == 0 || scope > 0xFFu) {
+                    continue;
+                }
+                for (k = 0; k < nseen; k++) {
+                    if (seen[k] == scope) {
+                        break;
+                    }
+                }
+                if (k != nseen) {
+                    continue;
+                }
+                seen[nseen++] = scope;
+                if (mld_join_one(s->fd, group->ip, scope) == OIH_OK) {
+                    joined++;
+                }
+            }
+            return joined > 0 ? OIH_OK : OIH_ERR;
         }
-        mld_lock();
-        if (!mld_already_unlocked(s->fd, group)) {
-            mld_remember_unlocked(s->fd, group);
-        }
-        mld_unlock();
-        return OIH_OK;
     }
 #endif
     return OIH_ERR;
@@ -2333,6 +2558,9 @@ int oih_sock_recv(oih_sock_t *s, void *buf, size_t len, int timeout_ms)
         if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
             if (s->dgram && errno == ECONNREFUSED) {
                 continue; /* 已 connect 的 UDP 收到 ICMP 不可达：与 Go 一样不当作连接结束 */
+            }
+            if (!s->dgram) {
+                __atomic_store_n(&s->abort_close, 1, __ATOMIC_RELEASE);
             }
             return OIH_ERR;
         }
@@ -2402,11 +2630,13 @@ int oih_sock_send(oih_sock_t *s, const void *buf, size_t len, int stall_timeout_
             continue;
         }
         if (n == 0 || (e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS && e != ENOMEM)) {
+            __atomic_store_n(&s->abort_close, 1, __ATOMIC_RELEASE);
             return OIH_ERR;
         }
         if (stall_timeout_ms > 0) {
             uint64_t stalled = oih_pal_now_ms() - last_progress;
             if (stalled >= (uint64_t)stall_timeout_ms) {
+                __atomic_store_n(&s->abort_close, 1, __ATOMIC_RELEASE);
                 return OIH_ERR; /* 超时同样视为连接不可用 */
             }
             left = (int)((uint64_t)stall_timeout_ms - stalled);
@@ -2474,11 +2704,13 @@ int oih_sock_send2(oih_sock_t *s, const void *h, size_t hlen, const void *d, siz
             continue;
         }
         if (n == 0 || (e != EAGAIN && e != EWOULDBLOCK && e != ENOBUFS && e != ENOMEM)) {
+            __atomic_store_n(&s->abort_close, 1, __ATOMIC_RELEASE);
             return OIH_ERR;
         }
         if (stall_timeout_ms > 0) {
             uint64_t stalled = oih_pal_now_ms() - last_progress;
             if (stalled >= (uint64_t)stall_timeout_ms) {
+                __atomic_store_n(&s->abort_close, 1, __ATOMIC_RELEASE);
                 return OIH_ERR;
             }
             left = (int)((uint64_t)stall_timeout_ms - stalled);
@@ -2589,17 +2821,24 @@ void oih_sock_shutdown(oih_sock_t *s)
 
 void oih_sock_close(oih_sock_t *s)
 {
+    int allow_linger_abort;
+
     if (!s) {
         return;
     }
+    allow_linger_abort = !s->dgram && !s->listening;
 #if LWIP_SO_LINGER
-    if (!s->dgram) {
+    if (allow_linger_abort) {
         struct linger ling;
         int fl;
-        /* 套接字是非阻塞的。先改回阻塞，SO_LINGER 才能等发出去的数据被确认，最多 1 秒，然后复位。
-         * 不设这个的话，close 在分配不到 FIN 时会一直占着套接字等到 20 秒。 */
+        int abort = !s->connected || __atomic_load_n(&s->abort_close, __ATOMIC_ACQUIRE);
+        /* 只对已建立、且未遇致命错误的 TCP 用 1 秒 linger 等末包确认；
+         * 对未建连（特别是 connect 超时停在 SYN_SENT、unacked 里还挂着 SYN 的 IPv6/IPv4 套接字）或已出错
+         * 连接必须用 linger=0 立刻中止：lwIP v5.5 在 SYN_SENT + linger>0 时会先 tcp_free(pcb) 再把回调写进
+         * 已释放的 pcb 并永远死等信号量，导致描述符和工作线程永久泄漏。
+         * 监听套接字（tcp_pcb_listen）绝不开启 SO_LINGER，避免 lwIP 越界读取 unsent/unacked。 */
         ling.l_onoff = 1;
-        ling.l_linger = 1;
+        ling.l_linger = abort ? 0 : 1;
         setsockopt(s->fd, SOL_SOCKET, SO_LINGER, &ling, sizeof(ling));
         fl = lwip_fcntl(s->fd, F_GETFL, 0);
         if (fl >= 0) {
@@ -2607,7 +2846,7 @@ void oih_sock_close(oih_sock_t *s)
         }
     }
 #endif
-    close_counted_fd(s->fd);
+    close_counted_fd(s->fd, allow_linger_abort);
     free(s);
 }
 

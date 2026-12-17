@@ -68,6 +68,21 @@ static size_t encode_v4(uint8_t *out, size_t cap, uint16_t port, const uint8_t *
     return 2 + body;
 }
 
+static size_t encode_v6_loopback(uint8_t *out, size_t cap, uint16_t port, const uint8_t *payload, size_t n)
+{
+    size_t body = 19 + n;
+    REQUIRE(2 + body <= cap);
+    put_be16(out, (unsigned)body);
+    out[2] = 6;
+    memset(out + 3, 0, 15);
+    out[18] = 1;
+    put_be16(out + 19, port);
+    if (n) {
+        memcpy(out + 21, payload, n);
+    }
+    return 2 + body;
+}
+
 static int read_frame(oih_stream_t *io, uint8_t *buf, size_t cap, int timeout_ms)
 {
     uint8_t lenb[2];
@@ -467,10 +482,83 @@ static void test_disabled(void)
     oih_gateway_free(gw);
 }
 
+/* port==0 时 IPv6 套接字延迟到首帧 IPv6 才打开；先走 IPv4 再走 IPv6 都能正常收发并回收 */
+static void test_lazy_ipv6_echo(void)
+{
+    oih_gateway_t *gw = oih_gateway_new(NULL);
+    oih_sock_t *echo4, *echo6 = NULL;
+    oih_thread_t *th4, *th6 = NULL, *dg_th;
+    oih_addr_t lo4, lo6, b4, b6;
+    oih_stream_t *client;
+    job_t job;
+    oih_msg_t resp;
+    uint8_t frame[300], body[300], payload[24];
+    size_t flen;
+    int n;
+
+    REQUIRE(gw != NULL);
+    REQUIRE(oih_addr_parse("127.0.0.1", 0, &lo4) == OIH_OK);
+    echo4 = oih_sock_udp_open(OIH_AF_INET, &lo4, 0);
+    REQUIRE(echo4 != NULL);
+    REQUIRE(oih_sock_local_addr(echo4, &b4) == OIH_OK);
+    th4 = oih_thread_create(udp_echo, echo4, 0);
+    REQUIRE(th4 != NULL);
+
+    if (oih_addr_parse("::1", 0, &lo6) == OIH_OK) {
+        echo6 = oih_sock_udp_open(OIH_AF_INET6, &lo6, 0);
+    }
+    if (echo6) {
+        REQUIRE(oih_sock_local_addr(echo6, &b6) == OIH_OK);
+        th6 = oih_thread_create(udp_echo, echo6, 0);
+        REQUIRE(th6 != NULL);
+    }
+
+    start_datagram(gw, &job, "", &client, &dg_th, &resp);
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+
+    /* 先走 IPv4（此时 IPv6 套接字尚未打开） */
+    test_fill(payload, sizeof(payload), 11);
+    flen = encode_v4(frame, sizeof(frame), b4.port, payload, sizeof(payload));
+    CHECK(client->write(client, frame, flen) == (int)flen);
+    n = read_frame(client, body, sizeof(body), 5000);
+    CHECK(n == (int)(7 + sizeof(payload)));
+    CHECK(body[0] == 4 && memcmp(body + 7, payload, sizeof(payload)) == 0);
+
+    /* 再发 IPv6 帧：按需打开 IPv6 套接字并正确回显 */
+    if (echo6) {
+        test_fill(payload, sizeof(payload), 29);
+        flen = encode_v6_loopback(frame, sizeof(frame), b6.port, payload, sizeof(payload));
+        CHECK(client->write(client, frame, flen) == (int)flen);
+        n = read_frame(client, body, sizeof(body), 5000);
+        CHECK(n == (int)(19 + sizeof(payload)));
+        CHECK(body[0] == 6 && body[16] == 1);
+        CHECK((((unsigned)body[17] << 8) | body[18]) == b6.port);
+        CHECK(memcmp(body + 19, payload, sizeof(payload)) == 0);
+    } else {
+        fprintf(stderr, "        (no IPv6 loopback, lazy IPv6 echo skipped)\n");
+    }
+
+    oih_stream_destroy(client);
+    oih_thread_join(dg_th);
+    CHECK(job.owned);
+
+    if (echo6) {
+        oih_sock_shutdown(echo6);
+        oih_thread_join(th6);
+        oih_sock_close(echo6);
+    }
+    oih_sock_shutdown(echo4);
+    oih_thread_join(th4);
+    oih_sock_close(echo4);
+    oih_gateway_free(gw);
+}
+
 int main(void)
 {
     test_init();
     RUN(test_echo_and_framing);
+    RUN(test_lazy_ipv6_echo);
     RUN(test_broadcast_and_multicast_options);
     RUN(test_bad_datagram_config);
     RUN(test_bind_port);

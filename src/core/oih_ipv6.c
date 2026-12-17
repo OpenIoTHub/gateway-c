@@ -20,10 +20,6 @@
 
 static const char *TAG = "ipv6";
 
-/* 尚未发来首条消息的连接数上限：入口没有认证，防止被空连接耗尽线程 */
-#ifndef OIH_IPV6_MAX_PENDING
-#define OIH_IPV6_MAX_PENDING 16
-#endif
 /* 首条消息的等待上限 */
 #ifndef OIH_IPV6_FIRST_MSG_TIMEOUT_MS
 #define OIH_IPV6_FIRST_MSG_TIMEOUT_MS 10000
@@ -39,6 +35,7 @@ typedef struct {
 typedef struct {
     oih_gateway_t *gw;
     oih_stream_t *conn;
+    int slot;
     char peer[64];
 } ipv6_conn_t;
 
@@ -50,13 +47,21 @@ static void ipv6_conn_thread(void *p)
     oih_yamux_t *sess = NULL;
     oih_msg_t m;
     int rc;
+    bool stopping;
 
     free(p);
     rc = oih_msg_read(c.conn, &m, OIH_IPV6_FIRST_MSG_TIMEOUT_MS);
     oih_mutex_lock(gw->mx);
+    if (c.slot >= 0 && c.slot < OIH_IPV6_MAX_PENDING && gw->ipv6_pending_ios[c.slot] == c.conn) {
+        gw->ipv6_pending_ios[c.slot] = NULL;
+    }
     gw->ipv6_pending--;
+    stopping = gw->stopping;
     oih_mutex_unlock(gw->mx);
-    if (rc != OIH_OK) {
+    if (rc != OIH_OK || stopping) {
+        if (rc == OIH_OK) {
+            oih_msg_free(&m);
+        }
         OIH_LOGD(TAG, "IPv6 直连 %s: 读取首条消息失败", c.peer);
         oih_stream_destroy(c.conn);
         return;
@@ -110,7 +115,7 @@ static void ipv6_accept_thread(void *p)
             continue;
         }
         oih_mutex_lock(gw->mx);
-        busy = gw->ipv6_pending >= OIH_IPV6_MAX_PENDING;
+        busy = gw->stopping || gw->ipv6_pending >= OIH_IPV6_MAX_PENDING;
         if (!busy) {
             gw->ipv6_pending++;
         }
@@ -130,9 +135,36 @@ static void ipv6_accept_thread(void *p)
             continue;
         }
         c->gw = gw;
+        c->slot = -1;
         oih_addr_str(&peer, c->peer, sizeof(c->peer));
+        {
+            int i;
+            oih_mutex_lock(gw->mx);
+            if (!gw->stopping) {
+                for (i = 0; i < OIH_IPV6_MAX_PENDING; i++) {
+                    if (!gw->ipv6_pending_ios[i]) {
+                        gw->ipv6_pending_ios[i] = c->conn;
+                        c->slot = i;
+                        break;
+                    }
+                }
+            }
+            stopping = gw->stopping;
+            if (stopping) {
+                gw->ipv6_pending--;
+            }
+            oih_mutex_unlock(gw->mx);
+        }
+        if (stopping) {
+            oih_stream_destroy(c->conn);
+            free(c);
+            break;
+        }
         if (oih_gw_spawn(gw, ipv6_conn_thread, c, gw->cfg.handler_stack) != OIH_OK) {
             oih_mutex_lock(gw->mx);
+            if (c->slot >= 0 && c->slot < OIH_IPV6_MAX_PENDING && gw->ipv6_pending_ios[c->slot] == c->conn) {
+                gw->ipv6_pending_ios[c->slot] = NULL;
+            }
             gw->ipv6_pending--;
             oih_mutex_unlock(gw->mx);
             oih_stream_destroy(c->conn);
@@ -166,7 +198,8 @@ int oih_gateway_start_ipv6_listener(oih_gateway_t *gw)
     memset(&any, 0, sizeof(any));
     any.family = OIH_AF_INET6; /* [::]:0 */
     l->gw = gw;
-    l->listener = oih_sock_tcp_listen(&any, 0, 16);
+    oih_pal_socket_purpose("IPv6 直连监听");
+    l->listener = oih_sock_tcp_listen(&any, 0, oih_pal_socket_budget() > 0 ? 4 : 16);
     if (!l->listener || oih_sock_local_addr(l->listener, &bound) != OIH_OK || bound.port == 0) {
         OIH_LOGW(TAG, "IPv6 直连监听失败（系统可能不支持 IPv6）");
         if (l->listener) {

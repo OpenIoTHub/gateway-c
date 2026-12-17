@@ -11,6 +11,7 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "lwip/sockets.h"
+#include "pal_esp.h"
 
 /* 子网掩码（网络序的 4 字节）→ 前缀长度 */
 static uint8_t mask_bits(const uint8_t *mask)
@@ -86,20 +87,26 @@ int oih_pal_mac_address(uint8_t mac[6])
 int oih_sock_udp_join_group_on(oih_sock_t *s, const oih_addr_t *group, const oih_addr_t *ifaddr)
 {
     int fd = (int)oih_sock_native(s);
-    struct ip_mreq mreq;
     uint8_t ttl = 255; /* mDNS 要求发出的组播报文 TTL 为 255 */
 
     if (group->family != OIH_AF_INET || ifaddr->family != OIH_AF_INET) {
         return OIH_ERR;
     }
-    memset(&mreq, 0, sizeof(mreq));
-    memcpy(&mreq.imr_multiaddr, group->ip, 4);
-    memcpy(&mreq.imr_interface, ifaddr->ip, 4);
-    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+    if (oih_esp_igmp_join(fd, group->ip, ifaddr->ip) != OIH_OK) {
         return OIH_ERR;
     }
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
     return OIH_OK;
+}
+
+int oih_sock_udp_leave_group_on(oih_sock_t *s, const oih_addr_t *group, const oih_addr_t *ifaddr)
+{
+    int fd = (int)oih_sock_native(s);
+
+    if (group->family != OIH_AF_INET || ifaddr->family != OIH_AF_INET) {
+        return OIH_ERR;
+    }
+    return oih_esp_igmp_leave(fd, group->ip, ifaddr->ip);
 }
 
 int oih_sock_udp_set_multicast_if(oih_sock_t *s, const oih_addr_t *ifaddr)
