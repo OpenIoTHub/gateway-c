@@ -1,0 +1,5 @@
+# ESP32-C61 的 BOOT 键是 GPIO9，与 C3 / C6 相同。
+# 外置 PSRAM 是四线，由 sdkconfig.defaults.psram 打开；蓝牙由 sdkconfig.defaults.ble 打开。
+# 网关线程和内置网页的栈放在 PSRAM。初代 ESP32 不行：栈在片外时不能调用 Wi-Fi / ROM。
+CONFIG_OIH_APP_RESET_GPIO=9
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y

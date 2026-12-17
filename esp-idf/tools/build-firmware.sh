@@ -4,7 +4,7 @@
 #   esp-idf/tools/build-firmware.sh <芯片> [输出目录]
 #   esp-idf/tools/build-firmware.sh esp32c3 dist/firmware
 #
-# 芯片是 IDF_TARGET（esp32、esp32s2、esp32s3、esp32s31、esp32c3、esp32c6、esp32c5、esp32p4 …）。
+# 芯片是 IDF_TARGET（esp32、esp32s2、esp32s3、esp32s31、esp32c3、esp32c6、esp32c61、esp32c5、esp32p4 …）。
 # 输出目录缺省 dist/firmware，
 # 相对路径按调用时的当前目录算。已有芯片用 ESP-IDF v5.5.x，esp32s31 用 v6.1.x：
 # 已有 idf.py 就直接用，否则按 IDF_PATH 加载。
@@ -60,7 +60,7 @@ fi
 # esp32p4 的射频在协处理器上，这份发布构建只接 Wi-Fi，不附带蓝牙。
 # 其余发布芯片在配网阶段用 NimBLE。
 case "$chip" in
-  esp32s3 | esp32s31 | esp32c3 | esp32c6 | esp32c5) defaults="$defaults;sdkconfig.defaults.ble" ;;
+  esp32s3 | esp32s31 | esp32c3 | esp32c6 | esp32c61 | esp32c5) defaults="$defaults;sdkconfig.defaults.ble" ;;
 esac
 # 有外置 PSRAM 控制器的芯片才附上；C3 / C6 的 IDF 没有这块驱动。
 case "$chip" in

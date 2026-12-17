@@ -1,5 +1,5 @@
 # 有 BLE、DRAM 比初代 ESP32 宽裕的芯片打开 NimBLE。scripts/release/build-esp32.sh 只给
-# esp32s3 / esp32s31 / esp32c3 / esp32c6 / esp32c5 附上本文件。
+# esp32s3 / esp32s31 / esp32c3 / esp32c6 / esp32c61 / esp32c5 附上本文件。
 # esp32s2 没有蓝牙控制器。esp32p4 的发布构建不附上。
 # 同一份 NimBLE 两种用法，同一次开机里只有一种：
 #   配网模式：外围设备，蓝牙配网（main/prov_ble.c）。配网模式不启动网关，收下凭据就重启。

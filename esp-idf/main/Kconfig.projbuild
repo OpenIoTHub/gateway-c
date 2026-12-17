@@ -142,14 +142,14 @@ menu "OpenIoTHub gateway firmware"
         int "Factory reset button GPIO (-1 = disabled)"
         range -1 63
         default -1 if OIH_APP_NET_OPENETH
-        default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C2
+        default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61 || IDF_TARGET_ESP32C2
         default 28 if IDF_TARGET_ESP32C5
         default 35 if IDF_TARGET_ESP32P4
         default 0
         help
             低电平有效（内部上拉）。按住 2 秒后松开进入配网（不删除已保存的 Wi-Fi 和 token，
             断电再开机会继续连接原来的网络）。按住 5 秒清除全部配置（Wi-Fi、token、UUID）并重启。
-            缺省取开发板的 BOOT 键：ESP32 / S2 / S3 为 GPIO0，C2 / C3 / C6 为 GPIO9，C5 为 GPIO28，
+            缺省取开发板的 BOOT 键：ESP32 / S2 / S3 为 GPIO0，C2 / C3 / C6 / C61 为 GPIO9，C5 为 GPIO28，
             P4 为 GPIO35。S31 为 GPIO61，由 sdkconfig.defaults.esp32s31 写入
             （旧版 ESP-IDF 的 Kconfig 里没有这个目标名）。
 

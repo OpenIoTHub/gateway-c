@@ -61,7 +61,7 @@ python3 -m http.server -d dist/site 8000                     # http://localhost:
 ```
 
 本目录单向同步到公开仓库 [OpenIoTHub/gateway-c](https://github.com/OpenIoTHub/gateway-c)，在那边位于仓库根。
-`.github/workflows/firmware.yml` 只在公开仓库里运行，这是 ESP32 系列发布固件的完整流程：每次推送到 `main` 用 ESP-IDF v5.5.3 为 esp32、esp32s2、esp32s3、esp32c3、esp32c6、esp32c5、esp32p4 各编一份固件，并用 v6.1.1 编 esp32s31，拼成刷机站点，部署到 Cloudflare Pages 的 [https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/)。ESP32-P4 自己没有射频，Wi-Fi 由 ESP32-C6 协处理器经 ESP-Hosted 提供，接法与官方 ESP32-P4-Function-EV-Board 相同。ESP32-E22 是 Wi-Fi 6E 协处理器，Espressif 没有提供 ESP-IDF 目标，所以不在这份列表里。拉取请求只构建、不部署。部署要在公开仓库的 Settings → Secrets and variables → Actions 里填：
+`.github/workflows/firmware.yml` 只在公开仓库里运行，这是 ESP32 系列发布固件的完整流程：每次推送到 `main` 用 ESP-IDF v5.5.3 为 esp32、esp32s2、esp32s3、esp32c3、esp32c6、esp32c61、esp32c5、esp32p4 各编一份固件，并用 v6.1.1 编 esp32s31，拼成刷机站点，部署到 Cloudflare Pages 的 [https://flash-gateway.pages.dev/](https://flash-gateway.pages.dev/)。ESP32-P4 自己没有射频，Wi-Fi 由 ESP32-C6 协处理器经 ESP-Hosted 提供，接法与官方 ESP32-P4-Function-EV-Board 相同。ESP32-E22 是 Wi-Fi 6E 协处理器，Espressif 没有提供 ESP-IDF 目标，所以不在这份列表里。拉取请求只构建、不部署。部署要在公开仓库的 Settings → Secrets and variables → Actions 里填：
 
 | 名称 | 类型 | 说明 |
 | --- | --- | --- |

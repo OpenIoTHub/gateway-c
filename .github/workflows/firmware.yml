@@ -75,6 +75,8 @@ jobs:
             idf: v5.5.3
           - chip: esp32c6
             idf: v5.5.3
+          - chip: esp32c61
+            idf: v5.5.3
           - chip: esp32c5
             idf: v5.5.3
           - chip: esp32p4
