@@ -137,17 +137,27 @@ sparse_fetch_feed() {
 }
 
 feed_spec() {
-  awk -v target="$1" '$1 !~ /^#/ && $2 == target { print $3; exit }' feeds.conf.default
+  awk -v target="$1" '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+      i = 2
+      while (i <= NF && $i ~ /^--/) i++
+      if (i < NF && $i == target) {
+        print $(i + 1)
+        exit
+      }
+    }
+  ' feeds.conf.default
 }
 
 BASE_SPEC="$(feed_spec base)"
 PKG_SPEC="$(feed_spec packages)"
+: "${BASE_SPEC:?failed to parse base feed from feeds.conf.default}"
+: "${PKG_SPEC:?failed to parse packages feed from feeds.conf.default}"
 
 : > feeds.conf
-if [[ -n "$BASE_SPEC" ]]; then
-  sparse_fetch_feed base "$BASE_SPEC" /builder/min-base "package/"
-  echo "src-link base /builder/min-base" >> feeds.conf
-fi
+sparse_fetch_feed base "$BASE_SPEC" /builder/min-base "package/"
+echo "src-link base /builder/min-base" >> feeds.conf
 if [[ "$BUILD_LUCI" == "1" ]]; then
   sparse_fetch_feed packages "$PKG_SPEC" /builder/min-packages "libs/libssh2/" "net/cgi-io/"
 else
@@ -157,7 +167,8 @@ echo "src-link packages /builder/min-packages" >> feeds.conf
 
 if [[ "$BUILD_LUCI" == "1" ]]; then
   LUCI_SPEC="$(feed_spec luci)"
-  sparse_fetch_feed luci "$LUCI_SPEC" /builder/min-luci "/luci.mk" "modules/luci-base/" "libs/" "build/" "contrib/package/"
+  : "${LUCI_SPEC:?failed to parse luci feed from feeds.conf.default}"
+  sparse_fetch_feed luci "$LUCI_SPEC" /builder/min-luci "/luci.mk" "/LICENSE" "/NOTICE" "modules/luci-base/" "libs/" "build/" "contrib/package/"
   echo "src-link luci /builder/min-luci" >> feeds.conf
 fi
 
