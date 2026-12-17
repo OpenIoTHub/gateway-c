@@ -25,6 +25,8 @@ idf_component_register(
         "fw_update.c"
         "svc_espcam_cfg.c"
         "svc_espcam.c"
+        "svc_nas_cfg.c"
+        "svc_nas.c"
     INCLUDE_DIRS "."
     EMBED_TXTFILES "web_i18n.js" "page_index.html" "page_ota.html" "page_portal.html"
     PRIV_REQUIRES
@@ -32,6 +34,7 @@ idf_component_register(
         nvs_flash esp_netif esp_event esp_wifi esp_eth esp_timer esp_system
         esp_hw_support esp_http_server esp_http_client lwip wpa_supplicant bt
         app_update esp_app_format esp_driver_gpio mbedtls
+        fatfs sdmmc esp_driver_sdspi esp_driver_spi
 )
 
 # 只有打开外置 PSRAM 的芯片才有 esp_psram 组件。C3 / C6 没有，不能写进固定依赖。
@@ -42,6 +45,14 @@ endif()
 # 内置 ESPCAM 服务（ESP32 / ESP32-S2 / ESP32-S3）。
 if(CONFIG_OIH_APP_ESPCAM)
     idf_component_optional_requires(PRIVATE esp32-camera esp_driver_ledc)
+endif()
+
+# 内置迷你 NAS 服务的可选硬件驱动（SDMMC / USB Host MSC）。
+if(CONFIG_OIH_APP_NAS)
+    idf_component_optional_requires(PRIVATE esp_driver_sdmmc)
+endif()
+if(CONFIG_OIH_APP_NAS_USB_MSC)
+    idf_component_optional_requires(PRIVATE usb usb_host_msc)
 endif()
 
 # S3 在 esp_psram 里挂上四线/八线自动选择。--wrap 让 IDF 的调用进到 psram_auto_s3.c。

@@ -16,3 +16,8 @@ dependencies:
     version: "^2.0.15"
     rules:
       - if: "target in [esp32, esp32s2, esp32s3]"
+  ## 内置迷你 NAS 的 USB Host U 盘支持仅在具备 USB OTG 控制器的芯片上引入。
+  espressif/usb_host_msc:
+    version: "^1.1.0"
+    rules:
+      - if: "target in [esp32s2, esp32s3, esp32p4]"

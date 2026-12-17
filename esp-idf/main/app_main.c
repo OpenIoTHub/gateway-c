@@ -44,6 +44,7 @@
 #include "prov_boot.h"
 #include "provisioning.h"
 #include "svc_espcam.h"
+#include "svc_nas.h"
 #include "web_ui.h"
 
 static const char *TAG = "main";
@@ -229,6 +230,7 @@ void app_main(void)
     }
     web_ui_start(app_config_http_port());
     svc_espcam_init();
+    svc_nas_init();
     mdns_gen = app_gateway_generation();
     mdns_svc_refresh();
 

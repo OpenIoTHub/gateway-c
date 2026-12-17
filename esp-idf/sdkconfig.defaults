@@ -59,3 +59,8 @@ CONFIG_ESP_NETIF_IP_LOST_TIMER_INTERVAL=15
 
 # Matter 设备的地址经常是全局 IPv6。不开自动配置时本机只有链路本地地址，那些地址发不出去。
 CONFIG_LWIP_IPV6_AUTOCONFIG=y
+
+# ---- 迷你 NAS FATFS 长文件名与 UTF-8 支持（仅在挂载 TF 卡或 U 盘时使用） ----
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_API_ENCODING_UTF_8=y

@@ -17,6 +17,7 @@
 #include "fwd_cache.h"
 #include "net.h"
 #include "svc_espcam.h"
+#include "svc_nas.h"
 #include "oih/oih_pal.h"
 #include "oih/oih_util.h"
 #include "pal_esp.h"
@@ -207,6 +208,7 @@ void app_gateway_refresh_http_service(void)
 {
     register_http_service();
     svc_espcam_refresh_mdns();
+    svc_nas_refresh_mdns();
 }
 
 /* 网关线程、内置网页和 mDNS 在规划之后才启动，esp32c3 上实测共占约 44 KiB 片内内存 */

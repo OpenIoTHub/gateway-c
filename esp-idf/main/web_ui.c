@@ -36,6 +36,7 @@
 #include "prov_boot.h"
 #include "prov_env.h"
 #include "svc_espcam.h"
+#include "svc_nas.h"
 #include "oih/oih_net.h"
 #include "oih/oih_pal.h"
 #include "oih/oih_util.h"
@@ -878,7 +879,7 @@ static esp_err_t services_get(httpd_req_t *req)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *arr = root ? cJSON_AddArrayToObject(root, "services") : NULL;
-    cJSON *cam;
+    cJSON *cam, *nas;
 
     if (!root || !arr) {
         cJSON_Delete(root);
@@ -887,6 +888,10 @@ static esp_err_t services_get(httpd_req_t *req)
     cam = svc_espcam_status_cjson(true);
     if (cam) {
         cJSON_AddItemToArray(arr, cam);
+    }
+    nas = svc_nas_status_cjson(true);
+    if (nas) {
+        cJSON_AddItemToArray(arr, nas);
     }
     return send_cjson(req, "200 OK", root);
 }
@@ -917,6 +922,32 @@ static esp_err_t service_espcam_post(httpd_req_t *req)
     return send_cjson(req, "200 OK", resp);
 }
 
+static esp_err_t service_nas_get(httpd_req_t *req)
+{
+    return send_cjson(req, "200 OK", svc_nas_status_cjson(true));
+}
+
+static esp_err_t service_nas_post(httpd_req_t *req)
+{
+    char body[1024];
+    char err[160];
+    cJSON *resp;
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (read_body(req, body, sizeof(body)) < 0) {
+        return ESP_OK;
+    }
+    err[0] = '\0';
+    if (svc_nas_configure_json(body, err, sizeof(err)) != 0) {
+        return send_text(req, svc_nas_supported() ? "400 Bad Request" : "501 Not Implemented",
+                         err[0] ? err : "配置无效");
+    }
+    resp = svc_nas_status_cjson(false);
+    return send_cjson(req, "200 OK", resp);
+}
+
 /* ---------------- 启动 ---------------- */
 
 esp_err_t web_ui_start(int port)
@@ -929,6 +960,8 @@ esp_err_t web_ui_start(int port)
         { .uri = "/api/services", .method = HTTP_GET, .handler = services_get },
         { .uri = "/api/services/espcam", .method = HTTP_GET, .handler = service_espcam_get },
         { .uri = "/api/services/espcam", .method = HTTP_POST, .handler = service_espcam_post },
+        { .uri = "/api/services/nas", .method = HTTP_GET, .handler = service_nas_get },
+        { .uri = "/api/services/nas", .method = HTTP_POST, .handler = service_nas_post },
         { .uri = "/token", .method = HTTP_POST, .handler = token_post },
         { .uri = "/token_delete", .method = HTTP_POST, .handler = token_delete_post },
         { .uri = "/config_use", .method = HTTP_POST, .handler = config_use_post },

@@ -150,6 +150,22 @@ menu "OpenIoTHub gateway firmware"
             开启后在独立端口提供 /capture、/stream、/status、/control，并声明为 _iotdevice._tcp
             （model=cloud.iothub.devices.espcam），供云亿连“智能”列表发现并打开对应小程序。
 
+    config OIH_APP_NAS
+        bool "Built-in Mini NAS service (TFCard SPI/SDMMC and USB OTG flash drive)"
+        depends on !OIH_APP_NET_OPENETH
+        default y
+        help
+            内置可开关、可配置存储后端与引脚的迷你 NAS 服务（默认关闭，不占内存与端口）。
+            开启后在独立端口提供文件浏览、下载、上传、新建目录、重命名与删除，并声明为 _iotdevice._tcp
+            （model=cloud.iothub.services.mini-nas），供云亿连“智能”列表发现并打开对应小程序。
+
+    config OIH_APP_NAS_USB_MSC
+        bool "USB Host Mass Storage (U-disk) support for Mini NAS"
+        depends on OIH_APP_NAS && (IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4)
+        default y
+        help
+            在带 USB OTG 控制器的芯片（ESP32-S2 / ESP32-S3 / ESP32-P4）上支持挂载 FAT32 格式 U 盘。
+
     config OIH_APP_RESET_GPIO
         int "Factory reset button GPIO (-1 = disabled)"
         range -1 63

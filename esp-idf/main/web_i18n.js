@@ -144,7 +144,16 @@ var OIH_WEB = (function () {
       camPinsToggle: "GPIO pin mapping",
       camSave: "Save and apply",
       camSaved: "Saved.",
-      camPreview: "Open camera stream"
+      camPreview: "Open camera stream",
+      nasTitle: "Mini NAS (USB / TFCard)",
+      nasUnsupported: "Not enabled in this firmware.",
+      nasEnable: "Enable Mini NAS service",
+      nasReadOnly: "Read-only mode",
+      nasBackend: "Storage mode",
+      nasFreq: "Bus frequency (kHz)",
+      nasMounted: "Mounted",
+      nasWaitingUsb: "Waiting for USB drive",
+      nasUnmounted: "Not mounted"
     },
     zh: {
       name: "简体中文",
@@ -283,7 +292,16 @@ var OIH_WEB = (function () {
       camPinsToggle: "GPIO 引脚配置",
       camSave: "保存并应用",
       camSaved: "已保存并应用。",
-      camPreview: "打开摄像头页面"
+      camPreview: "打开摄像头页面",
+      nasTitle: "迷你 NAS（USB / TF 卡）",
+      nasUnsupported: "当前固件未启用内置迷你 NAS 服务。",
+      nasEnable: "开启迷你 NAS 服务",
+      nasReadOnly: "只读模式（禁止上传与删除）",
+      nasBackend: "存储模式",
+      nasFreq: "总线频率 (kHz)",
+      nasMounted: "已挂载",
+      nasWaitingUsb: "等待插入 U 盘",
+      nasUnmounted: "未挂载"
     },
     "zh-Hant": {
       name: "繁體中文",
@@ -422,7 +440,16 @@ var OIH_WEB = (function () {
       camPinsToggle: "GPIO 腳位設定",
       camSave: "儲存並套用",
       camSaved: "已儲存並套用。",
-      camPreview: "開啟攝影機頁面"
+      camPreview: "開啟攝影機頁面",
+      nasTitle: "迷你 NAS（USB / TF 卡）",
+      nasUnsupported: "目前韌體未啟用內建迷你 NAS 服務。",
+      nasEnable: "開啟迷你 NAS 服務",
+      nasReadOnly: "唯讀模式（禁止上傳與刪除）",
+      nasBackend: "儲存模式",
+      nasFreq: "匯流排頻率 (kHz)",
+      nasMounted: "已掛載",
+      nasWaitingUsb: "等待插入隨身碟",
+      nasUnmounted: "未掛載"
     },
     ja: {
       name: "日本語",
@@ -561,7 +588,16 @@ var OIH_WEB = (function () {
       camPinsToggle: "GPIO ピン設定",
       camSave: "保存して適用",
       camSaved: "保存しました。",
-      camPreview: "カメラページを開く"
+      camPreview: "カメラページを開く",
+      nasTitle: "ミニ NAS（USB / TF カード）",
+      nasUnsupported: "このファームウェアでは無効です。",
+      nasEnable: "ミニ NAS サービスを有効化",
+      nasReadOnly: "読み取り専用モード",
+      nasBackend: "ストレージ方式",
+      nasFreq: "バス周波数 (kHz)",
+      nasMounted: "マウント済み",
+      nasWaitingUsb: "USB メモリ待機中",
+      nasUnmounted: "未マウント"
     },
     ko: {
       name: "한국어",
@@ -700,7 +736,16 @@ var OIH_WEB = (function () {
       camPinsToggle: "GPIO 핀 설정",
       camSave: "저장 및 적용",
       camSaved: "저장되었습니다.",
-      camPreview: "카메라 페이지 열기"
+      camPreview: "카메라 페이지 열기",
+      nasTitle: "미니 NAS (USB / TF 카드)",
+      nasUnsupported: "이 펌웨어에서는 비활성화되어 있습니다.",
+      nasEnable: "미니 NAS 서비스 사용",
+      nasReadOnly: "읽기 전용 모드",
+      nasBackend: "저장소 모드",
+      nasFreq: "버스 주파수 (kHz)",
+      nasMounted: "마운트됨",
+      nasWaitingUsb: "USB 드라이브 대기 중",
+      nasUnmounted: "마운트 안 됨"
     }
   };
 

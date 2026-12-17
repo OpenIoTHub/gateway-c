@@ -51,6 +51,10 @@ target_include_directories(test_net_recover PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 oih_add_test(test_espcam_cfg ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_espcam_cfg.c)
 target_include_directories(test_espcam_cfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
+# ESP32 内置迷你 NAS 服务配置、路径穿越防护与 MIME 类型：纯 C99，不依赖 ESP-IDF
+oih_add_test(test_nas_cfg ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_nas_cfg.c)
+target_include_directories(test_nas_cfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
 oih_add_test(test_bufpool)
 
 # ---- 可裁剪能力的测试 ----

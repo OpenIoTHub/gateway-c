@@ -17,9 +17,11 @@
  *   GET  /ota/progress       正在进行的下载或写入。没有进行中的任务时 busy 为 false
  *   POST /ota/fetch          下载发布固件并写入。应答是一行一个 JSON 的进度
  *                            （check / download / downloaded / write / done / error）
- *   GET  /api/services       内置可扩展服务列表、运行状态与配置（ESPCAM 等）
+ *   GET  /api/services       内置可扩展服务列表、运行状态与配置（ESPCAM、迷你 NAS 等）
  *   GET  /api/services/espcam ESPCAM 服务状态、配置与开发板预设
  *   POST /api/services/espcam 保存并应用 ESPCAM 开关、端口、名称与 GPIO 引脚配置
+ *   GET  /api/services/nas   迷你 NAS 服务状态、配置与开发板预设
+ *   POST /api/services/nas   保存并应用迷你 NAS 开关、后端（TFCard/USB）、端口与 GPIO 引脚配置
  *   POST /factory_reset      恢复出厂
  *
  * 前两个路由与 gateway-go 一致。POST 路由在设置了 CONFIG_OIH_APP_WEB_PASSWORD 时需要

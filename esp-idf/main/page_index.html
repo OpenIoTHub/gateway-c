@@ -78,6 +78,23 @@ details summary{cursor:pointer;font-size:.92em;margin:6px 0;color:#444}
 <details><summary id="cam-pins-toggle">GPIO pin mapping</summary><div class="pin-grid" id="cam-pins"></div></details>
 <button id="btn-cam-save" onclick="saveCam()">Save and apply</button>
 <div id="cam-msg"></div>
+</div></div>
+<hr style="border:0;border-top:1px solid #eee;margin:14px 0">
+<div id="nas-box">
+<div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
+<b id="nas-title">Mini NAS (USB / TFCard)</b><span id="nas-badge"></span></div>
+<div id="nas-unavail" style="display:none"><small id="nas-unavail-text"></small></div>
+<div id="nas-form" style="display:none">
+<label class="chk"><input type="checkbox" id="nas-en"><span id="nas-en-lbl">Enable Mini NAS service</span></label>
+<label class="chk"><input type="checkbox" id="nas-ro"><span id="nas-ro-lbl">Read-only mode</span></label>
+<small id="nas-name-lbl">Device name</small><input id="nas-name">
+<small id="nas-port-lbl">HTTP port</small><input id="nas-port" type="number" min="1" max="65535">
+<small id="nas-preset-lbl">Board preset</small><select id="nas-preset" onchange="nasPresetChanged()"></select>
+<small id="nas-backend-lbl">Storage mode</small><select id="nas-backend" onchange="nasBackendChanged()"></select>
+<small id="nas-freq-lbl">Bus frequency (kHz)</small><input id="nas-freq" type="number" min="400" max="40000" step="1000">
+<details><summary id="nas-pins-toggle">GPIO pin mapping</summary><div class="pin-grid" id="nas-pins"></div></details>
+<button id="btn-nas-save" onclick="saveNas()">Save and apply</button>
+<div id="nas-msg"></div>
 </div></div></div>
 <div class="card" id="info">Loading…</div>
 <div id="fw-mask" hidden>
@@ -140,7 +157,19 @@ function apply() {
   setText("cam-xclk-lbl", "camXclk");
   setText("cam-pins-toggle", "camPinsToggle");
   setText("btn-cam-save", "camSave");
+  setText("nas-title", "nasTitle");
+  setText("nas-unavail-text", "nasUnsupported");
+  setText("nas-en-lbl", "nasEnable");
+  setText("nas-ro-lbl", "nasReadOnly");
+  setText("nas-name-lbl", "camName");
+  setText("nas-port-lbl", "camPort");
+  setText("nas-preset-lbl", "camPreset");
+  setText("nas-backend-lbl", "nasBackend");
+  setText("nas-freq-lbl", "nasFreq");
+  setText("nas-pins-toggle", "camPinsToggle");
+  setText("btn-nas-save", "camSave");
   renderCamMeta();
+  renderNasMeta();
   renderFw();
   if (tk) tk.placeholder = L("tokPh");
   if (manual) manual.placeholder = L("wifiManual");
@@ -379,6 +408,167 @@ function saveCam() {
       if (st) {
         camState = st;
         renderCamMeta();
+        if (msg) msg.textContent = st.error ? OIH_WEB.tr(st.error) : L("camSaved");
+      } else if (msg) {
+        msg.textContent = L("camSaved");
+      }
+    }).catch(function () {
+      if (msg) msg.textContent = L("scanFail");
+    });
+}
+var nasPinsList = ["mosi","miso","sclk","cs","clk","cmd","d0","d1","d2","d3","vbus"];
+var nasBackendLabels = {
+  sd_spi: "TFCard (SPI)",
+  sd_mmc_1bit: "TFCard (SDMMC 1-bit)",
+  sd_mmc_4bit: "TFCard (SDMMC 4-bit)",
+  usb_msc: "USB Flash Drive (OTG)"
+};
+var nasState = null;
+var nasPresets = [];
+var nasBackends = [];
+var nasFormBound = false;
+function buildNasPinGrid() {
+  var box = document.getElementById("nas-pins");
+  if (!box || box.children.length) return;
+  var h = "";
+  nasPinsList.forEach(function (k) {
+    h += '<div><label for="np-' + k + '">' + k.toUpperCase() + '</label>'
+      + '<input id="np-' + k + '" type="number" min="-1" max="48" oninput="nasPinEdited()"></div>';
+  });
+  box.innerHTML = h;
+}
+function fillNasPins(pins) {
+  buildNasPinGrid();
+  if (!pins) return;
+  nasPinsList.forEach(function (k) {
+    var el = document.getElementById("np-" + k);
+    if (el && pins[k] != null) el.value = pins[k];
+  });
+}
+function nasPinEdited() {
+  var sel = document.getElementById("nas-preset");
+  if (sel) sel.value = "custom";
+}
+function nasBackendChanged() {
+  var sel = document.getElementById("nas-preset");
+  if (sel) sel.value = "custom";
+}
+function nasPresetChanged() {
+  var sel = document.getElementById("nas-preset");
+  if (!sel) return;
+  var id = sel.value;
+  for (var i = 0; i < nasPresets.length; i++) {
+    if (nasPresets[i].id === id) {
+      var bs = document.getElementById("nas-backend");
+      if (bs && nasPresets[i].backend) bs.value = nasPresets[i].backend;
+      fillNasPins(nasPresets[i].pins);
+      break;
+    }
+  }
+}
+function renderNasMeta() {
+  var badge = document.getElementById("nas-badge");
+  var unavail = document.getElementById("nas-unavail");
+  var form = document.getElementById("nas-form");
+  var ps = document.getElementById("nas-preset");
+  var bs = document.getElementById("nas-backend");
+  if (!nasState || !badge) return;
+  if (!nasState.supported) {
+    badge.className = "bad";
+    badge.textContent = L("camStopped");
+    if (unavail) unavail.style.display = "block";
+    if (form) form.style.display = "none";
+    return;
+  }
+  if (unavail) unavail.style.display = "none";
+  if (form) form.style.display = "block";
+  if (nasState.running) {
+    badge.className = nasState.mounted ? "ok" : "";
+    var extra = nasState.mounted
+      ? L("nasMounted") + (nasState.total_bytes ? " · " + Math.round(nasState.total_bytes / 1048576) + " MB" : "")
+      : (nasState.waiting_usb ? L("nasWaitingUsb") : L("nasUnmounted"));
+    badge.textContent = L("camRunning") + " (" + extra + " · :" + nasState.port + ")";
+  } else {
+    badge.className = "bad";
+    badge.textContent = L("camStopped");
+  }
+  if (ps) {
+    var curP = ps.value || (nasState.config && nasState.config.preset) || "custom";
+    var opt = "";
+    nasPresets.forEach(function (p) {
+      opt += '<option value="' + esc(p.id) + '">' + esc(p.label) + '</option>';
+    });
+    opt += '<option value="custom">' + esc(L("camCustom")) + '</option>';
+    ps.innerHTML = opt;
+    ps.value = curP;
+  }
+  if (bs) {
+    var curB = bs.value || (nasState.config && nasState.config.backend) || "sd_spi";
+    var bopt = "";
+    nasBackends.forEach(function (b) {
+      bopt += '<option value="' + esc(b) + '">' + esc(nasBackendLabels[b] || b) + '</option>';
+    });
+    bs.innerHTML = bopt;
+    bs.value = curB;
+  }
+  if (nasState.error) {
+    var msg = document.getElementById("nas-msg");
+    if (msg) msg.textContent = OIH_WEB.tr(nasState.error);
+  }
+}
+function loadNasService() {
+  fetch("/api/services/nas", { cache: "no-store" }).then(function (r) {
+    if (!r.ok) throw new Error("nas");
+    return r.json();
+  }).then(function (s) {
+    nasState = s;
+    if (Array.isArray(s.presets)) nasPresets = s.presets;
+    if (Array.isArray(s.backends)) nasBackends = s.backends;
+    renderNasMeta();
+    if (s.supported && s.config && !nasFormBound) {
+      nasFormBound = true;
+      document.getElementById("nas-en").checked = !!s.config.enabled;
+      document.getElementById("nas-ro").checked = !!s.config.read_only;
+      document.getElementById("nas-name").value = s.config.name || "";
+      document.getElementById("nas-port").value = s.config.port || 8082;
+      document.getElementById("nas-freq").value = s.config.max_freq_khz || 20000;
+      document.getElementById("nas-preset").value = s.config.preset || "custom";
+      document.getElementById("nas-backend").value = s.config.backend || "sd_spi";
+      fillNasPins(s.config.pins);
+    }
+  }).catch(function () {});
+}
+function saveNas() {
+  var pins = {};
+  nasPinsList.forEach(function (k) {
+    var el = document.getElementById("np-" + k);
+    pins[k] = el ? parseInt(el.value, 10) : -1;
+  });
+  var body = JSON.stringify({
+    enabled: document.getElementById("nas-en").checked,
+    read_only: document.getElementById("nas-ro").checked,
+    name: document.getElementById("nas-name").value.trim(),
+    port: parseInt(document.getElementById("nas-port").value, 10),
+    preset: document.getElementById("nas-preset").value,
+    backend: document.getElementById("nas-backend").value,
+    max_freq_khz: parseInt(document.getElementById("nas-freq").value, 10),
+    pins: pins
+  });
+  var msg = document.getElementById("nas-msg");
+  if (msg) msg.textContent = L("saving");
+  fetch("/api/services/nas", { method: "POST", headers: { "Content-Type": "application/json" }, body: body })
+    .then(function (r) {
+      return r.text().then(function (t) { return { ok: r.ok, t: t }; });
+    }).then(function (x) {
+      if (!x.ok) {
+        if (msg) msg.textContent = OIH_WEB.tr(x.t);
+        return;
+      }
+      var st = null;
+      try { st = JSON.parse(x.t); } catch (e) {}
+      if (st) {
+        nasState = st;
+        renderNasMeta();
         if (msg) msg.textContent = st.error ? OIH_WEB.tr(st.error) : L("camSaved");
       } else if (msg) {
         msg.textContent = L("camSaved");
@@ -729,6 +919,7 @@ OIH_WEB.bind(document.getElementById("lang"), function () { sig = null; apply();
 apply();
 load();
 loadServices();
+loadNasService();
 checkFw();
 fwResume();
 window.addEventListener("pageshow", function () { fwResume(); });
