@@ -18,6 +18,7 @@
 
 #include "cJSON.h"
 #include "esp_event.h"
+#include "esp_idf_version.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -436,7 +437,11 @@ static esp_err_t wps_post(httpd_req_t *req)
     esp_wifi_wps_disable();
     err = esp_wifi_wps_enable(&cfg);
     if (err == ESP_OK) {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+        err = esp_wifi_wps_start();
+#else
         err = esp_wifi_wps_start(0);
+#endif
     }
     if (err != ESP_OK) {
         esp_wifi_wps_disable();

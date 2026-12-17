@@ -57,12 +57,30 @@ jobs:
     needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    # 镜像里的 ESP-IDF 在 /opt/esp/idf（IDF_PATH 已设好），版本与 esp-idf/README.md 一致
-    container: espressif/idf:v5.5.3
+    # 镜像里的 ESP-IDF 在 /opt/esp/idf（IDF_PATH 已设好）。
+    # 已有芯片保持 v5.5.3。esp32s31 从 v6.1 起才进入 ESP-IDF，单独用 v6.1.1。
+    # esp32e22 是 Wi-Fi 6E 协处理器，Espressif 没有提供 ESP-IDF 目标，不能在这里编。
+    container: espressif/idf:${{ matrix.idf }}
     strategy:
       fail-fast: false
       matrix:
-        chip: [esp32, esp32s2, esp32s3, esp32c3, esp32c6, esp32c5]
+        include:
+          - chip: esp32
+            idf: v5.5.3
+          - chip: esp32s2
+            idf: v5.5.3
+          - chip: esp32s3
+            idf: v5.5.3
+          - chip: esp32c3
+            idf: v5.5.3
+          - chip: esp32c6
+            idf: v5.5.3
+          - chip: esp32c5
+            idf: v5.5.3
+          - chip: esp32p4
+            idf: v5.5.3
+          - chip: esp32s31
+            idf: v6.1.1
     steps:
       - uses: actions/checkout@v4
       - name: 构建

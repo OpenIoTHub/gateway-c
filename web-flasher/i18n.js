@@ -49,7 +49,7 @@
         colFactory: "Full image (esptool)",
         chipsLoading: "Loading…",
         chipsNote:
-          "Firmware is built for 4 MB of flash. The ESP32-S3, C3, C6 and C5 builds include Bluetooth provisioning; the original ESP32 and ESP32-S2 builds do not (the S2 has no Bluetooth).",
+          "Firmware is built for 4 MB of flash. The ESP32-S3, S31, C3, C6 and C5 builds include Bluetooth provisioning. The original ESP32 and the ESP32-S2 do not. The ESP32-P4 has no radio of its own: Wi-Fi comes from an ESP32-C6 coprocessor, and that build has no Bluetooth.",
         setupTitle: "After flashing: join your Wi-Fi",
         setupSteps: [
           "On startup the board opens a hotspot named {c}OIH-Gateway-XXXX{/c}. Join it from a phone and the setup page should open on its own. If it does not, open {c}http://192.168.4.1/{/c}.",
@@ -103,7 +103,7 @@
         colApp: "升级包（网页 OTA 用）",
         colFactory: "整片镜像（esptool 用）",
         chipsLoading: "正在读取…",
-        chipsNote: "固件按 4 MB Flash 编译。ESP32-S3 / C3 / C6 / C5 的固件带蓝牙配网，初代 ESP32 和 ESP32-S2 没有（S2 没有蓝牙）。",
+        chipsNote: "固件按 4 MB Flash 编译。ESP32-S3 / S31 / C3 / C6 / C5 带蓝牙配网。初代 ESP32 和 ESP32-S2 没有。ESP32-P4 自己没有射频，Wi-Fi 由 ESP32-C6 协处理器提供，这份固件不带蓝牙。",
         setupTitle: "刷完之后：配网",
         setupSteps: [
           "开发板启动后会开一个名为 {c}OIH-Gateway-XXXX{/c} 的热点。手机连上它，配网页面会自动弹出；没弹出就打开 {c}http://192.168.4.1/{/c}。",
@@ -160,7 +160,7 @@
         colFactory: "全体イメージ（esptool）",
         chipsLoading: "読み込み中…",
         chipsNote:
-          "ファームウェアは 4 MB の Flash 向けです。ESP32-S3 / C3 / C6 / C5 には Bluetooth での初期設定が含まれ、初代 ESP32 と ESP32-S2 にはありません（S2 には Bluetooth がありません）。",
+          "ファームウェアは 4 MB の Flash 向けです。ESP32-S3 / S31 / C3 / C6 / C5 には Bluetooth での初期設定が含まれ、初代 ESP32 と ESP32-S2 にはありません。ESP32-P4 自体に無線はなく、Wi-Fi は ESP32-C6 コプロセッサが提供し、このビルドに Bluetooth はありません。",
         setupTitle: "書き込み後：Wi-Fi の設定",
         setupSteps: [
           "起動すると {c}OIH-Gateway-XXXX{/c} というアクセスポイントが開きます。スマートフォンで接続すると設定ページが自動で開きます。開かない場合は {c}http://192.168.4.1/{/c} を開いてください。",
@@ -217,7 +217,7 @@
         colFactory: "Imagen completa (esptool)",
         chipsLoading: "Cargando…",
         chipsNote:
-          "El firmware está compilado para 4 MB de Flash. Las compilaciones de ESP32-S3, C3, C6 y C5 incluyen el aprovisionamiento por Bluetooth; las del ESP32 original y del ESP32-S2, no (el S2 no tiene Bluetooth).",
+          "El firmware está compilado para 4 MB de Flash. Las compilaciones de ESP32-S3, S31, C3, C6 y C5 incluyen el aprovisionamiento por Bluetooth; las del ESP32 original y del ESP32-S2, no. El ESP32-P4 no tiene radio propia: el Wi-Fi lo aporta un coprocesador ESP32-C6 y esa compilación no tiene Bluetooth.",
         setupTitle: "Después de grabar: conectar el Wi-Fi",
         setupSteps: [
           "Al arrancar, la placa abre un punto de acceso llamado {c}OIH-Gateway-XXXX{/c}. Conéctate con el teléfono y la página de configuración debería abrirse sola. Si no, abre {c}http://192.168.4.1/{/c}.",
@@ -275,7 +275,7 @@
         colFactory: "Komplettabbild (esptool)",
         chipsLoading: "Wird geladen…",
         chipsNote:
-          "Die Firmware ist für 4 MB Flash gebaut. Die Varianten für ESP32-S3, C3, C6 und C5 enthalten die Bluetooth-Einrichtung, die für den ursprünglichen ESP32 und den ESP32-S2 nicht (der S2 hat kein Bluetooth).",
+          "Die Firmware ist für 4 MB Flash gebaut. Die Varianten für ESP32-S3, S31, C3, C6 und C5 enthalten die Bluetooth-Einrichtung, die für den ursprünglichen ESP32 und den ESP32-S2 nicht. Der ESP32-P4 hat kein eigenes Funkteil: WLAN kommt von einem ESP32-C6-Koprozessor, und diese Variante hat kein Bluetooth.",
         setupTitle: "Nach dem Flashen: WLAN einrichten",
         setupSteps: [
           "Nach dem Start öffnet das Board einen Hotspot namens {c}OIH-Gateway-XXXX{/c}. Verbinde das Telefon damit; die Einrichtungsseite sollte von selbst aufgehen. Sonst {c}http://192.168.4.1/{/c} öffnen.",
@@ -330,7 +330,7 @@
         colApp: "更新套件（網頁 OTA 用）",
         colFactory: "完整映像（esptool 用）",
         chipsLoading: "正在讀取…",
-        chipsNote: "韌體依 4 MB Flash 編譯。ESP32-S3 / C3 / C6 / C5 的韌體含藍牙配網，初代 ESP32 和 ESP32-S2 沒有（S2 沒有藍牙）。",
+        chipsNote: "韌體依 4 MB Flash 編譯。ESP32-S3 / S31 / C3 / C6 / C5 含藍牙配網。初代 ESP32 和 ESP32-S2 沒有。ESP32-P4 自己沒有射頻，Wi-Fi 由 ESP32-C6 協同處理器提供，這份韌體不含藍牙。",
         setupTitle: "燒錄之後：配網",
         setupSteps: [
           "開發板啟動後會開啟名為 {c}OIH-Gateway-XXXX{/c} 的熱點。手機連上它，配網頁面會自動跳出；沒跳出就開啟 {c}http://192.168.4.1/{/c}。",
@@ -387,7 +387,7 @@
         colFactory: "전체 이미지 (esptool)",
         chipsLoading: "읽는 중…",
         chipsNote:
-          "펌웨어는 4 MB Flash용으로 빌드되어 있습니다. ESP32-S3 / C3 / C6 / C5에는 블루투스 프로비저닝이 들어 있고, 초기의 ESP32와 ESP32-S2에는 없습니다(S2에는 블루투스가 없습니다).",
+          "펌웨어는 4 MB Flash용으로 빌드되어 있습니다. ESP32-S3 / S31 / C3 / C6 / C5에는 블루투스 프로비저닝이 들어 있고, 초기의 ESP32와 ESP32-S2에는 없습니다. ESP32-P4에는 자체 무선이 없고 Wi-Fi는 ESP32-C6 코프로세서가 제공하며, 이 빌드에는 블루투스가 없습니다.",
         setupTitle: "굽은 다음: Wi-Fi 설정",
         setupSteps: [
           "보드가 켜지면 {c}OIH-Gateway-XXXX{/c}라는 핫스팟이 열립니다. 휴대폰으로 연결하면 설정 페이지가 저절로 열립니다. 열리지 않으면 {c}http://192.168.4.1/{/c}을 여세요.",
@@ -444,7 +444,7 @@
         colFactory: "Image complète (esptool)",
         chipsLoading: "Chargement…",
         chipsNote:
-          "Le firmware est compilé pour 4 Mo de Flash. Les versions ESP32-S3, C3, C6 et C5 incluent l'appairage Bluetooth ; celles de l'ESP32 d'origine et de l'ESP32-S2, non (le S2 n'a pas de Bluetooth).",
+          "Le firmware est compilé pour 4 Mo de Flash. Les versions ESP32-S3, S31, C3, C6 et C5 incluent l'appairage Bluetooth ; celles de l'ESP32 d'origine et de l'ESP32-S2, non. L'ESP32-P4 n'a pas de radio propre : le Wi-Fi vient d'un coprocesseur ESP32-C6, et cette version n'a pas de Bluetooth.",
         setupTitle: "Après le flash : rejoindre le Wi-Fi",
         setupSteps: [
           "Au démarrage, la carte ouvre un point d'accès nommé {c}OIH-Gateway-XXXX{/c}. Connecte-toi avec un téléphone et la page de configuration devrait s'ouvrir seule. Sinon, ouvre {c}http://192.168.4.1/{/c}.",
@@ -502,7 +502,7 @@
         colFactory: "Imagem completa (esptool)",
         chipsLoading: "Carregando…",
         chipsNote:
-          "O firmware é compilado para 4 MB de Flash. As versões ESP32-S3, C3, C6 e C5 incluem a configuração por Bluetooth; as do ESP32 original e do ESP32-S2, não (o S2 não tem Bluetooth).",
+          "O firmware é compilado para 4 MB de Flash. As versões ESP32-S3, S31, C3, C6 e C5 incluem a configuração por Bluetooth; as do ESP32 original e do ESP32-S2, não. O ESP32-P4 não tem rádio próprio: o Wi-Fi vem de um coprocessador ESP32-C6, e essa versão não tem Bluetooth.",
         setupTitle: "Depois de gravar: entrar no Wi-Fi",
         setupSteps: [
           "Ao ligar, a placa abre um ponto de acesso chamado {c}OIH-Gateway-XXXX{/c}. Conecte o celular a ele e a página de configuração deve abrir sozinha. Se não abrir, acesse {c}http://192.168.4.1/{/c}.",
@@ -559,7 +559,7 @@
         colFactory: "Полный образ (esptool)",
         chipsLoading: "Загрузка…",
         chipsNote:
-          "Прошивка собрана под Flash на 4 МБ. Сборки ESP32-S3, C3, C6 и C5 включают настройку по Bluetooth, сборки исходного ESP32 и ESP32-S2 — нет (у S2 нет Bluetooth).",
+          "Прошивка собрана под Flash на 4 МБ. Сборки ESP32-S3, S31, C3, C6 и C5 включают настройку по Bluetooth, сборки исходного ESP32 и ESP32-S2 — нет. У ESP32-P4 нет своего радио: Wi-Fi даёт сопроцессор ESP32-C6, и в этой сборке нет Bluetooth.",
         setupTitle: "После записи: подключение к Wi-Fi",
         setupSteps: [
           "При запуске плата открывает точку доступа {c}OIH-Gateway-XXXX{/c}. Подключитесь к ней с телефона — страница настройки должна открыться сама. Если нет, откройте {c}http://192.168.4.1/{/c}.",
@@ -618,7 +618,7 @@
         colFactory: "الصورة الكاملة (esptool)",
         chipsLoading: "جارٍ التحميل…",
         chipsNote:
-          "البرنامج مبني لذاكرة Flash بحجم 4 ميغابايت. إصدارات ESP32-S3 وC3 وC6 وC5 تتضمن التهيئة عبر Bluetooth، أما ESP32 الأصلي وESP32-S2 فلا (S2 بلا Bluetooth).",
+          "البرنامج مبني لذاكرة Flash بحجم 4 ميغابايت. إصدارات ESP32-S3 وS31 وC3 وC6 وC5 تتضمن التهيئة عبر Bluetooth، أما ESP32 الأصلي وESP32-S2 فلا. ESP32-P4 بلا راديو خاص: تأتي Wi-Fi من معالج مساعد ESP32-C6، وهذا الإصدار بلا Bluetooth.",
         setupTitle: "بعد التثبيت: الاتصال بشبكة Wi-Fi",
         setupSteps: [
           "عند التشغيل تفتح اللوحة نقطة اتصال باسم {c}OIH-Gateway-XXXX{/c}. اتصل بها من الهاتف ويُفترض أن تُفتح صفحة الإعداد وحدها. إن لم تُفتح، افتح {c}http://192.168.4.1/{/c}.",
@@ -675,7 +675,7 @@
         colFactory: "पूरी इमेज (esptool)",
         chipsLoading: "लोड हो रहा है…",
         chipsNote:
-          "फ़र्मवेयर 4 MB Flash के लिए बना है। ESP32-S3, C3, C6 और C5 वाले बिल्ड में Bluetooth सेटिंग है; मूल ESP32 और ESP32-S2 वाले में नहीं (S2 में Bluetooth नहीं है)।",
+          "फ़र्मवेयर 4 MB Flash के लिए बना है। ESP32-S3, S31, C3, C6 और C5 वाले बिल्ड में Bluetooth सेटिंग है; मूल ESP32 और ESP32-S2 वाले में नहीं। ESP32-P4 का अपना रेडियो नहीं है: Wi-Fi ESP32-C6 कोप्रोसेसर से आता है, और इस बिल्ड में Bluetooth नहीं है।",
         setupTitle: "फ़्लैश के बाद: Wi-Fi से जुड़ें",
         setupSteps: [
           "चालू होने पर बोर्ड {c}OIH-Gateway-XXXX{/c} नाम का हॉटस्पॉट खोलता है। फ़ोन से जुड़ें, सेटअप पेज अपने आप खुल जाना चाहिए। न खुले तो {c}http://192.168.4.1/{/c} खोलें।",
@@ -732,7 +732,7 @@
         colFactory: "Citra lengkap (esptool)",
         chipsLoading: "Memuat…",
         chipsNote:
-          "Firmware dibuat untuk Flash 4 MB. Build ESP32-S3, C3, C6, dan C5 menyertakan penyediaan lewat Bluetooth; build ESP32 generasi pertama dan ESP32-S2 tidak (S2 tidak punya Bluetooth).",
+          "Firmware dibuat untuk Flash 4 MB. Build ESP32-S3, S31, C3, C6, dan C5 menyertakan penyediaan lewat Bluetooth; build ESP32 generasi pertama dan ESP32-S2 tidak. ESP32-P4 tidak punya radio sendiri: Wi-Fi datang dari koprosesor ESP32-C6, dan build ini tidak punya Bluetooth.",
         setupTitle: "Setelah flash: sambungkan ke Wi-Fi",
         setupSteps: [
           "Saat menyala, papan membuka hotspot bernama {c}OIH-Gateway-XXXX{/c}. Sambungkan ponsel ke hotspot itu dan halaman pengaturan seharusnya terbuka sendiri. Jika tidak, buka {c}http://192.168.4.1/{/c}.",
@@ -789,7 +789,7 @@
         colFactory: "Ảnh đầy đủ (esptool)",
         chipsLoading: "Đang tải…",
         chipsNote:
-          "Firmware được biên dịch cho Flash 4 MB. Bản ESP32-S3, C3, C6 và C5 có cấu hình qua Bluetooth; bản ESP32 đời đầu và ESP32-S2 thì không (S2 không có Bluetooth).",
+          "Firmware được biên dịch cho Flash 4 MB. Bản ESP32-S3, S31, C3, C6 và C5 có cấu hình qua Bluetooth; bản ESP32 đời đầu và ESP32-S2 thì không. ESP32-P4 không có sóng riêng: Wi-Fi do bộ xử lý phụ ESP32-C6 cung cấp, và bản này không có Bluetooth.",
         setupTitle: "Sau khi nạp: vào Wi-Fi",
         setupSteps: [
           "Khi khởi động, mạch mở một điểm truy cập tên {c}OIH-Gateway-XXXX{/c}. Điện thoại kết nối vào đó thì trang cấu hình sẽ tự mở. Nếu không, hãy mở {c}http://192.168.4.1/{/c}.",
@@ -846,7 +846,7 @@
         colFactory: "Tam imaj (esptool)",
         chipsLoading: "Yükleniyor…",
         chipsNote:
-          "Yazılım 4 MB Flash için derlenmiştir. ESP32-S3, C3, C6 ve C5 derlemeleri Bluetooth ile kurulumu içerir; ilk ESP32 ve ESP32-S2 derlemeleri içermez (S2'de Bluetooth yoktur).",
+          "Yazılım 4 MB Flash için derlenmiştir. ESP32-S3, S31, C3, C6 ve C5 derlemeleri Bluetooth ile kurulumu içerir; ilk ESP32 ve ESP32-S2 derlemeleri içermez. ESP32-P4'ün kendi radyosu yoktur: Wi-Fi bir ESP32-C6 yardımcı işlemcisinden gelir ve bu derlemede Bluetooth yoktur.",
         setupTitle: "Yazdıktan sonra: Wi-Fi'ye bağlanın",
         setupSteps: [
           "Açılınca kart {c}OIH-Gateway-XXXX{/c} adlı bir erişim noktası açar. Telefonla bağlanın; kurulum sayfası kendiliğinden açılmalıdır. Açılmazsa {c}http://192.168.4.1/{/c} adresini açın.",
@@ -904,7 +904,7 @@
         colFactory: "Immagine completa (esptool)",
         chipsLoading: "Caricamento…",
         chipsNote:
-          "Il firmware è compilato per 4 MB di Flash. Le build ESP32-S3, C3, C6 e C5 includono la configurazione Bluetooth; quelle dell'ESP32 originale e dell'ESP32-S2 no (l'S2 non ha il Bluetooth).",
+          "Il firmware è compilato per 4 MB di Flash. Le build ESP32-S3, S31, C3, C6 e C5 includono la configurazione Bluetooth; quelle dell'ESP32 originale e dell'ESP32-S2 no. L'ESP32-P4 non ha una radio propria: il Wi-Fi arriva da un coprocessore ESP32-C6 e questa build non ha il Bluetooth.",
         setupTitle: "Dopo il flash: collegati al Wi-Fi",
         setupSteps: [
           "All'avvio la scheda apre un hotspot chiamato {c}OIH-Gateway-XXXX{/c}. Collegati con il telefono e la pagina di configurazione dovrebbe aprirsi da sola. Altrimenti apri {c}http://192.168.4.1/{/c}.",
@@ -961,7 +961,7 @@
         colFactory: "Pełny obraz (esptool)",
         chipsLoading: "Wczytywanie…",
         chipsNote:
-          "Oprogramowanie jest zbudowane pod 4 MB Flash. Wersje ESP32-S3, C3, C6 i C5 zawierają konfigurację przez Bluetooth; wersje pierwotnego ESP32 i ESP32-S2 jej nie mają (S2 nie ma Bluetooth).",
+          "Oprogramowanie jest zbudowane pod 4 MB Flash. Wersje ESP32-S3, S31, C3, C6 i C5 zawierają konfigurację przez Bluetooth; wersje pierwotnego ESP32 i ESP32-S2 jej nie mają. ESP32-P4 nie ma własnego radia: Wi-Fi zapewnia koprocesor ESP32-C6, a ta wersja nie ma Bluetooth.",
         setupTitle: "Po wgraniu: połącz z Wi-Fi",
         setupSteps: [
           "Po starcie płytka otwiera hotspot o nazwie {c}OIH-Gateway-XXXX{/c}. Połącz się z niego telefonem, a strona konfiguracji powinna otworzyć się sama. Jeśli nie, otwórz {c}http://192.168.4.1/{/c}.",
@@ -1018,7 +1018,7 @@
         colFactory: "Volledige image (esptool)",
         chipsLoading: "Laden…",
         chipsNote:
-          "De firmware is gebouwd voor 4 MB Flash. De builds voor ESP32-S3, C3, C6 en C5 bevatten Bluetooth-configuratie; die voor de oorspronkelijke ESP32 en de ESP32-S2 niet (de S2 heeft geen Bluetooth).",
+          "De firmware is gebouwd voor 4 MB Flash. De builds voor ESP32-S3, S31, C3, C6 en C5 bevatten Bluetooth-configuratie; die voor de oorspronkelijke ESP32 en de ESP32-S2 niet. De ESP32-P4 heeft geen eigen radio: wifi komt van een ESP32-C6-coprocessor, en deze build heeft geen Bluetooth.",
         setupTitle: "Na het flashen: verbind met wifi",
         setupSteps: [
           "Bij het opstarten opent het board een hotspot met de naam {c}OIH-Gateway-XXXX{/c}. Verbind je telefoon ermee; de instelpagina hoort vanzelf te openen. Doet hij dat niet, open dan {c}http://192.168.4.1/{/c}.",
@@ -1075,7 +1075,7 @@
         colFactory: "อิมเมจทั้งก้อน (esptool)",
         chipsLoading: "กำลังโหลด…",
         chipsNote:
-          "เฟิร์มแวร์สร้างสำหรับ Flash ขนาด 4 MB รุ่น ESP32-S3, C3, C6 และ C5 มีการตั้งค่าผ่านบลูทูธ ส่วน ESP32 รุ่นแรกและ ESP32-S2 ไม่มี (S2 ไม่มีบลูทูธ)",
+          "เฟิร์มแวร์สร้างสำหรับ Flash ขนาด 4 MB รุ่น ESP32-S3, S31, C3, C6 และ C5 มีการตั้งค่าผ่านบลูทูธ ส่วน ESP32 รุ่นแรกและ ESP32-S2 ไม่มี ESP32-P4 ไม่มีวิทยุในตัว Wi-Fi มาจากโคโปรเซสเซอร์ ESP32-C6 และรุ่นนี้ไม่มีบลูทูธ",
         setupTitle: "หลังเขียนเสร็จ: เชื่อม Wi-Fi",
         setupSteps: [
           "เมื่อเปิดเครื่อง บอร์ดจะเปิดฮอตสปอตชื่อ {c}OIH-Gateway-XXXX{/c} เชื่อมจากโทรศัพท์แล้วหน้าตั้งค่าควรเปิดขึ้นเอง ถ้าไม่เปิด ให้เปิด {c}http://192.168.4.1/{/c}",
@@ -1132,7 +1132,7 @@
         colFactory: "Повний образ (esptool)",
         chipsLoading: "Завантаження…",
         chipsNote:
-          "Прошивку зібрано під Flash на 4 МБ. Збірки ESP32-S3, C3, C6 і C5 містять налаштування через Bluetooth, збірки початкового ESP32 і ESP32-S2 — ні (у S2 немає Bluetooth).",
+          "Прошивку зібрано під Flash на 4 МБ. Збірки ESP32-S3, S31, C3, C6 і C5 містять налаштування через Bluetooth, збірки початкового ESP32 і ESP32-S2 — ні. ESP32-P4 не має власного радіо: Wi-Fi дає співпроцесор ESP32-C6, і в цій збірці немає Bluetooth.",
         setupTitle: "Після запису: підключення до Wi-Fi",
         setupSteps: [
           "Під час запуску плата відкриває точку доступу {c}OIH-Gateway-XXXX{/c}. Підключіться до неї з телефона — сторінка налаштування має відкритися сама. Якщо ні, відкрийте {c}http://192.168.4.1/{/c}.",
@@ -1189,7 +1189,7 @@
         colFactory: "Fullständig avbildning (esptool)",
         chipsLoading: "Läser in…",
         chipsNote:
-          "Firmwaren är byggd för 4 MB Flash. Byggena för ESP32-S3, C3, C6 och C5 innehåller Bluetooth-konfiguration; byggena för den ursprungliga ESP32 och ESP32-S2 gör det inte (S2 har ingen Bluetooth).",
+          "Firmwaren är byggd för 4 MB Flash. Byggena för ESP32-S3, S31, C3, C6 och C5 innehåller Bluetooth-konfiguration; byggena för den ursprungliga ESP32 och ESP32-S2 gör det inte. ESP32-P4 har ingen egen radio: wifi kommer från en ESP32-C6-coprocessor, och det bygget har ingen Bluetooth.",
         setupTitle: "Efter flashningen: anslut till wifi",
         setupSteps: [
           "Vid start öppnar kortet en surfzon som heter {c}OIH-Gateway-XXXX{/c}. Anslut med telefonen så bör inställningssidan öppnas av sig själv. Annars öppnar du {c}http://192.168.4.1/{/c}.",
@@ -1246,7 +1246,7 @@
         colFactory: "Imagine completă (esptool)",
         chipsLoading: "Se încarcă…",
         chipsNote:
-          "Firmware-ul este compilat pentru 4 MB de Flash. Variantelor ESP32-S3, C3, C6 și C5 le este inclusă configurarea prin Bluetooth; variantelor ESP32 originală și ESP32-S2, nu (S2 nu are Bluetooth).",
+          "Firmware-ul este compilat pentru 4 MB de Flash. Variantelor ESP32-S3, S31, C3, C6 și C5 le este inclusă configurarea prin Bluetooth; variantelor ESP32 originală și ESP32-S2, nu. ESP32-P4 nu are radio propriu: Wi-Fi vine de la un coprocesor ESP32-C6, iar această variantă nu are Bluetooth.",
         setupTitle: "După scriere: conectează-te la Wi-Fi",
         setupSteps: [
           "La pornire, placa deschide un hotspot numit {c}OIH-Gateway-XXXX{/c}. Conectează-te de pe telefon și pagina de configurare ar trebui să se deschidă singură. Dacă nu, deschide {c}http://192.168.4.1/{/c}.",
@@ -1303,7 +1303,7 @@
         colFactory: "Úplný obraz (esptool)",
         chipsLoading: "Načítání…",
         chipsNote:
-          "Firmware je sestaven pro 4 MB Flash. Sestavení ESP32-S3, C3, C6 a C5 obsahují nastavení přes Bluetooth; sestavení původního ESP32 a ESP32-S2 ne (S2 nemá Bluetooth).",
+          "Firmware je sestaven pro 4 MB Flash. Sestavení ESP32-S3, S31, C3, C6 a C5 obsahují nastavení přes Bluetooth; sestavení původního ESP32 a ESP32-S2 ne. ESP32-P4 nemá vlastní rádio: Wi-Fi zajišťuje koprocesor ESP32-C6 a toto sestavení nemá Bluetooth.",
         setupTitle: "Po nahrání: připojení k Wi-Fi",
         setupSteps: [
           "Po spuštění deska otevře hotspot s názvem {c}OIH-Gateway-XXXX{/c}. Připojte se k němu telefonem a stránka nastavení by se měla otevřít sama. Pokud ne, otevřete {c}http://192.168.4.1/{/c}.",
@@ -1360,7 +1360,7 @@
         colFactory: "Πλήρης εικόνα (esptool)",
         chipsLoading: "Φόρτωση…",
         chipsNote:
-          "Το υλικολογισμικό είναι χτισμένο για Flash 4 MB. Οι εκδόσεις ESP32-S3, C3, C6 και C5 περιλαμβάνουν ρύθμιση μέσω Bluetooth· οι εκδόσεις του αρχικού ESP32 και του ESP32-S2 όχι (το S2 δεν έχει Bluetooth).",
+          "Το υλικολογισμικό είναι χτισμένο για Flash 4 MB. Οι εκδόσεις ESP32-S3, S31, C3, C6 και C5 περιλαμβάνουν ρύθμιση μέσω Bluetooth· οι εκδόσεις του αρχικού ESP32 και του ESP32-S2 όχι. Το ESP32-P4 δεν έχει δικό του ραδιόφωνο: το Wi-Fi έρχεται από συνεπεξεργαστή ESP32-C6 και αυτή η έκδοση δεν έχει Bluetooth.",
         setupTitle: "Μετά την εγγραφή: σύνδεση στο Wi-Fi",
         setupSteps: [
           "Κατά την εκκίνηση η πλακέτα ανοίγει ένα hotspot με όνομα {c}OIH-Gateway-XXXX{/c}. Συνδεθείτε από το τηλέφωνο και η σελίδα ρύθμισης θα πρέπει να ανοίξει μόνη της. Αν όχι, ανοίξτε το {c}http://192.168.4.1/{/c}.",
@@ -1417,7 +1417,7 @@
         colFactory: "সম্পূর্ণ ইমেজ (esptool)",
         chipsLoading: "লোড হচ্ছে…",
         chipsNote:
-          "ফার্মওয়্যার 4 MB Flash-এর জন্য তৈরি। ESP32-S3, C3, C6 ও C5 বিল্ডে ব্লুটুথ সেটআপ আছে; আসল ESP32 এবং ESP32-S2 বিল্ডে নেই (S2-তে Bluetooth নেই)।",
+          "ফার্মওয়্যার 4 MB Flash-এর জন্য তৈরি। ESP32-S3, S31, C3, C6 ও C5 বিল্ডে ব্লুটুথ সেটআপ আছে; আসল ESP32 এবং ESP32-S2 বিল্ডে নেই। ESP32-P4-এর নিজস্ব রেডিও নেই: Wi-Fi আসে ESP32-C6 কোপ্রসেসর থেকে, এবং এই বিল্ডে Bluetooth নেই।",
         setupTitle: "ফ্ল্যাশের পর: Wi-Fi-তে যুক্ত হোন",
         setupSteps: [
           "চালু হলে বোর্ড {c}OIH-Gateway-XXXX{/c} নামের একটি হটস্পট খোলে। ফোন থেকে যুক্ত হোন, সেটআপ পাতা নিজে থেকে খুলবে। না খুললে {c}http://192.168.4.1/{/c} খুলুন।",
@@ -1474,7 +1474,7 @@
         colFactory: "Fuldt aftryk (esptool)",
         chipsLoading: "Indlæser…",
         chipsNote:
-          "Firmwaren er bygget til 4 MB Flash. Byggene til ESP32-S3, C3, C6 og C5 indeholder Bluetooth-klargøring; byggene til den oprindelige ESP32 og ESP32-S2 gør ikke (S2 har ikke Bluetooth).",
+          "Firmwaren er bygget til 4 MB Flash. Byggene til ESP32-S3, S31, C3, C6 og C5 indeholder Bluetooth-klargøring; byggene til den oprindelige ESP32 og ESP32-S2 gør ikke. ESP32-P4 har ingen egen radio: wi-fi kommer fra en ESP32-C6-coprocessor, og dette byg har ikke Bluetooth.",
         setupTitle: "Efter flash: opret forbindelse til wi-fi",
         setupSteps: [
           "Ved start åbner boardet et hotspot ved navn {c}OIH-Gateway-XXXX{/c}. Forbind telefonen til det, så bør opsætningssiden åbne af sig selv. Ellers åbn {c}http://192.168.4.1/{/c}.",
@@ -1531,7 +1531,7 @@
         colFactory: "Fullt avtrykk (esptool)",
         chipsLoading: "Laster…",
         chipsNote:
-          "Fastvaren er bygd for 4 MB Flash. Byggene for ESP32-S3, C3, C6 og C5 har Bluetooth-klargjøring; byggene for den opprinnelige ESP32 og ESP32-S2 har det ikke (S2 har ikke Bluetooth).",
+          "Fastvaren er bygd for 4 MB Flash. Byggene for ESP32-S3, S31, C3, C6 og C5 har Bluetooth-klargjøring; byggene for den opprinnelige ESP32 og ESP32-S2 har det ikke. ESP32-P4 har ingen egen radio: wifi kommer fra en ESP32-C6-koprosessor, og dette bygget har ikke Bluetooth.",
         setupTitle: "Etter flashing: koble til wifi",
         setupSteps: [
           "Ved oppstart åpner kortet et tilgangspunkt som heter {c}OIH-Gateway-XXXX{/c}. Koble til med telefonen, så skal oppsettsiden åpne seg selv. Hvis ikke, åpne {c}http://192.168.4.1/{/c}.",
@@ -1588,7 +1588,7 @@
         colFactory: "Täydellinen näköistiedosto (esptool)",
         chipsLoading: "Ladataan…",
         chipsNote:
-          "Laiteohjelmisto on koottu 4 MB:n Flashille. ESP32-S3-, C3-, C6- ja C5-koonnokset sisältävät Bluetooth-käyttöönoton; alkuperäisen ESP32:n ja ESP32-S2:n koonnokset eivät (S2:ssa ei ole Bluetoothia).",
+          "Laiteohjelmisto on koottu 4 MB:n Flashille. ESP32-S3-, S31-, C3-, C6- ja C5-koonnokset sisältävät Bluetooth-käyttöönoton; alkuperäisen ESP32:n ja ESP32-S2:n koonnokset eivät. ESP32-P4:llä ei ole omaa radiota: Wi-Fi tulee ESP32-C6-apuprosessorilta, eikä tässä koonnoksessa ole Bluetoothia.",
         setupTitle: "Flashauksen jälkeen: yhdistä Wi-Fiin",
         setupSteps: [
           "Käynnistyessään levy avaa tukiaseman nimeltä {c}OIH-Gateway-XXXX{/c}. Yhdistä siihen puhelimella, niin asetussivun pitäisi avautua itsestään. Jos ei, avaa {c}http://192.168.4.1/{/c}.",
@@ -1645,7 +1645,7 @@
         colFactory: "Teljes kép (esptool)",
         chipsLoading: "Betöltés…",
         chipsNote:
-          "A firmware 4 MB-os Flash-re készült. Az ESP32-S3, C3, C6 és C5 változat tartalmaz Bluetooth-beállítást; az eredeti ESP32 és az ESP32-S2 változat nem (az S2-nek nincs Bluetoothja).",
+          "A firmware 4 MB-os Flash-re készült. Az ESP32-S3, S31, C3, C6 és C5 változat tartalmaz Bluetooth-beállítást; az eredeti ESP32 és az ESP32-S2 változat nem. Az ESP32-P4-nek nincs saját rádiója: a Wi-Fi egy ESP32-C6 társprocesszortól jön, és ebben a változatban nincs Bluetooth.",
         setupTitle: "Írás után: csatlakozás a Wi-Fi-hez",
         setupSteps: [
           "Induláskor a lapka egy {c}OIH-Gateway-XXXX{/c} nevű hotspotot nyit. Csatlakozzon rá a telefonnal, és a beállítóoldal magától megnyílik. Ha nem, nyissa meg a {c}http://192.168.4.1/{/c} címet.",
@@ -1702,7 +1702,7 @@
         colFactory: "Imej penuh (esptool)",
         chipsLoading: "Memuatkan…",
         chipsNote:
-          "Perisian tegar dibina untuk Flash 4 MB. Binaan ESP32-S3, C3, C6 dan C5 mengandungi penyediaan Bluetooth; binaan ESP32 asal dan ESP32-S2 tidak (S2 tiada Bluetooth).",
+          "Perisian tegar dibina untuk Flash 4 MB. Binaan ESP32-S3, S31, C3, C6 dan C5 mengandungi penyediaan Bluetooth; binaan ESP32 asal dan ESP32-S2 tidak. ESP32-P4 tiada radio sendiri: Wi-Fi datang daripada koprosesor ESP32-C6, dan binaan ini tiada Bluetooth.",
         setupTitle: "Selepas flash: sambung ke Wi-Fi",
         setupSteps: [
           "Apabila dihidupkan, papan membuka hotspot bernama {c}OIH-Gateway-XXXX{/c}. Sambungkan telefon kepadanya dan halaman persediaan sepatutnya terbuka sendiri. Jika tidak, buka {c}http://192.168.4.1/{/c}.",
@@ -1759,7 +1759,7 @@
         colFactory: "Heilmynd (esptool)",
         chipsLoading: "Hleð…",
         chipsNote:
-          "Fastbúnaðurinn er smíðaður fyrir 4 MB Flash. Útgáfur fyrir ESP32-S3, C3, C6 og C5 innihalda Bluetooth-uppsetningu; útgáfurnar fyrir upprunalega ESP32 og ESP32-S2 gera það ekki (S2 hefur ekki Bluetooth).",
+          "Fastbúnaðurinn er smíðaður fyrir 4 MB Flash. Útgáfur fyrir ESP32-S3, S31, C3, C6 og C5 innihalda Bluetooth-uppsetningu; útgáfurnar fyrir upprunalega ESP32 og ESP32-S2 gera það ekki. ESP32-P4 hefur ekki eigin útvarp: Wi-Fi kemur frá ESP32-C6-hjálpargjörva og þessi útgáfa hefur ekki Bluetooth.",
         setupTitle: "Eftir flash: tengjast Wi-Fi",
         setupSteps: [
           "Við ræsingu opnar borðið aðgangsstað sem heitir {c}OIH-Gateway-XXXX{/c}. Tengdu símann við hann og uppsetningarsíðan ætti að opnast af sjálfu sér. Annars opnaðu {c}http://192.168.4.1/{/c}.",
@@ -1816,7 +1816,7 @@
         colFactory: "Täispilt (esptool)",
         chipsLoading: "Laadimine…",
         chipsNote:
-          "Püsivara on ehitatud 4 MB Flashi jaoks. ESP32-S3, C3, C6 ja C5 järgud sisaldavad Bluetoothi seadistust; algse ESP32 ja ESP32-S2 järgud mitte (S2-l ei ole Bluetoothi).",
+          "Püsivara on ehitatud 4 MB Flashi jaoks. ESP32-S3, S31, C3, C6 ja C5 järgud sisaldavad Bluetoothi seadistust; algse ESP32 ja ESP32-S2 järgud mitte. ESP32-P4-l ei ole oma raadiot: Wi-Fi tuleb ESP32-C6 kaasprotsessorilt ja selles järgus ei ole Bluetoothi.",
         setupTitle: "Pärast kirjutamist: ühendu Wi-Figa",
         setupSteps: [
           "Käivitumisel avab plaat pääsupunkti nimega {c}OIH-Gateway-XXXX{/c}. Ühenda telefon sellega ja seadistusleht peaks ise avanema. Kui ei, ava {c}http://192.168.4.1/{/c}.",
@@ -1873,7 +1873,7 @@
         colFactory: "Úplný obraz (esptool)",
         chipsLoading: "Načítava sa…",
         chipsNote:
-          "Firmware je zostavený pre 4 MB Flash. Zostavenia ESP32-S3, C3, C6 a C5 obsahujú nastavenie cez Bluetooth; zostavenia pôvodného ESP32 a ESP32-S2 nie (S2 nemá Bluetooth).",
+          "Firmware je zostavený pre 4 MB Flash. Zostavenia ESP32-S3, S31, C3, C6 a C5 obsahujú nastavenie cez Bluetooth; zostavenia pôvodného ESP32 a ESP32-S2 nie. ESP32-P4 nemá vlastné rádio: Wi-Fi zabezpečuje koprocesor ESP32-C6 a toto zostavenie nemá Bluetooth.",
         setupTitle: "Po nahratí: pripojenie k Wi-Fi",
         setupSteps: [
           "Po spustení doska otvorí hotspot s názvom {c}OIH-Gateway-XXXX{/c}. Pripojte sa k nemu telefónom a stránka nastavenia by sa mala otvoriť sama. Ak nie, otvorte {c}http://192.168.4.1/{/c}.",
@@ -1930,7 +1930,7 @@
         colFactory: "Potpuna slika (esptool)",
         chipsLoading: "Učitavanje…",
         chipsNote:
-          "Firmware je izgrađen za 4 MB Flasha. Inačice ESP32-S3, C3, C6 i C5 uključuju postavljanje preko Bluetootha; inačice izvornog ESP32 i ESP32-S2 ne (S2 nema Bluetooth).",
+          "Firmware je izgrađen za 4 MB Flasha. Inačice ESP32-S3, S31, C3, C6 i C5 uključuju postavljanje preko Bluetootha; inačice izvornog ESP32 i ESP32-S2 ne. ESP32-P4 nema vlastiti radio: Wi-Fi dolazi od koprocesora ESP32-C6, a ta inačica nema Bluetooth.",
         setupTitle: "Nakon zapisa: spojite se na Wi-Fi",
         setupSteps: [
           "Pri pokretanju pločica otvara pristupnu točku imena {c}OIH-Gateway-XXXX{/c}. Spojite se telefonom i stranica postavljanja trebala bi se sama otvoriti. Ako ne, otvorite {c}http://192.168.4.1/{/c}.",
@@ -1987,7 +1987,7 @@
         colFactory: "Пълен образ (esptool)",
         chipsLoading: "Зареждане…",
         chipsNote:
-          "Фърмуерът е изграден за 4 MB Flash. Изгражданията за ESP32-S3, C3, C6 и C5 включват настройка по Bluetooth; изгражданията за оригиналния ESP32 и ESP32-S2 — не (S2 няма Bluetooth).",
+          "Фърмуерът е изграден за 4 MB Flash. Изгражданията за ESP32-S3, S31, C3, C6 и C5 включват настройка по Bluetooth; изгражданията за оригиналния ESP32 и ESP32-S2 — не. ESP32-P4 няма собствено радио: Wi-Fi идва от копроцесор ESP32-C6 и това изграждане няма Bluetooth.",
         setupTitle: "След записа: свързване към Wi-Fi",
         setupSteps: [
           "При стартиране платката отваря точка за достъп с име {c}OIH-Gateway-XXXX{/c}. Свържете се с нея от телефона и страницата за настройка би трябвало да се отвори сама. Ако не, отворете {c}http://192.168.4.1/{/c}.",

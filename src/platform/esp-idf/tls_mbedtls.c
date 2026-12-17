@@ -29,7 +29,8 @@
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/x509_crt.h"
-#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
+/* mbedTLS 4 不再有 mbedtls_ssl_conf_rng，随机数走 PSA。 */
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3) || (defined(MBEDTLS_MAJOR_VERSION) && MBEDTLS_MAJOR_VERSION >= 4)
 #include "psa/crypto.h"
 #endif
 
@@ -62,12 +63,14 @@ static SemaphoreHandle_t s_conf_lock;
 static mbedtls_ssl_config s_conf;
 static bool s_conf_ready;
 
+#if !defined(MBEDTLS_MAJOR_VERSION) || MBEDTLS_MAJOR_VERSION < 4
 static int tls_rng(void *ctx, unsigned char *buf, size_t len)
 {
     (void)ctx;
     esp_fill_random(buf, len); /* 硬件 RNG */
     return 0;
 }
+#endif
 
 static bool tls_conf_get(void)
 {
@@ -87,10 +90,12 @@ static bool tls_conf_get(void)
                                         MBEDTLS_SSL_PRESET_DEFAULT) == 0 &&
             esp_crt_bundle_attach(&s_conf) == ESP_OK) {
             mbedtls_ssl_conf_authmode(&s_conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+#if !defined(MBEDTLS_MAJOR_VERSION) || MBEDTLS_MAJOR_VERSION < 4
             mbedtls_ssl_conf_rng(&s_conf, tls_rng, NULL);
+#endif
             mbedtls_ssl_conf_min_tls_version(&s_conf, MBEDTLS_SSL_VERSION_TLS1_2);
-#if defined(MBEDTLS_SSL_PROTO_TLS1_3)
-            psa_crypto_init(); /* TLS 1.3 的密钥交换走 PSA */
+#if defined(MBEDTLS_SSL_PROTO_TLS1_3) || (defined(MBEDTLS_MAJOR_VERSION) && MBEDTLS_MAJOR_VERSION >= 4)
+            psa_crypto_init(); /* TLS 1.3 与 mbedTLS 4 的随机数都走 PSA */
 #endif
             s_conf_ready = true;
         } else {
@@ -596,7 +601,9 @@ oih_stream_t *oih_tls_client(oih_sock_t *sock, const char *host, const char *alp
                 conf = NULL;
             } else {
                 mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+#if !defined(MBEDTLS_MAJOR_VERSION) || MBEDTLS_MAJOR_VERSION < 4
                 mbedtls_ssl_conf_rng(conf, tls_rng, NULL);
+#endif
                 mbedtls_ssl_conf_min_tls_version(conf, MBEDTLS_SSL_VERSION_TLS1_2);
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
                 psa_crypto_init();

@@ -67,7 +67,8 @@ menu "OpenIoTHub gateway firmware"
                 正常联网运行时释放蓝牙占用的内存，不留给网关转发；打开网关的 ble 能力
                 （OpenIoTHub gateway → Features → OIH_BLE）时 BLE 控制器留给它。
                 初代 ESP32 缺省不打开蓝牙（DRAM 较紧），见 sdkconfig.defaults.esp32。
-                ESP32-S2 没有蓝牙控制器。其余在发布列表里的芯片由 sdkconfig.defaults.ble 打开 NimBLE。
+                ESP32-S2 没有蓝牙控制器。ESP32-P4 的发布构建只把 Wi-Fi 接到协处理器，不打开蓝牙。
+                其余在发布列表里的芯片由 sdkconfig.defaults.ble 打开 NimBLE。
 
         config OIH_APP_WIFI_PS_NONE
             bool "Disable Wi-Fi modem sleep (lower latency, higher power draw)"
@@ -139,15 +140,18 @@ menu "OpenIoTHub gateway firmware"
 
     config OIH_APP_RESET_GPIO
         int "Factory reset button GPIO (-1 = disabled)"
-        range -1 48
+        range -1 63
         default -1 if OIH_APP_NET_OPENETH
         default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C2
         default 28 if IDF_TARGET_ESP32C5
+        default 35 if IDF_TARGET_ESP32P4
         default 0
         help
             低电平有效（内部上拉）。按住 2 秒后松开进入配网（不删除已保存的 Wi-Fi 和 token，
             断电再开机会继续连接原来的网络）。按住 5 秒清除全部配置（Wi-Fi、token、UUID）并重启。
-            缺省取开发板的 BOOT 键：ESP32 / S2 / S3 为 GPIO0，C2 / C3 / C6 为 GPIO9，C5 为 GPIO28。
+            缺省取开发板的 BOOT 键：ESP32 / S2 / S3 为 GPIO0，C2 / C3 / C6 为 GPIO9，C5 为 GPIO28，
+            P4 为 GPIO35。S31 为 GPIO61，由 sdkconfig.defaults.esp32s31 写入
+            （旧版 ESP-IDF 的 Kconfig 里没有这个目标名）。
 
     config OIH_APP_STATS_INTERVAL_SEC
         int "Log heap / thread stack statistics every N seconds (0 = off)"

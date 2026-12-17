@@ -38,7 +38,7 @@ ESP_WEB_TOOLS_URL = (
 )
 
 # 页面上的排列顺序；不在表里的芯片排在后面
-CHIP_ORDER = ["esp32", "esp32s2", "esp32s3", "esp32c3", "esp32c6", "esp32c5"]
+CHIP_ORDER = ["esp32", "esp32s2", "esp32s3", "esp32s31", "esp32c3", "esp32c6", "esp32c5", "esp32p4"]
 
 
 def vendor_esp_web_tools(dest: Path, tgz: Path | None) -> None:

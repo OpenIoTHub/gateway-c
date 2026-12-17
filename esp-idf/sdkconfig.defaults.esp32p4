@@ -1,0 +1,12 @@
+# ESP32-P4 没有片内 Wi-Fi 和蓝牙。发布构建用 esp_wifi_remote 与 esp_hosted
+# （main/idf_component.yml），经 SDIO 连接一块 ESP32-C6。官方
+# ESP32-P4-Function-EV-Board 板上的 C6 出厂即烧有 ESP-Hosted slave，
+# 引脚按 ESP32-P4-Function-EV-Board（板上 C6）设置。没有这块协处理器时 Wi-Fi 起不来。本构建不带蓝牙。
+# BOOT 键是 GPIO35。外置 PSRAM 是十六线，时钟用 IDF 缺省。
+# 网关线程和内置网页的栈放在 PSRAM。初代 ESP32 不行：栈在片外时不能调用 Wi-Fi / ROM。
+CONFIG_OIH_APP_RESET_GPIO=35
+CONFIG_ESP_HOSTED_P4_DEV_BOARD_FUNC_BOARD=y
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+# 远程 Wi-Fi 没有 SmartConfig / WPS 的实现，链不上 esp_smartconfig_* 与 esp_wifi_wps_*。
+# CONFIG_OIH_APP_PROV_SMARTCONFIG is not set
+# CONFIG_OIH_APP_PROV_WPS is not set

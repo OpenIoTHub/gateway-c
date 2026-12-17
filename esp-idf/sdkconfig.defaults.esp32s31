@@ -1,0 +1,6 @@
+# ESP32-S31 的 BOOT 键是 GPIO61，不是 GPIO0。按住它再复位会进入下载模式；
+# 固件已经运行时，按住仍是重新配网或恢复出厂。
+# 封装内的 PSRAM 是八线，时钟用 IDF 缺省的 200 MHz。栈可以放在片外。
+# 蓝牙由 sdkconfig.defaults.ble 打开。
+CONFIG_OIH_APP_RESET_GPIO=61
+CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y

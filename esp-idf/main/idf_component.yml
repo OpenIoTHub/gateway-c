@@ -1,0 +1,13 @@
+## ESP32-P4 没有片内 Wi-Fi。只在这个目标上改用远程 Wi-Fi，其它芯片仍用自己的射频。
+## 版本范围与 ESP-IDF v5.5.3 examples/wifi/getting_started/station 一致。
+dependencies:
+  # 1.6.4 起把 esp_hosted 写成 >=2.11、没有上界。解算时会读到 3.1 的 USB 条件，
+  # 这套 v5.5 的组件管理器解析不了。1.6.3 把 esp_hosted 限制在 3.0 以下。
+  espressif/esp_wifi_remote:
+    version: "1.6.3"
+    rules:
+      - if: "target in [esp32p4]"
+  espressif/esp_hosted:
+    version: "2.13.1"
+    rules:
+      - if: "target in [esp32p4]"
