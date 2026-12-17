@@ -48,18 +48,59 @@
 `/api/status?qr=1` 与 `/api/access-log?limit=50`，原样转给页面。所以二维码和访问日志受 LuCI 的登录与 ACL 保护，
 LuCI 走 HTTPS 时也没有混合内容的问题。页面把访问日志里的字符串只当文本插入，二维码是 `<img>` 里的 SVG。
 
+## 预编译包下载与安装
+
+公开仓库 [OpenIoTHub/gateway-c](https://github.com/OpenIoTHub/gateway-c) 的 GitHub Actions（`.github/workflows/openwrt.yml`）会自动为以下官方 OpenWrt 发行分支的全部 CPU 架构分别编译并发布软件包到 [GitHub Releases](https://github.com/OpenIoTHub/gateway-c/releases)：
+
+- OpenWrt `21.02` / `22.03` / `23.05` / `24.10`：opkg 格式（`.ipk`）
+- OpenWrt `25.12`：apk 格式（`.apk`）
+
+产物命名均包含 OpenWrt 版本与 CPU 架构（例如 `gateway-c_0.1.0-r1_openwrt-24.10_aarch64_cortex-a53.ipk`），另有架构无关的 `luci-app-gateway-c` 与多语言翻译包（`zh-cn` / `zh-tw` / `ja` / `ko`）。
+
+```sh
+# 1. 查看路由器的 OpenWrt 版本与架构
+cat /etc/openwrt_release
+opkg print-architecture   # OpenWrt 21.02 - 24.10
+apk --print-arch          # OpenWrt 25.12+
+
+# 2. 下载对应的软件包后安装（OpenWrt 21.02 - 24.10）
+opkg update
+opkg install gateway-c_*_openwrt-<版本>_<架构>.ipk luci-app-gateway-c_*_openwrt-<版本>_all.ipk
+opkg install luci-i18n-gateway-c-zh-cn_*_openwrt-<版本>_all.ipk   # 可选：简体中文界面
+
+# OpenWrt 25.12+
+apk update
+apk add --allow-untrusted gateway-c_*_openwrt-25.12_<架构>.apk luci-app-gateway-c_*_openwrt-25.12_all.apk
+apk add --allow-untrusted luci-i18n-gateway-c-zh-cn_*_openwrt-25.12_all.apk
+```
+
+支持的 OpenWrt 版本与架构矩阵维护在 `openwrt/tools/targets.json`。
+
 ## 本地构建
 
-在 OpenWrt 源码树或 SDK 里把这两个目录当作一个本地 feed：
+可以用官方 SDK 容器直接本地构建：
+
+```bash
+docker run --rm \
+  -v /path/to/gateway-c:/src:ro \
+  -v "$(pwd)/dist:/out" \
+  -e OPENWRT_SERIES=24.10 \
+  -e OPENWRT_ARCH=x86_64 \
+  -e BUILD_LUCI=1 \
+  ghcr.io/openwrt/sdk:x86_64-24.10.8 \
+  bash /src/openwrt/tools/build-sdk.sh
+```
+
+也可以在 OpenWrt 源码树或 SDK 里把这两个目录当作本地 feed：
 
 ```bash
 # feeds.conf
-src-link oih /path/to/OIH/gateway/gateway-c/openwrt
+src-link oih /path/to/gateway-c/openwrt
 
 ./scripts/feeds update oih && ./scripts/feeds install gateway-c luci-app-gateway-c
-# 用本地源码而不是 Makefile 里钉住的提交。USE_SOURCE_DIR 指向仓库根目录，整个目录会被复制进构建目录，
-# 所以最好指向一份干净的检出（git worktree / 新克隆），不要带着 build/、target/、node_modules/
-make package/gateway-c/compile USE_SOURCE_DIR=/path/to/OIH V=s
+# 用本地源码而不是 Makefile 里钉住的提交。USE_SOURCE_DIR 指向 gateway-c 源码根目录（CMakeLists.txt 所在目录），
+# 最好指向一份干净的检出，不要带着 build/ 等目录
+make package/gateway-c/compile USE_SOURCE_DIR=/path/to/gateway-c V=s
 make package/luci-app-gateway-c/compile V=s
 ```
 
@@ -68,9 +109,7 @@ make package/luci-app-gateway-c/compile V=s
 
 ## 提交到官方源之前
 
-- **源码地址要公开**。`gateway-c/Makefile` 用 git 方式取 `https://github.com/OpenIoTHub/OIH.git` 的一个提交
-  （只编译其中的 `gateway/gateway-c`，不取子模块）。这个仓库目前不是公开的，官方构建机取不到；
-  要么公开它，要么把 gateway-c 发布成单独的仓库 / 发行包后改 `PKG_SOURCE_URL`（并去掉 `CMAKE_SOURCE_SUBDIR`）。
+- **源码地址**：`gateway-c/Makefile` 已改为指向公开仓库 `https://github.com/OpenIoTHub/gateway-c.git`。
 - **许可证**。源码仓库里还没有 LICENSE 文件，`gateway-c/Makefile` 里的 `PKG_LICENSE` / `PKG_LICENSE_FILES` 留空待填；
   `luci-app-gateway-c` 没写时取 luci.mk 的缺省值 Apache-2.0（luci 仓库的要求）。
 - **`PKG_MIRROR_HASH`** 现在是 `skip`，自己的 feed 可以用，官方不接受。定下提交后在 OpenWrt 树里运行

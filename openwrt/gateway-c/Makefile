@@ -4,10 +4,10 @@ PKG_NAME:=gateway-c
 PKG_VERSION:=0.1.0
 PKG_RELEASE:=1
 
-# gateway-c lives in the OpenIoTHub monorepo; only gateway/gateway-c is built.
+# gateway-c is synced to the public OpenIoTHub/gateway-c repository.
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/OpenIoTHub/OIH.git
-PKG_SOURCE_VERSION:=6f2cd2d7b210502ace7b1ae84e4c54d425409ec6
+PKG_SOURCE_URL:=https://github.com/OpenIoTHub/gateway-c.git
+PKG_SOURCE_VERSION:=a8b08765a0c301f4e236cdac654bc93b2e9145e9
 PKG_SOURCE_SUBMODULES:=skip
 PKG_MIRROR_HASH:=skip
 
@@ -17,8 +17,6 @@ PKG_MAINTAINER:=Yu Fang <newfarry@126.com>
 PKG_BUILD_PARALLEL:=1
 PKG_CONFIG_DEPENDS:=CONFIG_GATEWAY_C_SSH
 
-CMAKE_SOURCE_SUBDIR:=gateway/gateway-c
-
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
 
@@ -27,8 +25,8 @@ define Package/gateway-c
   CATEGORY:=Network
   SUBMENU:=Web Servers/Proxies
   TITLE:=OpenIoTHub gateway (C implementation)
-  URL:=https://github.com/OpenIoTHub
-  DEPENDS:=+libopenssl +ca-bundle +GATEWAY_C_SSH:libssh2
+  URL:=https://github.com/OpenIoTHub/gateway-c
+  DEPENDS:=+libopenssl +ca-bundle +GATEWAY_C_SSH:libssh2 +libatomic
 endef
 
 define Package/gateway-c/description
@@ -50,6 +48,7 @@ CMAKE_OPTIONS += \
 	-DOIH_BUILD_TESTS=OFF \
 	-DOIH_WITH_TLS=ON \
 	-DOIH_WITH_SSH=$(if $(CONFIG_GATEWAY_C_SSH),ON,OFF) \
+	-DOIH_BUILD_VERSION=$(PKG_VERSION) \
 	-DOIH_BUILD_COMMIT=$(PKG_SOURCE_VERSION) \
 	-DOIH_BUILD_BY=openwrt
 

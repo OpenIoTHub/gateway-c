@@ -1,0 +1,283 @@
+# OpenWrt 软件包（gateway-c、luci-app-gateway-c 及多语言包）构建与 GitHub Releases 发布。
+#
+# 覆盖全部官方 OpenWrt 发行分支与 CPU 架构（定义在 openwrt/tools/targets.json）：
+#   - OpenWrt 21.02 / 22.03 / 23.05 / 24.10：opkg 包（.ipk）
+#   - OpenWrt 25.12：apk 包（.apk）
+#
+# 每个 (OpenWrt 版本, CPU 架构) 在对应的官方 SDK 容器（ghcr.io/openwrt/sdk:<arch>-<release>）
+# 中独立编译 gateway-c（启用 OpenSSL TLS 与 libssh2 SSH）；架构无关的 luci-app-gateway-c
+# 及翻译包（zh-cn / zh-tw / ja / ko）在每个 OpenWrt 版本里编译一次。
+#
+# 所有输出文件名均包含 OpenWrt 版本与架构（如 gateway-c_0.1.0-r1_openwrt-24.10_aarch64_cortex-a53.ipk），
+# 推送到 main（改动涉及网关源码或 OpenWrt 打包）或打 v* tag 时自动发布到 GitHub Releases。
+#
+# 这个文件在 OIH 仓库里位于 gateway/gateway-c/.github/，不会在那边运行；
+# 同步到 OpenIoTHub/gateway-c 之后位于仓库根，在公开仓库里生效。
+name: OpenWrt 软件包
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "include/**"
+      - "src/core/**"
+      - "src/app/**"
+      - "src/platform/bufpool.c"
+      - "src/platform/posix/**"
+      - "src/platform/tls/**"
+      - "src/platform/ssh/**"
+      - "third_party/**"
+      - "openwrt/**"
+      - ".github/workflows/openwrt.yml"
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "include/**"
+      - "src/core/**"
+      - "src/app/**"
+      - "src/platform/bufpool.c"
+      - "src/platform/posix/**"
+      - "src/platform/tls/**"
+      - "src/platform/ssh/**"
+      - "third_party/**"
+      - "openwrt/**"
+      - ".github/workflows/openwrt.yml"
+  workflow_dispatch:
+    inputs:
+      openwrt_versions:
+        description: "指定要构建的 OpenWrt 版本（逗号分隔，如 24.10,25.12；留空表示全部）"
+        required: false
+        default: ""
+      arches:
+        description: "指定要构建的 CPU 架构（逗号分隔，如 x86_64,aarch64_cortex-a53；留空表示全部）"
+        required: false
+        default: ""
+      release_tag:
+        description: "自定义 GitHub Release tag（可选；留空自动生成）"
+        required: false
+        default: ""
+      publish:
+        description: "构建完成后发布到 GitHub Releases"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openwrt-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: 版本与构建矩阵
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      pkg_version: ${{ steps.meta.outputs.pkg_version }}
+      pkg_release: ${{ steps.meta.outputs.pkg_release }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_title: ${{ steps.meta.outputs.release_title }}
+      publish: ${{ steps.meta.outputs.publish }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 计算版本与矩阵
+        id: meta
+        env:
+          INPUT_VERSIONS: ${{ inputs.openwrt_versions }}
+          INPUT_ARCHES: ${{ inputs.arches }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          pkg_version="$(sed -n 's/^PKG_VERSION:=//p' openwrt/gateway-c/Makefile | head -n1)"
+          pkg_release="$(sed -n 's/^PKG_RELEASE:=//p' openwrt/gateway-c/Makefile | head -n1)"
+
+          ts="$(git show -s --format=%ct HEAD)"
+          day="$(date -u -d "@${ts}" +%Y%m%d)"
+          short_sha="${GITHUB_SHA::7}"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/* ]]; then
+            release_tag="${GITHUB_REF_NAME}"
+            if [[ "${release_tag}" =~ ^v[0-9] ]]; then
+              pkg_version="${release_tag#v}"
+            fi
+            release_title="gateway-c ${release_tag} (OpenWrt)"
+            publish="true"
+            versions=""
+            arches=""
+          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            release_tag=""
+            release_title=""
+            publish="false"
+            # PR 跑代表性冒烟矩阵：覆盖 OpenSSL 1.1.1 / 3.0 / 3.5、.ipk / .apk、64 位与 32 位 MIPS
+            versions="21.02,24.10,25.12"
+            arches="x86_64,aarch64_cortex-a53,mipsel_24kc"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            release_tag="${INPUT_TAG:-openwrt-v${pkg_version}-${day}-${short_sha}}"
+            if [[ -n "${INPUT_TAG}" ]]; then
+              release_title="gateway-c ${release_tag} (OpenWrt)"
+            else
+              release_title="gateway-c v${pkg_version} OpenWrt (${day}-${short_sha})"
+            fi
+            publish="${INPUT_PUBLISH}"
+            versions="${INPUT_VERSIONS}"
+            arches="${INPUT_ARCHES}"
+          else
+            release_tag="openwrt-v${pkg_version}-${day}-${short_sha}"
+            release_title="gateway-c v${pkg_version} OpenWrt (${day}-${short_sha})"
+            publish="true"
+            versions=""
+            arches=""
+          fi
+
+          matrix="$(python3 openwrt/tools/release_helper.py matrix \
+            --targets openwrt/tools/targets.json \
+            --versions "${versions}" \
+            --arches "${arches}")"
+
+          {
+            echo "pkg_version=${pkg_version}"
+            echo "pkg_release=${pkg_release}"
+            echo "release_tag=${release_tag}"
+            echo "release_title=${release_title}"
+            echo "publish=${publish}"
+            echo "matrix=${matrix}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "PKG_VERSION=${pkg_version} PKG_RELEASE=${pkg_release} TAG=${release_tag} PUBLISH=${publish}"
+          echo "Matrix size: $(echo "${matrix}" | jq '.include | length')"
+
+  build:
+    name: OpenWrt ${{ matrix.series }} / ${{ matrix.arch }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 导出干净源码并构建软件包
+        env:
+          SDK_IMAGE: ghcr.io/openwrt/sdk:${{ matrix.arch }}-${{ matrix.release }}
+          OPENWRT_SERIES: ${{ matrix.series }}
+          OPENWRT_ARCH: ${{ matrix.arch }}
+          BUILD_LUCI: ${{ matrix.build_luci }}
+          OIH_PKG_VERSION: ${{ needs.prepare.outputs.pkg_version }}
+          OIH_PKG_RELEASE: ${{ needs.prepare.outputs.pkg_release }}
+          OIH_PKG_SOURCE_VERSION: ${{ github.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/src" "$RUNNER_TEMP/out"
+          chmod 777 "$RUNNER_TEMP/out"
+          git archive HEAD -- CMakeLists.txt cmake include src third_party openwrt | tar -x -C "$RUNNER_TEMP/src"
+          chmod -R a+rX "$RUNNER_TEMP/src"
+
+          for attempt in 1 2 3; do
+            if docker pull "$SDK_IMAGE"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              exit 1
+            fi
+            echo "docker pull ${SDK_IMAGE} failed (attempt ${attempt}), retrying in 15s..." >&2
+            sleep 15
+          done
+
+          docker run --rm \
+            -v "$RUNNER_TEMP/src:/src:ro" \
+            -v "$RUNNER_TEMP/out:/out" \
+            -e OPENWRT_SERIES \
+            -e OPENWRT_ARCH \
+            -e BUILD_LUCI \
+            -e OIH_PKG_VERSION \
+            -e OIH_PKG_RELEASE \
+            -e OIH_PKG_SOURCE_VERSION \
+            "$SDK_IMAGE" \
+            bash /src/openwrt/tools/build-sdk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-${{ matrix.series }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+
+  release:
+    name: 发布到 GitHub Releases
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: openwrt-*
+          path: dist
+          merge-multiple: true
+      - name: 生成校验和与发布说明
+        env:
+          PKG_VERSION: ${{ needs.prepare.outputs.pkg_version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          (
+            cd dist
+            shopt -s nullglob
+            pkgs=(*.ipk *.apk)
+            if [[ ${#pkgs[@]} -eq 0 ]]; then
+              echo "ERROR: no .ipk or .apk files found in dist/" >&2
+              exit 1
+            fi
+            LC_ALL=C printf '%s\n' "${pkgs[@]}" | sort | xargs sha256sum > SHA256SUMS.txt
+          )
+          python3 openwrt/tools/release_helper.py notes \
+            --targets openwrt/tools/targets.json \
+            --dist dist \
+            --pkg-version "${PKG_VERSION}" \
+            --commit "${COMMIT_SHA}" \
+            --out release-notes.md
+          echo "=== Release Notes ==="
+          cat release-notes.md
+          echo "=== Package Count: $(find dist -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) | wc -l) ==="
+      - name: 创建并上传 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+          TITLE: ${{ needs.prepare.outputs.release_title }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file release-notes.md --latest
+          fi
+
+          shopt -s nullglob
+          files=(dist/*.ipk dist/*.apk dist/SHA256SUMS.txt)
+          echo "Uploading ${#files[@]} assets to release ${TAG}..."
+
+          batch_size=20
+          for ((i = 0; i < ${#files[@]}; i += batch_size)); do
+            batch=("${files[@]:i:batch_size}")
+            echo "Uploading batch $((i / batch_size + 1)) (${#batch[@]} files)..."
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "${batch[@]}" --clobber; then
+                break
+              fi
+              if [[ "$attempt" -eq 3 ]]; then
+                exit 1
+              fi
+              echo "Upload failed (attempt ${attempt}), retrying in 15s..." >&2
+              sleep 15
+            done
+          done

@@ -43,7 +43,8 @@ gateway-c init -c ./gateway-go.yaml       # 只生成配置模板
 
 `openwrt/` 下是两个 OpenWrt 包：`gateway-c`（程序、procd 启动脚本、UCI 配置 `/etc/config/gateway-c`）和
 `luci-app-gateway-c`（后台「服务 → OpenIoTHub」页面：运行状态、添加网关的二维码、访问日志、设置）。
-构建方法、配置项和提交到官方源之前要补的东西见 [openwrt/README.md](openwrt/README.md)。
+公开仓库的 `.github/workflows/openwrt.yml` 会按 OpenWrt 发行版本（`21.02` / `22.03` / `23.05` / `24.10` 的 `.ipk` 与 `25.12` 的 `.apk`）与各 CPU 架构分别编译并发布到 [GitHub Releases](https://github.com/OpenIoTHub/gateway-c/releases)。
+安装方法、构建方式、配置项和提交到官方源之前要补的东西见 [openwrt/README.zh-CN.md](openwrt/README.zh-CN.md)。
 
 ## ESP32 固件与网页刷机
 

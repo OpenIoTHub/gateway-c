@@ -1025,10 +1025,14 @@ const char *oih_pal_arch(void)
 #else
     return "ppc64";
 #endif
+#elif defined(__powerpc__)
+    return "ppc";
 #elif defined(__s390x__)
     return "s390x";
 #elif defined(__loongarch64)
     return "loong64";
+#elif defined(__arc__)
+    return "arc";
 #else
     return "unknown";
 #endif

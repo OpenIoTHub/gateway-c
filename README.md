@@ -43,7 +43,8 @@ If it is not a valid IPv6 address, it is ignored and a warning is logged.
 
 Under `openwrt/` are two OpenWrt packages: `gateway-c` (the program, the procd init script, and the UCI config `/etc/config/gateway-c`) and
 `luci-app-gateway-c` (the admin page "Services → OpenIoTHub": running status, the QR code for adding the gateway, the access log, and settings).
-How to build, the config options, and what still has to be filled in before submitting to the official feeds are in [openwrt/README.md](openwrt/README.md).
+`.github/workflows/openwrt.yml` in the public repository builds separate packages for each OpenWrt release series (`21.02`, `22.03`, `23.05`, `24.10` as `.ipk` and `25.12` as `.apk`) and each CPU architecture, and publishes them to [GitHub Releases](https://github.com/OpenIoTHub/gateway-c/releases).
+Installation, local build steps, config options, and what still has to be filled in before submitting to the official feeds are in [openwrt/README.md](openwrt/README.md).
 
 ## ESP32 firmware and the web flasher
 

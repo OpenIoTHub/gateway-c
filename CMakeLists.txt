@@ -21,6 +21,7 @@ option(OIH_WITH_DESKTOP "扩展能力 desktop：GetGatewayInfo 里报告本机�
 set(OIH_ACCESS_LOG_CAPACITY "" CACHE STRING "访问日志最多保留的条数（留空取 oih_config.h 的缺省 200；0 = 不编入）")
 option(OIH_BUILD_TESTS "构建单元测试" ON)
 option(OIH_STATIC "静态链接可执行文件（musl 等）" OFF)
+set(OIH_BUILD_VERSION "" CACHE STRING "覆盖 OIH_GATEWAY_VERSION")
 set(OIH_BUILD_COMMIT "" CACHE STRING "写入 --version 输出的提交号")
 set(OIH_BUILD_BY "" CACHE STRING "写入 --version 输出的构建者")
 
@@ -69,6 +70,9 @@ set(OIH_CORE_SOURCES
 list(APPEND OIH_CORE_SOURCES src/core/oih_ipv6.c)
 # 特性宏（OIH_ENABLE_*）：未定义时对应的源文件编译为空，核心不引用相关的平台接口
 set(OIH_FEATURE_DEFINITIONS "")
+if(NOT OIH_BUILD_VERSION STREQUAL "")
+    list(APPEND OIH_FEATURE_DEFINITIONS OIH_GATEWAY_VERSION="${OIH_BUILD_VERSION}")
+endif()
 # 访问日志的容量：网关对象里的定长数组，编译期决定
 if(NOT OIH_ACCESS_LOG_CAPACITY STREQUAL "")
     if(NOT OIH_ACCESS_LOG_CAPACITY MATCHES "^[0-9]+$")
@@ -114,6 +118,32 @@ else()
     set(THREADS_PREFER_PTHREAD_FLAG ON)
     find_package(Threads REQUIRED)
     set(OIH_PLATFORM_LIBS Threads::Threads)
+
+    # 32 位目标（MIPS / ARMv5 / PowerPC / ARC 等）上 64 位或 32 位 __atomic_* 可能需要 libatomic
+    include(CheckCSourceCompiles)
+    set(OIH_ATOMIC_TEST_SRC "
+#include <stdint.h>
+int main(void) {
+    uint64_t a = 0;
+    int i = 0;
+    void *p = 0, *e = 0;
+    __atomic_store_n(&a, 1u, __ATOMIC_RELAXED);
+    (void)__atomic_load_n(&a, __ATOMIC_RELAXED);
+    (void)__atomic_add_fetch(&i, 1, __ATOMIC_RELAXED);
+    (void)__atomic_exchange_n(&i, 2, __ATOMIC_ACQ_REL);
+    (void)__atomic_compare_exchange_n(&p, &e, (void *)1, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE);
+    return (int)a + i;
+}
+")
+    check_c_source_compiles("${OIH_ATOMIC_TEST_SRC}" OIH_HAS_BUILTIN_ATOMICS)
+    if(NOT OIH_HAS_BUILTIN_ATOMICS)
+        set(CMAKE_REQUIRED_LIBRARIES atomic)
+        check_c_source_compiles("${OIH_ATOMIC_TEST_SRC}" OIH_HAS_LIBATOMIC)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        if(OIH_HAS_LIBATOMIC)
+            list(APPEND OIH_PLATFORM_LIBS atomic)
+        endif()
+    endif()
 endif()
 list(APPEND OIH_PLATFORM_SOURCES src/platform/bufpool.c)
 

@@ -48,18 +48,59 @@ The browser does not talk to the gateway directly. The LuCI page calls the rpcd 
 `/api/status?qr=1` and `/api/access-log?limit=50` from the gateway on the loopback, and passes them to the page unchanged. The QR code and the access log are therefore protected by LuCI's login and ACL,
 and there is no mixed-content problem when LuCI is on HTTPS. The page inserts strings from the access log only as text. The QR code is an SVG inside an `<img>`.
 
+## Prebuilt packages
+
+GitHub Actions (`.github/workflows/openwrt.yml`) in the public [OpenIoTHub/gateway-c](https://github.com/OpenIoTHub/gateway-c) repository builds and publishes packages for every official CPU architecture across the following OpenWrt release series to [GitHub Releases](https://github.com/OpenIoTHub/gateway-c/releases):
+
+- OpenWrt `21.02` / `22.03` / `23.05` / `24.10`: opkg packages (`.ipk`)
+- OpenWrt `25.12`: apk packages (`.apk`)
+
+Every filename carries both the OpenWrt series and the CPU architecture (for example `gateway-c_0.1.0-r1_openwrt-24.10_aarch64_cortex-a53.ipk`), alongside the architecture-independent `luci-app-gateway-c` and translation packages (`zh-cn`, `zh-tw`, `ja`, `ko`).
+
+```sh
+# 1. Check the router's OpenWrt version and architecture
+cat /etc/openwrt_release
+opkg print-architecture   # OpenWrt 21.02 - 24.10
+apk --print-arch          # OpenWrt 25.12+
+
+# 2. Download the matching packages and install (OpenWrt 21.02 - 24.10)
+opkg update
+opkg install gateway-c_*_openwrt-<series>_<arch>.ipk luci-app-gateway-c_*_openwrt-<series>_all.ipk
+opkg install luci-i18n-gateway-c-zh-cn_*_openwrt-<series>_all.ipk   # optional translation
+
+# OpenWrt 25.12+
+apk update
+apk add --allow-untrusted gateway-c_*_openwrt-25.12_<arch>.apk luci-app-gateway-c_*_openwrt-25.12_all.apk
+apk add --allow-untrusted luci-i18n-gateway-c-zh-cn_*_openwrt-25.12_all.apk
+```
+
+The list of OpenWrt versions and architectures is maintained in `openwrt/tools/targets.json`.
+
 ## Local build
 
-In an OpenWrt source tree or SDK, use these two directories as one local feed:
+You can build locally using an official OpenWrt SDK container:
+
+```bash
+docker run --rm \
+  -v /path/to/gateway-c:/src:ro \
+  -v "$(pwd)/dist:/out" \
+  -e OPENWRT_SERIES=24.10 \
+  -e OPENWRT_ARCH=x86_64 \
+  -e BUILD_LUCI=1 \
+  ghcr.io/openwrt/sdk:x86_64-24.10.8 \
+  bash /src/openwrt/tools/build-sdk.sh
+```
+
+Or add the two directories as a local feed inside an OpenWrt source tree or SDK:
 
 ```bash
 # feeds.conf
-src-link oih /path/to/OIH/gateway/gateway-c/openwrt
+src-link oih /path/to/gateway-c/openwrt
 
 ./scripts/feeds update oih && ./scripts/feeds install gateway-c luci-app-gateway-c
-# Use the local source instead of the commit pinned in the Makefile. USE_SOURCE_DIR points at the repository root. The whole directory is copied into the build directory,
-# so it is best to point it at a clean checkout (a git worktree / a fresh clone), not one that carries build/, target/, or node_modules/
-make package/gateway-c/compile USE_SOURCE_DIR=/path/to/OIH V=s
+# Use the local source instead of the commit pinned in the Makefile. USE_SOURCE_DIR points at the gateway-c source root (the directory containing CMakeLists.txt);
+# point it at a clean checkout that does not carry build/.
+make package/gateway-c/compile USE_SOURCE_DIR=/path/to/gateway-c V=s
 make package/luci-app-gateway-c/compile V=s
 ```
 
@@ -68,9 +109,7 @@ When `luci-app-gateway-c/Makefile` is inside the luci repository it references `
 
 ## Before submitting to the official feeds
 
-- **The source URL has to be public.** `gateway-c/Makefile` fetches one commit of `https://github.com/OpenIoTHub/OIH.git` over git
-  (it compiles only `gateway/gateway-c` inside it, and does not fetch submodules). This repository is not public right now, so the official build machines cannot fetch it.
-  Either make it public, or publish gateway-c as its own repository or release package and then change `PKG_SOURCE_URL` (and drop `CMAKE_SOURCE_SUBDIR`).
+- **Source URL**: `gateway-c/Makefile` now points to the public `https://github.com/OpenIoTHub/gateway-c.git` repository.
 - **License.** The source repository does not yet have a LICENSE file. `PKG_LICENSE` / `PKG_LICENSE_FILES` in `gateway-c/Makefile` are left empty, to be filled in.
   When `luci-app-gateway-c` does not set them, it takes luci.mk's default of Apache-2.0 (what the luci repository requires).
 - **`PKG_MIRROR_HASH`** is currently `skip`. A feed of your own can use that; the official feeds will not accept it. After the commit is fixed, generate it in an OpenWrt tree with
