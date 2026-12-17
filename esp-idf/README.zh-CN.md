@@ -34,7 +34,7 @@ QEMU 测试用 `tools/qemu-e2e.sh`。它在芯片 defaults 之后叠上 `sdkconf
 
 ESP32-C5 在 Wi-Fi 启动后把射频设成 2.4 GHz + 5 GHz，连上路由器后的管理页扫描能看到 5 GHz。配网热点上有手机时只扫 2.4 GHz，并在每个信道之间回到热点信道，否则全频段扫描会让热点从手机上消失；5 GHz 的名称在配网页里手动输入。有手机连着热点时会暂停 AirKiss / ESP-Touch，手机离开后再听。这两种一键配网仍然只能收 2.4 GHz 上的广播。
 
-连上路由器之后，管理页在 `http://<设备IP>:34323/`（NVS 里改过端口就以 NVS 为准）。管理页、配网页和固件升级页跟随浏览器语言（英、简体中文、繁体中文、日、韩），对不上显示英文。mDNS 主机名是 `oih-gateway-<uuid 前 8 位>.local`。页上可以看在线状态和扫码、从管理后端领取配置、在已保存的配置之间切换登录、改 Wi-Fi、重新进入配网、重启、升级固件、恢复出厂。开机不会自动向服务器申请 token，只登录上次选中的那一份；其余配置留在列表里。设置了 `OIH_APP_WEB_PASSWORD` 时，写操作要 HTTP Basic，用户名 `admin`。
+连上路由器之后，管理页在 `http://<设备IP>:34323/`（NVS 里改过端口就以 NVS 为准）。同一个端口会同时通过网关的 `mDNSFind` 注册为 `_http._tcp`（保留内置网页入口）和 `_oih-esp32._tcp`（在云亿连应用的“智能”列表中直接打开对应的 ESP32 网关小程序 `cloud.iothub.services.esp32-gateway`）。管理页、配网页和固件升级页跟随浏览器语言（英、简体中文、繁体中文、日、韩），对不上显示英文。mDNS 主机名是 `oih-gateway-<uuid 前 8 位>.local`。页上可以看在线状态和扫码、从管理后端领取配置、在已保存的配置之间切换登录、改 Wi-Fi、重新进入配网、重启、升级固件、恢复出厂。开机不会自动向服务器申请 token，只登录上次选中的那一份；其余配置留在列表里。设置了 `OIH_APP_WEB_PASSWORD` 时，写操作要 HTTP Basic，用户名 `admin`。
 
 管理页会读取 `https://flash-gateway.pages.dev/firmware/index.json`（Kconfig 的 `OIH_APP_FW_INDEX_URL`）。发布构建把版本写成提交的 UTC 日期加短提交号（`YYYYMMDD-` 加 7 位，如 `20261214-abcdef0`），和这份清单里的 `version` 是同一串；直接 `idf.py build` 时仍是 `oih_config.h` 的 `0.1.0`。版本不同（本机日期比站点更晚时除外）就在页首提示可以更新。确认后设备用 HTTPS 下载本芯片的 `gateway-c-<芯片>-app.bin`（根证书包校验，不跟随重定向），写入另一 OTA 分区。升级页始终提示不要断电；确认框和写入过程中会再提示一次。写完并设好启动分区后重启。新固件若没能联网并起服务，引导程序会回滚到升级前的固件。
 

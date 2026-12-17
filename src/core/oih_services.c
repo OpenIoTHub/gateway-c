@@ -608,6 +608,9 @@ static void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, const char *confi
     } else {
         for (i = 0; i < gw->n_services; i++) {
             const oih_service_rec_t *r = &gw->services[i];
+            if (service[0] && r->service && strcmp(r->service, service) != 0) {
+                continue;
+            }
             cJSON_AddItemToArray(arr, mdns_result(r->instance, r->service, r->domain, r->hostname, r->port,
                                                   string_array(r->text, r->n_text), r->ttl,
                                                   string_array(r->ipv4, r->n_ipv4),

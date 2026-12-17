@@ -542,6 +542,30 @@ static void test_services(oih_yamux_t *mux)
     CHECK(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(it, "addripv4")) == 1);
     CHECK(cJSON_GetObjectItemCaseSensitive(it, "addripv6") != NULL);
     CHECK(cJSON_GetObjectItemCaseSensitive(it, "ttl") != NULL);
+    /* 不同类型的已注册服务不会混进 _http._tcp 的查询结果 */
+    for (cur = j ? j->child : NULL; cur; cur = cur->next) {
+        CHECK(strcmp(oih_json_str(cur, "name", ""), "unit-test-esp32") != 0);
+    }
+    cJSON_Delete(j);
+    oih_msg_free(&resp);
+
+    /* 查询另一个已注册类型 _oih-esp32._tcp：只返回对应类型的本地服务 */
+    CHECK(call(mux, OIH_MT_NEW_SERVICE,
+               service_body("mDNSFind", "{\"Service\":\"_oih-esp32._tcp\",\"Domain\":\"local\",\"Second\":1}"),
+               OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    CHECK(cJSON_IsArray(j));
+    it = NULL;
+    for (cur = j ? j->child : NULL; cur; cur = cur->next) {
+        CHECK(strcmp(oih_json_str(cur, "name", ""), "unit-test-service") != 0);
+        if (strcmp(oih_json_str(cur, "name", ""), "unit-test-esp32") == 0) {
+            it = cur;
+        }
+    }
+    CHECK(it != NULL);
+    CHECK(strcmp(oih_json_str(it, "type", ""), "_oih-esp32._tcp") == 0);
+    CHECK(oih_json_int(it, "port", 0) == 8080);
     cJSON_Delete(j);
     oih_msg_free(&resp);
 
@@ -551,14 +575,21 @@ static void test_services(oih_yamux_t *mux)
     j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
     CHECK(cJSON_IsArray(j));
     found = false;
-    for (cur = j ? j->child : NULL; cur; cur = cur->next) {
-        if (strcmp(oih_json_str(cur, "name", ""), "_http._tcp.local") == 0 &&
-            strcmp(oih_json_str(cur, "type", ""), "_services._dns-sd._udp") == 0) {
-            found = true;
-            break;
+    {
+        bool found_esp = false;
+        for (cur = j ? j->child : NULL; cur; cur = cur->next) {
+            if (strcmp(oih_json_str(cur, "name", ""), "_http._tcp.local") == 0 &&
+                strcmp(oih_json_str(cur, "type", ""), "_services._dns-sd._udp") == 0) {
+                found = true;
+            }
+            if (strcmp(oih_json_str(cur, "name", ""), "_oih-esp32._tcp.local") == 0 &&
+                strcmp(oih_json_str(cur, "type", ""), "_services._dns-sd._udp") == 0) {
+                found_esp = true;
+            }
         }
+        CHECK(found);
+        CHECK(found_esp);
     }
-    CHECK(found);
     cJSON_Delete(j);
     oih_msg_free(&resp);
 }
@@ -2249,6 +2280,9 @@ int main(void)
     svc.n_text = 2;
     svc.addr_ipv4 = ipv4;
     svc.n_ipv4 = 1;
+    CHECK(oih_gateway_register_service(gw, &svc) == OIH_OK);
+    svc.instance = "unit-test-esp32";
+    svc.service = "_oih-esp32._tcp";
     CHECK(oih_gateway_register_service(gw, &svc) == OIH_OK);
 
     fprintf(stderr, "[ RUN ] login\n");

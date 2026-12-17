@@ -144,32 +144,58 @@ static int login(const char *token, bool persistent)
     return OIH_OK;
 }
 
-/* 把内置网页登记为本机服务，供 mDNSFind 返回（对应 gateway-go client/http.go 的 RegisterService） */
+/* 把内置网页登记为本机服务，供 mDNSFind 返回（对应 gateway-go client/http.go 的 RegisterService）：
+ *   1. _http._tcp       ：保留网页入口；
+ *   2. _oih-esp32._tcp  ：同一端口，自动对应 OpenIoTHub 应用的 ESP32 网关控制小程序。 */
 static void register_http_service(void)
 {
-    char id[64], hostname[40], ip[16];
-    const char *text[3];
+    char id[64], ctl_id[72], hostname[40], ip[16], ver[48];
+    const char *web_text[3];
+    const char *ctl_text[5];
     const char *ipv4[1];
+    int port;
     oih_service_entry_t e;
 
     if (!s_gw) {
         return;
     }
+    port = app_config_http_port();
     snprintf(id, sizeof(id), "id=gateway-c@%s", app_config_uuid());
+    snprintf(ctl_id, sizeof(ctl_id), "id=esp32-gateway@%s", app_config_uuid());
     snprintf(hostname, sizeof(hostname), "oih-gateway-%.8s.local.", app_config_uuid());
+    snprintf(ver, sizeof(ver), "version=%s", OIH_GATEWAY_VERSION);
     net_ip_str(ip, sizeof(ip));
-    text[0] = "name=gateway-c (" CONFIG_IDF_TARGET ")";
-    text[1] = id;
-    text[2] = "home-page=https://github.com/OpenIoTHub/gateway-go";
     ipv4[0] = ip;
+
+    web_text[0] = "name=gateway-c (" CONFIG_IDF_TARGET ")";
+    web_text[1] = id;
+    web_text[2] = "home-page=https://github.com/OpenIoTHub/gateway-go";
     memset(&e, 0, sizeof(e));
     e.instance = "gateway-c-web";
     e.service = "_http._tcp";
     e.domain = "local";
     e.hostname = hostname;
-    e.port = app_config_http_port();
-    e.text = text;
+    e.port = port;
+    e.text = web_text;
     e.n_text = 3;
+    e.ttl = 120;
+    e.addr_ipv4 = ipv4;
+    e.n_ipv4 = ip[0] ? 1 : 0;
+    oih_gateway_register_service(s_gw, &e);
+
+    ctl_text[0] = "name=ESP32 Gateway (" CONFIG_IDF_TARGET ")";
+    ctl_text[1] = ctl_id;
+    ctl_text[2] = "target=" CONFIG_IDF_TARGET;
+    ctl_text[3] = ver;
+    ctl_text[4] = "home-page=https://github.com/OpenIoTHub/gateway-go";
+    memset(&e, 0, sizeof(e));
+    e.instance = "gateway-c-esp32";
+    e.service = "_oih-esp32._tcp";
+    e.domain = "local";
+    e.hostname = hostname;
+    e.port = port;
+    e.text = ctl_text;
+    e.n_text = 5;
     e.ttl = 120;
     e.addr_ipv4 = ipv4;
     e.n_ipv4 = ip[0] ? 1 : 0;
