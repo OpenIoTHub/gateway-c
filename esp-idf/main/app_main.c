@@ -198,7 +198,7 @@ static void bring_up_network(void)
 void app_main(void)
 {
     uint32_t mdns_gen;
-    int ticks = 0;
+    uint64_t last_stats_ms;
 
     ESP_LOGI(TAG, "gateway-c %s (ESP-IDF %s, %s)，TLS：%s", OIH_GATEWAY_VERSION, esp_get_idf_version(),
              CONFIG_IDF_TARGET, oih_tls_available() ? "有" : "无");
@@ -233,20 +233,23 @@ void app_main(void)
     /* 走到这里说明新固件能联网、能起服务：确认本次 OTA 有效（否则下次重启会回滚到旧固件） */
     esp_ota_mark_app_valid_cancel_rollback();
     log_stats();
+    last_stats_ms = oih_pal_now_ms();
 
-    /* 主任务留作后台杂务：登录信息变化后刷新 mDNS 的 TXT 记录，定时打印内存与栈水位 */
+    /* 主任务留作后台杂务：地址或链路事件立即唤醒恢复；登录信息变化后刷新 mDNS TXT；定时打印资源水位 */
     for (;;) {
         uint32_t gen;
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        ticks += 2;
+        uint64_t now;
+        net_wait_event(2000);
         net_maintain();
         gen = app_gateway_generation();
         if (gen != mdns_gen) {
             mdns_gen = gen;
             mdns_svc_refresh();
         }
-        if (CONFIG_OIH_APP_STATS_INTERVAL_SEC > 0 && ticks >= CONFIG_OIH_APP_STATS_INTERVAL_SEC) {
-            ticks = 0;
+        now = oih_pal_now_ms();
+        if (CONFIG_OIH_APP_STATS_INTERVAL_SEC > 0 &&
+            now - last_stats_ms >= (uint64_t)CONFIG_OIH_APP_STATS_INTERVAL_SEC * 1000u) {
+            last_stats_ms = now;
             log_stats();
         }
     }

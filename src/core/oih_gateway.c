@@ -630,7 +630,7 @@ static bool session_register(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_t 
     return ok;
 }
 
-static void session_unregister(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_t *main_of)
+static void session_unregister(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_t *main_of, bool verified)
 {
     int i;
     oih_mutex_lock(gw->mx);
@@ -644,6 +644,16 @@ static void session_unregister(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_
     if (main_of) {
         main_of->session = NULL;
         main_of->online = false;
+        main_of->last_sess_verified = verified;
+        if (verified) {
+            if (main_of->pending_ip[0] != '\0') {
+                oih_strlcpy(main_of->last_ip, sizeof(main_of->last_ip), main_of->pending_ip);
+                main_of->pending_ip[0] = '\0';
+            }
+            main_of->fail_count = 0;
+        } else {
+            main_of->pending_ip[0] = '\0';
+        }
     }
     oih_mutex_unlock(gw->mx);
 }
@@ -704,56 +714,174 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
             oih_spawn_handler(gw, srv, oih_yamux_stream_io(st), depth, resv);
         }
         /* 注销之后停止流程不会再触碰本会话，可以安全销毁 */
-        session_unregister(gw, sess, main_of);
+        session_unregister(gw, sess, main_of, main_of ? oih_yamux_rx_seen(sess) : false);
     }
     oih_yamux_destroy(sess);
 }
 
 /* ---------------- 登录与重连 ---------------- */
 
-/* 先单独解析服务器域名：慢 DNS 不占用登录的连接超时，解析成功后拨号命中缓存。
- * 路由器换外网地址后它的 DNS 转发常要过一阵才恢复，服务器地址其实没变：
- * 这期间解析失败就用上次解析到的地址，不必等 DNS。 */
-static const char *login_host(oih_server_t *srv)
-{
-    oih_addr_t a;
+#define LOGIN_MAX_ADDRS 8
 
-    if (oih_addr_parse(srv->claims.host, 0, &a) == 0) {
-        return srv->claims.host;
+static bool server_stopped(oih_server_t *srv);
+static bool server_kicked(oih_gateway_t *gw, uint32_t kick);
+
+bool oih_server_last_ip(oih_server_t *srv, char *out, size_t cap)
+{
+    bool have = false;
+
+    if (out && cap > 0) {
+        out[0] = '\0';
     }
-    if (oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_UNSPEC, &a, 1) > 0) {
-        oih_addr_ip_str(&a, srv->last_ip, sizeof(srv->last_ip));
-        return srv->claims.host;
+    if (!srv || !out || cap == 0) {
+        return false;
     }
-    if (srv->last_ip[0] == '\0') {
-        return NULL;
+    oih_mutex_lock(srv->gw->mx);
+    if (srv->last_ip[0] != '\0') {
+        oih_strlcpy(out, cap, srv->last_ip);
+        have = true;
     }
-    OIH_LOGW(TAG, "解析不了 %s，改用上次解析到的 %s", srv->claims.host, srv->last_ip);
-    return srv->last_ip;
+    oih_mutex_unlock(srv->gw->mx);
+    return have;
 }
 
-static oih_yamux_t *login_server(oih_server_t *srv)
+static bool addr_in_list(const oih_addr_t *a, const oih_addr_t *list, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        if (oih_addr_equal(a, &list[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 逐个拨号已解析的地址列表，不再重复做 DNS 查询；拨号间隙响应停止与网络切换。 */
+static oih_stream_t *dial_server_addrs(oih_server_t *srv, uint32_t kick, const oih_addr_t *addrs, int n,
+                                       char *dialed_ip, size_t ipcap, char *err, size_t errcap)
 {
     oih_gateway_t *gw = srv->gw;
+    int timeout_ms = gw->cfg.login_timeout_ms;
+    uint64_t deadline = oih_pal_now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
+    int i;
+
+    if (err && errcap > 0) {
+        err[0] = '\0';
+    }
+    if (dialed_ip && ipcap > 0) {
+        dialed_ip[0] = '\0';
+    }
+    for (i = 0; i < n; i++) {
+        int t = timeout_ms;
+        oih_sock_t *sock;
+        if (server_stopped(srv) || server_kicked(gw, kick)) {
+            if (err && errcap > 0) {
+                snprintf(err, errcap, "aborted");
+            }
+            return NULL;
+        }
+        if (oih_addr_is_ipv4_link_local(&addrs[i])) {
+            if (err && errcap > 0) {
+                snprintf(err, errcap, "link-local address");
+            }
+            continue;
+        }
+        if (timeout_ms > 0) {
+            uint64_t now = oih_pal_now_ms();
+            if (now >= deadline) {
+                if (err && errcap > 0 && err[0] == '\0') {
+                    snprintf(err, errcap, "i/o timeout");
+                }
+                break;
+            }
+            t = (int)((deadline - now) / (uint64_t)(n - i));
+            if (t < 1) {
+                t = 1;
+            }
+        }
+        oih_pal_socket_purpose("登录服务器");
+        sock = oih_sock_tcp_connect(&addrs[i], t, err, errcap);
+        if (sock) {
+            oih_stream_t *io = oih_stream_from_sock(sock, 0);
+            if (!io) {
+                oih_sock_close(sock);
+                if (err && errcap > 0) {
+                    snprintf(err, errcap, "out of memory");
+                }
+                return NULL;
+            }
+            if (dialed_ip && ipcap > 0) {
+                oih_addr_ip_str(&addrs[i], dialed_ip, ipcap);
+            }
+            return io;
+        }
+    }
+    return NULL;
+}
+
+static oih_yamux_t *login_server(oih_server_t *srv, uint32_t kick)
+{
+    oih_gateway_t *gw = srv->gw;
+    oih_addr_t addrs[LOGIN_MAX_ADDRS];
+    char last_ip[46];
+    char dialed_ip[46];
     char err[128];
-    const char *host;
-    oih_stream_t *conn;
+    oih_stream_t *conn = NULL;
     oih_yamux_t *sess;
     cJSON *o;
-    int rc;
+    int n, rc;
 
-    host = login_host(srv);
-    if (!host) {
-        OIH_LOGW(TAG, "登录失败: 连接 %s:%d: lookup %s: no such host", srv->claims.host, srv->claims.tcp_port,
-                 srv->claims.host);
-        return NULL;
+    dialed_ip[0] = '\0';
+    err[0] = '\0';
+    oih_server_last_ip(srv, last_ip, sizeof(last_ip));
+
+    if (oih_addr_parse(srv->claims.host, (uint16_t)srv->claims.tcp_port, &addrs[0]) == OIH_OK) {
+        conn = dial_server_addrs(srv, kick, addrs, 1, dialed_ip, sizeof(dialed_ip), err, sizeof(err));
+    } else if (srv->dns_skip_left > 0 && last_ip[0] != '\0' &&
+               oih_addr_parse(last_ip, (uint16_t)srv->claims.tcp_port, &addrs[0]) == OIH_OK) {
+        /* 路由器换外网/内网地址后它的 DNS 转发常会连着超时几十秒：跳过几次 DNS，直接试上次已验证地址，
+         * 每隔几轮或网络配置变化后再重新解析，兼顾恢复速度与服务器换 IP。 */
+        srv->dns_skip_left--;
+        OIH_LOGW(TAG, "跳过刚超时的 DNS，直接尝试上次地址 %s:%d", last_ip, srv->claims.tcp_port);
+        conn = dial_server_addrs(srv, kick, addrs, 1, dialed_ip, sizeof(dialed_ip), err, sizeof(err));
+    } else {
+        n = oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_UNSPEC, addrs, LOGIN_MAX_ADDRS);
+        if (server_stopped(srv) || server_kicked(gw, kick)) {
+            return NULL;
+        }
+        if (n > 0) {
+            srv->dns_skip_left = 0;
+            conn = dial_server_addrs(srv, kick, addrs, n, dialed_ip, sizeof(dialed_ip), err, sizeof(err));
+            if (!conn && !server_stopped(srv) && !server_kicked(gw, kick) && last_ip[0] != '\0') {
+                oih_addr_t fb;
+                if (oih_addr_parse(last_ip, (uint16_t)srv->claims.tcp_port, &fb) == OIH_OK &&
+                    !addr_in_list(&fb, addrs, n)) {
+                    /* 路由器断网时常把域名劫持成自身管理地址：解析结果连不上时补试上次已验证地址。 */
+                    OIH_LOGW(TAG, "连接 %s 解析结果失败（%s），改试上次地址 %s:%d", srv->claims.host,
+                             err[0] ? err : "failed", last_ip, srv->claims.tcp_port);
+                    conn = dial_server_addrs(srv, kick, &fb, 1, dialed_ip, sizeof(dialed_ip), err, sizeof(err));
+                }
+            }
+        } else if (last_ip[0] != '\0' &&
+                   oih_addr_parse(last_ip, (uint16_t)srv->claims.tcp_port, &addrs[0]) == OIH_OK) {
+            srv->dns_skip_left = 2;
+            OIH_LOGW(TAG, "解析不了 %s，改用上次解析到的 %s", srv->claims.host, last_ip);
+            conn = dial_server_addrs(srv, kick, addrs, 1, dialed_ip, sizeof(dialed_ip), err, sizeof(err));
+        } else {
+            OIH_LOGW(TAG, "登录失败: 连接 %s:%d: lookup %s: no such host", srv->claims.host, srv->claims.tcp_port,
+                     srv->claims.host);
+            return NULL;
+        }
     }
-    conn = oih_stream_tcp_dial(host, srv->claims.tcp_port, gw->cfg.login_timeout_ms, err, sizeof(err));
+
     if (!conn) {
-        OIH_LOGW(TAG, "登录失败: 连接 %s:%d: %s", host, srv->claims.tcp_port, err);
+        if (!server_stopped(srv) && !server_kicked(gw, kick)) {
+            OIH_LOGW(TAG, "登录失败: 连接 %s:%d: %s", srv->claims.host, srv->claims.tcp_port, err[0] ? err : "failed");
+        }
         return NULL;
     }
-    conn->write_timeout_ms = (int)gw->cfg.mux.conn_write_timeout_ms;
+    conn->write_timeout_ms =
+        gw->cfg.login_timeout_ms > 0 ? gw->cfg.login_timeout_ms : (int)gw->cfg.mux.conn_write_timeout_ms;
 
     o = cJSON_CreateObject();
     if (!o) {
@@ -765,19 +893,50 @@ static oih_yamux_t *login_server(oih_server_t *srv)
     cJSON_AddStringToObject(o, "Arch", gw->arch);
     cJSON_AddStringToObject(o, "Version", gw->version);
     cJSON_AddBoolToObject(o, "DisableMuxer", 0);
+
+    oih_mutex_lock(gw->mx);
+    if (srv->stop || gw->stopping || gw->net_kick != kick) {
+        oih_mutex_unlock(gw->mx);
+        cJSON_Delete(o);
+        oih_stream_destroy(conn);
+        return NULL;
+    }
+    srv->login_io = conn;
+    oih_mutex_unlock(gw->mx);
+
     rc = oih_msg_write(conn, OIH_MT_GATEWAY_LOGIN, o);
+
+    oih_mutex_lock(gw->mx);
+    srv->login_io = NULL;
+    oih_mutex_unlock(gw->mx);
+
     cJSON_Delete(o);
     if (rc != 0) {
         OIH_LOGW(TAG, "登录失败: 发送 GatewayLogin 出错");
         oih_stream_destroy(conn);
         return NULL;
     }
-    /* 服务器不应答，连接直接升级为 yamux（网关为 Server 角色） */
+    conn->write_timeout_ms = (int)gw->cfg.mux.conn_write_timeout_ms;
+
+    /* 服务器不应答，连接直接升级为 yamux（网关为 Server 角色）。
+     * 紧接着发一帧 yamux Ping，让服务器立刻回 Ack：一方面把黑洞/劫持连接从“已在线”里区分出来，
+     * 另一方面在 ping_timeout_ms 内就能拆掉半开会话，不必再干等一整个保活间隔。 */
     sess = oih_yamux_create(conn, &gw->cfg.mux);
     if (!sess) {
         oih_stream_destroy(conn);
         return NULL;
     }
+    if (gw->cfg.mux.keepalive_ms > 0) {
+        oih_yamux_probe(sess, 0, gw->cfg.mux.ping_timeout_ms);
+    }
+    oih_mutex_lock(gw->mx);
+    if (dialed_ip[0] != '\0') {
+        oih_strlcpy(srv->pending_ip, sizeof(srv->pending_ip), dialed_ip);
+        if (srv->last_ip[0] == '\0') {
+            oih_strlcpy(srv->last_ip, sizeof(srv->last_ip), dialed_ip);
+        }
+    }
+    oih_mutex_unlock(gw->mx);
     return sess;
 }
 
@@ -845,7 +1004,7 @@ static void server_main(void *arg)
         oih_mutex_unlock(gw->mx);
         OIH_LOGI(TAG, "开始(重新)连接: %s @ %s", srv->claims.run_id, srv->claims.host);
         started = oih_pal_now_ms();
-        sess = login_server(srv);
+        sess = login_server(srv, kick);
         if (server_stopped(srv)) {
             if (sess) {
                 oih_yamux_destroy(sess); /* 还没登记进网关，停止流程不会替我们关 */
@@ -857,25 +1016,39 @@ static void server_main(void *arg)
             if (sess) {
                 oih_yamux_destroy(sess);
             }
+            srv->dns_skip_left = 0;
             backoff = gw->cfg.reconnect_min_ms;
             continue;
         }
         if (sess) {
+            bool verified;
             OIH_LOGI(TAG, "login OK! (%s @ %s:%d)", srv->claims.run_id, srv->claims.host, srv->claims.tcp_port);
             oih_serve_session(gw, srv, sess, 0, srv);
             OIH_LOGI(TAG, "与服务器的会话已断开: %s @ %s", srv->claims.run_id, srv->claims.host);
-            if (oih_pal_now_ms() - started > 60000u) {
+            oih_mutex_lock(gw->mx);
+            verified = srv->last_sess_verified;
+            if (!verified && gw->net_kick == kick) {
+                srv->fail_count++;
+            }
+            oih_mutex_unlock(gw->mx);
+            if (verified && oih_pal_now_ms() - started > 60000u) {
                 backoff = gw->cfg.reconnect_min_ms; /* 稳定运行过，重置退避 */
             }
             if (server_kicked(gw, kick)) {
+                srv->dns_skip_left = 0;
                 backoff = gw->cfg.reconnect_min_ms;
                 continue;
             }
+        } else {
+            oih_mutex_lock(gw->mx);
+            srv->fail_count++;
+            oih_mutex_unlock(gw->mx);
         }
         if (server_wait(srv, backoff, &kicked)) {
             break;
         }
         if (kicked) {
+            srv->dns_skip_left = 0;
             backoff = gw->cfg.reconnect_min_ms;
             continue;
         }
@@ -956,6 +1129,9 @@ int oih_gateway_del_server(oih_gateway_t *gw, const char *run_id)
             if (it->session) {
                 oih_yamux_shutdown(it->session);
             }
+            if (it->login_io && it->login_io->close) {
+                it->login_io->close(it->login_io);
+            }
             rc = OIH_OK;
             break;
         }
@@ -967,6 +1143,7 @@ int oih_gateway_del_server(oih_gateway_t *gw, const char *run_id)
 
 void oih_gateway_reconnect(oih_gateway_t *gw)
 {
+    oih_server_t *it;
     int i;
 
     if (!gw) {
@@ -982,6 +1159,11 @@ void oih_gateway_reconnect(oih_gateway_t *gw)
      * 所以这里看到的指针都还活着。shutdown 等发送线程的时候会放开会话自己的锁。 */
     for (i = 0; i < gw->n_sessions; i++) {
         oih_yamux_shutdown(gw->sessions[i].sess);
+    }
+    for (it = gw->servers; it; it = it->next) {
+        if (it->login_io && it->login_io->close) {
+            it->login_io->close(it->login_io);
+        }
     }
     close_pending_ipv6_locked(gw);
     oih_cond_broadcast(gw->cond);
@@ -1035,6 +1217,57 @@ bool oih_gateway_any_online(oih_gateway_t *gw)
     }
     oih_mutex_unlock(gw->mx);
     return online;
+}
+
+bool oih_gateway_any_verified(oih_gateway_t *gw)
+{
+    oih_server_t *it;
+    bool verified = false;
+
+    if (!gw) {
+        return false;
+    }
+    oih_mutex_lock(gw->mx);
+    for (it = gw->servers; it; it = it->next) {
+        if (!it->removed && it->online && it->session && oih_yamux_rx_seen(it->session)) {
+            if (it->pending_ip[0] != '\0') {
+                oih_strlcpy(it->last_ip, sizeof(it->last_ip), it->pending_ip);
+                it->pending_ip[0] = '\0';
+            }
+            it->fail_count = 0;
+            verified = true;
+            break;
+        }
+    }
+    oih_mutex_unlock(gw->mx);
+    return verified;
+}
+
+uint32_t oih_gateway_login_failures(oih_gateway_t *gw)
+{
+    oih_server_t *it;
+    uint32_t min_fails = 0;
+    bool any = false;
+
+    if (!gw) {
+        return 0;
+    }
+    oih_mutex_lock(gw->mx);
+    for (it = gw->servers; it; it = it->next) {
+        if (it->removed) {
+            continue;
+        }
+        if (it->online && it->session && oih_yamux_rx_seen(it->session)) {
+            oih_mutex_unlock(gw->mx);
+            return 0;
+        }
+        if (!any || it->fail_count < min_fails) {
+            min_fails = it->fail_count;
+            any = true;
+        }
+    }
+    oih_mutex_unlock(gw->mx);
+    return any ? min_fails : 0;
 }
 
 uint64_t oih_gateway_rx_age_ms(oih_gateway_t *gw)
@@ -1115,9 +1348,21 @@ static void free_list(char **list, int n)
     free(list);
 }
 
+static void free_service_rec(oih_service_rec_t *r)
+{
+    free(r->instance);
+    free(r->service);
+    free(r->domain);
+    free(r->hostname);
+    free_list(r->text, r->n_text);
+    free_list(r->ipv4, r->n_ipv4);
+    free_list(r->ipv6, r->n_ipv6);
+}
+
 int oih_gateway_register_service(oih_gateway_t *gw, const oih_service_entry_t *e)
 {
-    oih_service_rec_t rec, *n;
+    oih_service_rec_t rec, *n = NULL;
+    int i, found = -1;
 
     memset(&rec, 0, sizeof(rec));
     rec.instance = dup_str(e->instance);
@@ -1134,20 +1379,28 @@ int oih_gateway_register_service(oih_gateway_t *gw, const oih_service_entry_t *e
     rec.n_ipv6 = rec.ipv6 ? e->n_ipv6 : 0;
 
     oih_mutex_lock(gw->mx);
-    n = (oih_service_rec_t *)realloc(gw->services, (size_t)(gw->n_services + 1) * sizeof(*n));
-    if (n) {
-        gw->services = n;
-        gw->services[gw->n_services++] = rec;
+    for (i = 0; i < gw->n_services; i++) {
+        oih_service_rec_t *r = &gw->services[i];
+        if (r->instance && rec.instance && strcmp(r->instance, rec.instance) == 0 && r->service && rec.service &&
+            strcmp(r->service, rec.service) == 0 && r->domain && rec.domain && strcmp(r->domain, rec.domain) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found >= 0) {
+        free_service_rec(&gw->services[found]);
+        gw->services[found] = rec;
+        n = gw->services;
+    } else {
+        n = (oih_service_rec_t *)realloc(gw->services, (size_t)(gw->n_services + 1) * sizeof(*n));
+        if (n) {
+            gw->services = n;
+            gw->services[gw->n_services++] = rec;
+        }
     }
     oih_mutex_unlock(gw->mx);
     if (!n) {
-        free(rec.instance);
-        free(rec.service);
-        free(rec.domain);
-        free(rec.hostname);
-        free_list(rec.text, rec.n_text);
-        free_list(rec.ipv4, rec.n_ipv4);
-        free_list(rec.ipv6, rec.n_ipv6);
+        free_service_rec(&rec);
         return OIH_ERR;
     }
     return OIH_OK;
@@ -1165,6 +1418,9 @@ int oih_gateway_stop(oih_gateway_t *gw, int wait_ms)
     gw->stopping = true;
     for (it = gw->servers; it; it = it->next) {
         it->stop = true;
+        if (it->login_io && it->login_io->close) {
+            it->login_io->close(it->login_io);
+        }
     }
     /* 关闭所有存活的会话与握手中的 IPv6 连接：其上的流随之失效，处理线程陆续退出 */
     for (i = 0; i < gw->n_sessions; i++) {

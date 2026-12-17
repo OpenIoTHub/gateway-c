@@ -10,6 +10,7 @@ idf_component_register(
         "app_gateway.c"
         "fwd_cache.c"
         "net.c"
+        "net_recover.c"
         "provisioning.c"
         "prov_boot.c"
         "prov_env.c"

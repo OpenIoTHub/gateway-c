@@ -22,10 +22,11 @@ bool net_wait_ip(int timeout_ms);
 /* 同上，但没关联上就每几秒再连一次，驱动停在“正在连接”时也不会停。timeout_ms < 0 一直试。 */
 bool net_wait_ip_persistent(int timeout_ms);
 bool net_has_ip(void);
-/* 主循环里大约每 2 秒调用一次。
- * 本机地址、掩码、网关或 DNS 变了，就拆掉到服务器的连接并马上重连。
- * 路由器换了 LAN 地址、出口不通、Wi-Fi 还连着但一直没有 IP，或连上之后 TCP 半开着下不去，
- * 会重新要一次 DHCP；仍然不行就重连 Wi-Fi。云端本来就通着时不动链路。 */
+/* 等待网络事件唤醒，或最多等待 timeout_ms 毫秒。用于主循环在地址变化或断链时立刻响应。 */
+void net_wait_event(int timeout_ms);
+/* 主循环里定时及网络事件唤醒后调用。
+ * 覆盖本机地址/网关/DNS/IPv6 变化、TCP 黑洞、DHCP 失效、Wi-Fi 假死与出口异常，
+ * 优先分级原地恢复，仅在多级恢复与多次重连均失败后重启设备。 */
 void net_maintain(void);
 /* 当前的 IPv4 地址文本；没有地址时为空串。 */
 void net_ip_str(char *buf, size_t cap);

@@ -2108,6 +2108,103 @@ static void test_refuse_link_local_dial(void)
     CHECK(open_fd_count() == before);
 }
 
+/* 1. 正常登录会经初始 yamux Ping 迅速得到服务器确认（any_verified=true, login_failures=0）；
+ * 2. 黑洞服务器只收下 GatewayLogin 却从不回任何帧：any_verified 始终为 false，
+ *    ping_timeout_ms 后会话断开并累加 login_failures；
+ * 3. 同一 (instance, service, domain) 重复登记只原地更新地址，不产生重复条目。 */
+static void test_login_verification_and_failures(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_sock_t *bh_listener;
+    uint16_t bh_port;
+    char bh_token[1024], json[512], b64[1024];
+    oih_sock_t *accepted;
+    oih_stream_t *conn;
+    oih_msg_t m;
+    size_t i, n;
+    uint64_t t0;
+    const char *ipv4_a[] = { "10.0.0.1" };
+    const char *ipv4_b[] = { "10.0.0.2" };
+    oih_service_entry_t svc;
+
+    bh_listener = test_listen(&bh_port);
+    snprintf(json, sizeof(json),
+             "{\"RunId\":\"11111111-1111-1111-1111-111111111111\",\"Host\":\"127.0.0.1\",\"TcpPort\":%u,"
+             "\"KcpPort\":%u,\"TlsPort\":0,\"GrpcPort\":0,\"UDPApiPort\":0,\"KCPApiPort\":0,"
+             "\"Permission\":[\"gateway\"],\"Txts\":{},\"nbf\":1,\"exp\":4102444800}",
+             (unsigned)bh_port, (unsigned)bh_port);
+    REQUIRE(oih_b64_encode((const uint8_t *)json, strlen(json), b64, sizeof(b64)) > 0);
+    n = strlen(b64);
+    while (n > 0 && b64[n - 1] == '=') {
+        b64[--n] = '\0';
+    }
+    for (i = 0; i < n; i++) {
+        if (b64[i] == '+') {
+            b64[i] = '-';
+        } else if (b64[i] == '/') {
+            b64[i] = '_';
+        }
+    }
+    snprintf(bh_token, sizeof(bh_token), "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.%s.c2ln", b64);
+
+    oih_gateway_config_init(&cfg);
+    cfg.version = "9.9.9-test";
+    cfg.mux.keepalive_ms = 5000;
+    cfg.mux.ping_timeout_ms = 400;
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 200;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+
+    /* 同名本地服务重复登记只覆盖不追加 */
+    memset(&svc, 0, sizeof(svc));
+    svc.instance = "web";
+    svc.service = "_http._tcp";
+    svc.domain = "local";
+    svc.hostname = "gw.local.";
+    svc.port = 34323;
+    svc.ttl = 120;
+    svc.addr_ipv4 = ipv4_a;
+    svc.n_ipv4 = 1;
+    CHECK(oih_gateway_register_service(gw, &svc) == OIH_OK);
+    CHECK(gw->n_services == 1);
+    svc.addr_ipv4 = ipv4_b;
+    CHECK(oih_gateway_register_service(gw, &svc) == OIH_OK);
+    CHECK(gw->n_services == 1);
+    CHECK(gw->services[0].n_ipv4 == 1 && strcmp(gw->services[0].ipv4[0], "10.0.0.2") == 0);
+
+    REQUIRE(oih_gateway_add_server(gw, bh_token, NULL) == OIH_OK);
+    accepted = oih_sock_tcp_accept(bh_listener, 5000, NULL);
+    REQUIRE(accepted != NULL);
+    conn = oih_stream_from_sock(accepted, 0);
+    REQUIRE(conn != NULL);
+    REQUIRE(oih_msg_read(conn, &m, 5000) == OIH_OK);
+    CHECK(oih_msg_is(&m, OIH_MT_GATEWAY_LOGIN));
+    oih_msg_free(&m);
+
+    /* 网关发完 GatewayLogin 后会标记 online，但黑洞不回任何 yamux 帧，所以 verified 必须一直为 false */
+    t0 = oih_pal_now_ms();
+    while (!oih_gateway_any_online(gw) && oih_pal_now_ms() - t0 < 2000) {
+        oih_pal_sleep_ms(10);
+    }
+    CHECK(!oih_gateway_any_verified(gw));
+    /* 等待初始 Ping 超时拆会话并累加失败次数 */
+    t0 = oih_pal_now_ms();
+    while (oih_gateway_login_failures(gw) < 1 && oih_pal_now_ms() - t0 < 3000) {
+        CHECK(!oih_gateway_any_verified(gw));
+        oih_pal_sleep_ms(20);
+    }
+    CHECK(oih_gateway_login_failures(gw) >= 1);
+    CHECK(!oih_gateway_any_verified(gw));
+
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_stream_destroy(conn);
+    oih_sock_shutdown(bh_listener);
+    oih_sock_close(bh_listener);
+    oih_gateway_free(gw);
+}
+
 int main(void)
 {
     oih_gateway_config_t cfg;
@@ -2193,11 +2290,13 @@ int main(void)
         mux = accept_login(5000);
         CHECK(oih_pal_now_ms() - t0 < 6000);
         REQUIRE(mux != NULL);
-        for (i = 0; i < 100 && !oih_gateway_is_online(gw, g_run_id); i++) {
+        for (i = 0; i < 100 && !oih_gateway_any_verified(gw); i++) {
             oih_pal_sleep_ms(10);
         }
         CHECK(oih_gateway_is_online(gw, g_run_id));
         CHECK(oih_gateway_any_online(gw));
+        CHECK(oih_gateway_any_verified(gw));
+        CHECK(oih_gateway_login_failures(gw) == 0);
         CHECK(oih_gateway_rx_age_ms(gw) < 5000);
         gw->cfg.reconnect_min_ms = saved_min;
         gw->cfg.reconnect_max_ms = saved_max;
@@ -2240,6 +2339,8 @@ int main(void)
 
     fprintf(stderr, "[ RUN ] disabled_capabilities\n");
     test_disabled_capabilities(all_caps);
+    fprintf(stderr, "[ RUN ] login_verification_and_failures\n");
+    test_login_verification_and_failures();
     fprintf(stderr, "[ RUN ] ipv6_reclamation\n");
     test_ipv6_reclamation();
     fprintf(stderr, "[ RUN ] access_log\n");

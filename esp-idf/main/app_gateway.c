@@ -152,6 +152,9 @@ static void register_http_service(void)
     const char *ipv4[1];
     oih_service_entry_t e;
 
+    if (!s_gw) {
+        return;
+    }
     snprintf(id, sizeof(id), "id=gateway-c@%s", app_config_uuid());
     snprintf(hostname, sizeof(hostname), "oih-gateway-%.8s.local.", app_config_uuid());
     net_ip_str(ip, sizeof(ip));
@@ -171,6 +174,11 @@ static void register_http_service(void)
     e.addr_ipv4 = ipv4;
     e.n_ipv4 = ip[0] ? 1 : 0;
     oih_gateway_register_service(s_gw, &e);
+}
+
+void app_gateway_refresh_http_service(void)
+{
+    register_http_service();
 }
 
 /* 网关线程、内置网页和 mDNS 在规划之后才启动，esp32c3 上实测共占约 44 KiB 片内内存 */

@@ -43,6 +43,10 @@ target_include_directories(test_fw_index PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../
 oih_add_test(test_fwd_cache ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/fwd_cache.c)
 target_include_directories(test_fwd_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
+# ESP32 网络恢复与重连策略：纯状态机，不依赖 ESP-IDF
+oih_add_test(test_net_recover ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/net_recover.c)
+target_include_directories(test_net_recover PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
 oih_add_test(test_bufpool)
 
 # ---- 可裁剪能力的测试 ----

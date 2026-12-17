@@ -22,6 +22,8 @@ typedef struct {
 /* 创建核心并登录全部已保存的服务器。0 成功。 */
 int app_gateway_start(void);
 oih_gateway_t *app_gateway(void);
+/* 本机 IPv4 变化后刷新登记给 mDNSFind 的内置网页地址。 */
+void app_gateway_refresh_http_service(void);
 
 /* 当前已登录的服务器，返回条数。 */
 int app_gateway_servers(app_server_info_t *out, int max);

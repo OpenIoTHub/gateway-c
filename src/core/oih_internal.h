@@ -14,11 +14,16 @@ typedef struct oih_server {
     oih_gateway_t *gw;
     char *token;
     oih_token_t claims;
-    bool stop;            /* 受 gw->mx 保护 */
-    bool removed;         /* 已被 del_server 移除 */
-    bool online;          /* 主会话在线 */
-    oih_yamux_t *session; /* 当前主会话（在线时非 NULL） */
-    char last_ip[46];     /* 上次解析到的服务器地址；只由本服务器的登录线程读写 */
+    bool stop;                 /* 受 gw->mx 保护 */
+    bool removed;              /* 已被 del_server 移除 */
+    bool online;               /* 主会话在线 */
+    bool last_sess_verified;   /* 最近一次主会话是否收到过服务器帧 */
+    oih_yamux_t *session;      /* 当前主会话（在线时非 NULL） */
+    oih_stream_t *login_io;    /* 正在发送 GatewayLogin 的底层流（重连/停止时可立即打断） */
+    char last_ip[46];          /* 最近一次已验证的服务器地址（受 gw->mx 保护，供登录与工作连接回退） */
+    char pending_ip[46];       /* 本次连接拨通的地址，收到服务器帧后升格为 last_ip */
+    uint32_t fail_count;       /* 连续登录失败（或未收到服务器应答即断线）的次数（受 gw->mx 保护） */
+    uint32_t dns_skip_left;    /* DNS 刚超时失败时，接下来几次快速重试直接走 last_ip；只由登录线程读写 */
     struct oih_server *next;
 } oih_server_t;
 
@@ -109,6 +114,9 @@ struct oih_gateway {
 /* 以分离线程运行 fn 并计入 n_threads；网关正在停止或创建失败时返回 OIH_ERR（fn 不会运行）。
  * fn 返回后由包装函数负责递减计数。 */
 int oih_gw_spawn(oih_gateway_t *gw, oih_thread_fn fn, void *arg, size_t stack);
+
+/* 读出该服务器最近一次已验证的解析地址（未记录时写出空串）。返回是否有地址。 */
+bool oih_server_last_ip(oih_server_t *srv, char *out, size_t cap);
 
 /* ---- 内存闸门（oih_gateway.c；说明见 oih_gateway.h 的 oih_mem_gate_t） ---- */
 /* 闸门里为一条流记下的预留。分两个阶段：

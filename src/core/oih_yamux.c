@@ -148,6 +148,7 @@ struct oih_yamux {
     uint64_t probe_deadline; /* oih_yamux_probe 提前的时限，0 表示没有 */
     uint64_t last_rx;
     uint64_t last_ping;
+    bool rx_seen; /* 至少收到过对端的一个合法帧 */
     /* oih_yamux_probe 据这两项判断会话是不是真的闲着（__atomic 读写，不拿锁） */
     uint32_t tx_busy;  /* 正在写或排队等着写底层连接的线程数 */
     bool rx_waiting;   /* 读线程停在某条流上等它腾出接收缓冲 */
@@ -757,6 +758,7 @@ static oih_yamux_stream_t *handle_syn(oih_yamux_t *s, uint32_t sid, uint64_t rx_
     *rc = YX_FRAME_OK;
     oih_mutex_lock(s->mx);
     s->last_rx = rx_now;
+    s->rx_seen = true;
     if ((sid & 1u) == (s->cfg.client ? 1u : 0u)) {
         /* 对端发起的流 ID 奇偶性必须与本端相反（否则两端是同一角色） */
         OIH_LOGE(TAG, "both endpoints use the same role (stream %lu)", (unsigned long)sid);
@@ -807,6 +809,7 @@ static oih_yamux_stream_t *reader_acquire(oih_yamux_t *s, uint32_t sid, uint64_t
     oih_yamux_stream_t *st;
     oih_mutex_lock(s->mx);
     s->last_rx = rx_now;
+    s->rx_seen = true;
     st = find_stream_locked(s, sid);
     if (st) {
         st->in_reader = true;
@@ -1115,6 +1118,7 @@ static int process_frame(oih_yamux_t *s, const uint8_t *hdr, uint64_t rx_now)
         bool ok = true;
         oih_mutex_lock(s->mx);
         s->last_rx = rx_now;
+        s->rx_seen = true;
         if (flags & YX_FLAG_SYN) {
             ok = ctl_push_locked(s, YX_TYPE_PING, YX_FLAG_ACK, 0, length);
         } else if ((flags & YX_FLAG_ACK) && s->ping_out == length) {
@@ -1130,6 +1134,7 @@ static int process_frame(oih_yamux_t *s, const uint8_t *hdr, uint64_t rx_now)
             OIH_LOGI(TAG, "remote goaway (normal)");
             oih_mutex_lock(s->mx);
             s->last_rx = rx_now;
+            s->rx_seen = true;
             s->remote_goaway = true;
             oih_mutex_unlock(s->mx);
             return YX_FRAME_OK;
@@ -1587,6 +1592,19 @@ uint64_t oih_yamux_rx_age_ms(oih_yamux_t *s)
     oih_mutex_unlock(s->mx);
     now = oih_pal_now_ms();
     return now > last ? now - last : 0;
+}
+
+bool oih_yamux_rx_seen(oih_yamux_t *s)
+{
+    bool seen;
+
+    if (!s) {
+        return false;
+    }
+    oih_mutex_lock(s->mx);
+    seen = s->rx_seen;
+    oih_mutex_unlock(s->mx);
+    return seen;
 }
 
 void oih_yamux_probe(oih_yamux_t *s, uint32_t idle_ms, uint32_t timeout_ms)

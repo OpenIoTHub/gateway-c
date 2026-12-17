@@ -83,6 +83,8 @@ bool oih_yamux_is_closed(oih_yamux_t *s);
 uint32_t oih_yamux_num_streams(oih_yamux_t *s);
 /* 距上次收到对端任何一个帧的毫秒数。创建时从创建时刻算。可在任意线程调用。 */
 uint64_t oih_yamux_rx_age_ms(oih_yamux_t *s);
+/* 建立会话以来是否已收到过对端的至少一个合法帧（区分真正在线与黑洞/半开连接）。可在任意线程调用。 */
+bool oih_yamux_rx_seen(oih_yamux_t *s);
 
 /* 不等保活间隔，马上发一个 Ping：timeout_ms 内没有应答就和保活超时一样关闭会话。
  * idle_ms 内收到过帧时不发；已有 Ping 在途时只把它的时限提前。读线程在等某条流腾出缓冲、

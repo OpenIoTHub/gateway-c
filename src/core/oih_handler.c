@@ -339,6 +339,13 @@ static oih_stream_t *new_work_conn(oih_gateway_t *gw, oih_server_t *srv)
 
     conn = oih_stream_tcp_dial(srv->claims.host, srv->claims.tcp_port, WORK_CONN_DIAL_TIMEOUT_MS, err, sizeof(err));
     if (!conn) {
+        char last_ip[46];
+        if (oih_server_last_ip(srv, last_ip, sizeof(last_ip)) && strcmp(last_ip, srv->claims.host) != 0) {
+            OIH_LOGW(TAG, "工作连接拨号 %s 失败（%s），改试上次已验证地址 %s", srv->claims.host, err, last_ip);
+            conn = oih_stream_tcp_dial(last_ip, srv->claims.tcp_port, WORK_CONN_DIAL_TIMEOUT_MS, err, sizeof(err));
+        }
+    }
+    if (!conn) {
         OIH_LOGW(TAG, "创建到服务端的工作连接失败: %s", err);
         return NULL;
     }
