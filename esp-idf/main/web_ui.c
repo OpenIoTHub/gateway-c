@@ -16,7 +16,9 @@
 #endif
 #include "esp_idf_version.h"
 #include "esp_log.h"
+#if CONFIG_OIH_APP_OTA
 #include "esp_ota_ops.h"
+#endif
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -395,8 +397,6 @@ static esp_err_t token_delete_post(httpd_req_t *req)
 
 /* ---------------- 固件升级与恢复出厂 ---------------- */
 
-#if CONFIG_OIH_APP_OTA
-
 static esp_err_t ota_page_get(httpd_req_t *req)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
@@ -413,6 +413,11 @@ static esp_err_t ota_page_get(httpd_req_t *req)
     cJSON_AddStringToObject(o, "part", running ? running->label : "?");
     cJSON_AddStringToObject(o, "date", desc->date);
     cJSON_AddStringToObject(o, "time", desc->time);
+#if CONFIG_OIH_APP_OTA
+    cJSON_AddBoolToObject(o, "ota", 1);
+#else
+    cJSON_AddBoolToObject(o, "ota", 0);
+#endif
     json = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
     if (!json) {
@@ -422,6 +427,8 @@ static esp_err_t ota_page_get(httpd_req_t *req)
     free(json);
     return rc;
 }
+
+#if CONFIG_OIH_APP_OTA
 
 /* 网页任务的栈在 PSRAM 时，写 Flash 会关缓存，不能在那条栈上做。参数先抄进片内栈再调用。 */
 typedef struct {
@@ -1048,8 +1055,8 @@ esp_err_t web_ui_start(int port)
         { .uri = "/wifi", .method = HTTP_POST, .handler = wifi_post },
         { .uri = "/reprovision", .method = HTTP_POST, .handler = reprovision_post },
 #endif
-#if CONFIG_OIH_APP_OTA
         { .uri = "/ota", .method = HTTP_GET, .handler = ota_page_get },
+#if CONFIG_OIH_APP_OTA
         { .uri = "/ota", .method = HTTP_POST, .handler = ota_post },
         { .uri = "/api/firmware", .method = HTTP_GET, .handler = firmware_get },
         { .uri = "/ota/progress", .method = HTTP_GET, .handler = ota_progress_get },

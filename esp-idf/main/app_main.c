@@ -18,7 +18,9 @@
 #include "esp_idf_version.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
 #include "esp_ota_ops.h"
+#endif
 #if CONFIG_SPIRAM
 #include "esp_psram.h"
 #endif
@@ -237,7 +239,9 @@ void app_main(void)
 
     /* 先确认核心网关、管理网页与本次 OTA 有效，再启动可选的内置硬件服务（ESPCAM / 迷你 NAS），
      * 避免外设配置错误或硬件异常阻断核心系统运行或误触发 OTA 回滚。 */
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
     esp_ota_mark_app_valid_cancel_rollback();
+#endif
     svc_espcam_init();
     svc_nas_init();
     svc_zbthread_init();

@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
-"""把网页刷机页面和各芯片的固件拼成一个可以直接托管的静态站点。
+"""把网页刷机页面和各芯片、各 Flash 规格的固件拼成一个可以直接托管的静态站点。
 
     python3 web-flasher/build_site.py --firmware dist/firmware --out dist/site
 
 --firmware 是 esp-idf/tools/build-firmware.sh 的输出目录：
-  - 4MB（默认，兼容旧设备）：<firmware>/<芯片>/info.json（也兼容 <firmware>/4mb/<芯片>/info.json）
-  - 8MB：                    <firmware>/8mb/<芯片>/info.json
-  - 16MB：                   <firmware>/16mb/<芯片>/info.json
+  - 4MB（单分区无 OTA，兼容路径）：<firmware>/<芯片>/info.json（也兼容 <firmware>/4mb/<芯片>/info.json）
+  - 8MB / 16MB / 32MB / 64MB / 128MB（双 OTA）：<firmware>/<flash>/<芯片>/info.json
 
 输出：
 
-    <out>/index.html style.css app.js i18n.js   本目录的页面
-    <out>/vendor/esp-web-tools/                 刷机组件（从 npm 的发布包里取 dist/web，版本和校验值固定）
-    <out>/firmware/<芯片>/…                      4MB 固件文件（兼容已部署设备 OTA）
-    <out>/firmware/8mb/<芯片>/…                  8MB 固件文件
-    <out>/firmware/16mb/<芯片>/…                 16MB 固件文件
-    <out>/firmware/manifest.json                默认（4MB）ESP Web Tools 清单
-    <out>/firmware/manifest-{4mb,8mb,16mb}.json 各 Flash 规格的 ESP Web Tools 清单
-    <out>/firmware/index.json                   默认（4MB）版本信息与下载表（< 16 KiB，兼容旧设备 OTA）
-    <out>/firmware/index-{4mb,8mb,16mb}.json    各 Flash 规格的版本信息与下载表
+    <out>/index.html style.css app.js i18n.js        本目录的页面
+    <out>/vendor/esp-web-tools/                      刷机组件（npm 发布包 dist/web，版本与校验值固定）
+    <out>/firmware/<芯片>/…                           4MB 固件文件
+    <out>/firmware/<flash>/<芯片>/…                   8MB/16MB/32MB/64MB/128MB 固件文件
+    <out>/firmware/manifest.json                     默认（4MB）ESP Web Tools 清单
+    <out>/firmware/manifest-<flash>.json             各 Flash 规格的 ESP Web Tools 清单
+    <out>/firmware/index.json                        默认（4MB）版本信息与下载表（<= 16 KiB）
+    <out>/firmware/index-<flash>.json                各 Flash 规格的版本信息与下载表（<= 16 KiB）
 
 只用标准库。--esp-web-tools 给一个已下载的 tgz 时不访问网络。
 """
@@ -48,11 +46,14 @@ ESP_WEB_TOOLS_URL = (
 # 页面上的排列顺序；不在表里的芯片排在后面
 CHIP_ORDER = ["esp32", "esp32s2", "esp32s3", "esp32s31", "esp32c3", "esp32c6", "esp32c61", "esp32c5", "esp32p4"]
 
-# 支持的 Flash 规格；4mb 放在 firmware/<芯片>/ 下保持向后兼容
+# 支持的 Flash 规格；4mb 放在 firmware/<芯片>/ 下且采用单分区（无 OTA，仅线刷）
 FLASH_SPECS = [
-    {"key": "4mb", "label": "4MB", "sizeMb": 4, "prefix": "", "otaSlot": "2×1.88 MB"},
-    {"key": "8mb", "label": "8MB", "sizeMb": 8, "prefix": "8mb/", "otaSlot": "2×3.81 MB"},
-    {"key": "16mb", "label": "16MB", "sizeMb": 16, "prefix": "16mb/", "otaSlot": "2×7.81 MB"},
+    {"key": "4mb", "label": "4MB", "sizeMb": 4, "prefix": "", "ota": False, "otaSlot": "3.88 MB", "storageMb": 0},
+    {"key": "8mb", "label": "8MB", "sizeMb": 8, "prefix": "8mb/", "ota": True, "otaSlot": "2×3.81 MB", "storageMb": 0},
+    {"key": "16mb", "label": "16MB", "sizeMb": 16, "prefix": "16mb/", "ota": True, "otaSlot": "2×7.81 MB", "storageMb": 0},
+    {"key": "32mb", "label": "32MB", "sizeMb": 32, "prefix": "32mb/", "ota": True, "otaSlot": "2×7.81 MB", "storageMb": 16},
+    {"key": "64mb", "label": "64MB", "sizeMb": 64, "prefix": "64mb/", "ota": True, "otaSlot": "2×7.81 MB", "storageMb": 48},
+    {"key": "128mb", "label": "128MB", "sizeMb": 128, "prefix": "128mb/", "ota": True, "otaSlot": "2×7.81 MB", "storageMb": 112},
 ]
 
 
@@ -99,6 +100,8 @@ def load_chips_in_dir(root: Path, spec: dict) -> list[tuple[Path, dict]]:
                 sys.exit(f"{info_path.parent}: 缺少 {part['path']}")
         info.setdefault("flashSize", spec["label"])
         info.setdefault("flashKey", spec["key"])
+        info.setdefault("ota", spec["ota"])
+        info.setdefault("storageMb", spec["storageMb"])
         entries.append((info_path.parent, info))
     entries.sort(
         key=lambda item: (
@@ -125,6 +128,15 @@ def load_variants(firmware: Path) -> list[tuple[dict, list[tuple[Path, dict]]]]:
     versions = {info["version"] for _, entries in found for _, info in entries}
     if len(versions) != 1:
         sys.exit(f"各芯片的固件版本不一致：{sorted(versions)}")
+
+    # 按实际构建出的变体反写每个芯片支持的 Flash 列表，保证页面与实际产物严格一致
+    chip_flashes: dict[str, list[str]] = {}
+    for spec, entries in found:
+        for _, info in entries:
+            chip_flashes.setdefault(info["chip"], []).append(spec["key"])
+    for _, entries in found:
+        for _, info in entries:
+            info["supportedFlashes"] = chip_flashes[info["chip"]]
     return found
 
 
@@ -161,6 +173,8 @@ def build_index(
         "repo": repo,
         "flashSize": spec["label"],
         "flashKey": spec["key"],
+        "ota": spec["ota"],
+        "storageMb": spec["storageMb"],
         "pathPrefix": spec["prefix"],
         "flashVariants": flash_variants,
         "chips": chips,
@@ -200,12 +214,15 @@ def main() -> None:
             "key": spec["key"],
             "label": spec["label"],
             "sizeMb": spec["sizeMb"],
+            "ota": spec["ota"],
             "otaSlot": spec["otaSlot"],
+            "storageMb": spec["storageMb"],
+            "chipCount": len(entries),
             "prefix": spec["prefix"],
             "manifest": f"manifest-{spec['key']}.json",
             "index": f"index-{spec['key']}.json",
         }
-        for spec, _ in variants
+        for spec, entries in variants
     ]
 
     default_key = "4mb" if any(spec["key"] == "4mb" for spec, _ in variants) else variants[0][0]["key"]

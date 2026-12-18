@@ -23,7 +23,7 @@ typedef struct {
  * 其余情况（含开发构建 0.1.0）只要版本不同就更新。 */
 int oih_fw_index_offer(const char *json, const char *chip, const char *current, oih_fw_offer_t *out);
 
-/* 与 oih_fw_index_offer 相同，但可指定 Flash 规格（"4mb" / "8mb" / "16mb"，NULL 或空串等同 "4mb"）。 */
+/* 与 oih_fw_index_offer 相同，但可指定 Flash 规格（"4mb" / "8mb" / "16mb" / "32mb" / "64mb" / "128mb"，NULL 或空串等同 "4mb"）。 */
 int oih_fw_index_offer_flash(const char *json, const char *chip, const char *flash_key, const char *current,
                              oih_fw_offer_t *out);
 

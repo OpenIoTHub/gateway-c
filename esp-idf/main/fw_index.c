@@ -126,9 +126,10 @@ int oih_fw_index_offer_flash(const char *json, const char *chip, const char *fla
     } else if (strcmp(flash_key, "8mb") == 0) {
         max_size = 4 * 1024 * 1024;
         n = snprintf(file, sizeof(file), "gateway-c-%s-8mb-app.bin", chip);
-    } else if (strcmp(flash_key, "16mb") == 0) {
+    } else if (strcmp(flash_key, "16mb") == 0 || strcmp(flash_key, "32mb") == 0 ||
+               strcmp(flash_key, "64mb") == 0 || strcmp(flash_key, "128mb") == 0) {
         max_size = 8 * 1024 * 1024;
-        n = snprintf(file, sizeof(file), "gateway-c-%s-16mb-app.bin", chip);
+        n = snprintf(file, sizeof(file), "gateway-c-%s-%s-app.bin", chip, flash_key);
     } else {
         return OIH_FW_INDEX_BAD;
     }

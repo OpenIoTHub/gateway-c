@@ -1,12 +1,12 @@
 # gateway-c ESP32 固件的缺省配置（各芯片通用）。
 # 芯片专属的差异放在 sdkconfig.defaults.<芯片>；QEMU 测试构建另加 sdkconfig.defaults.qemu。
 
-# ---- Flash 与分区：4 MB，双 app 分区供网页 OTA ----
+# ---- Flash 与分区：缺省 4 MB 单分区（无 OTA，仅线刷）；8 MB 及以上在 flash* 覆盖文件中开启双 OTA 与回滚 ----
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
-# 新固件启动后没有走到"联网并起服务"就重启的话，回滚到升级前的固件
-CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_OIH_APP_OTA=n
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=n
 
 # ---- 体积 ----
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y

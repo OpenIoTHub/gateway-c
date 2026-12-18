@@ -1,4 +1,4 @@
-// 读取 CI 生成的 firmware/index.json（以及 index-4mb.json / index-8mb.json / index-16mb.json），
+// 读取 CI 生成的 firmware/index.json（以及各 Flash 规格对应的 index-<flash>.json），
 // 填好版本信息、Flash 容量选择和下载表，再把刷机按钮指向对应的 firmware/manifest-<flash>.json。
 // 语言见 i18n.js：默认跟随浏览器，三十五种都对不上就用英语；右上角的选择记在 localStorage。
 // 页面上的文字只用 textContent，或 i18n.js 的 renderInline（只生成文本和固定标签）。
@@ -54,10 +54,15 @@ function storedMode() {
 function normalizeFlashKey(raw) {
   if (!raw) return "";
   const v = String(raw).trim().toLowerCase();
-  if (v === "4" || v === "4m" || v === "4mb") return "4mb";
-  if (v === "8" || v === "8m" || v === "8mb") return "8mb";
-  if (v === "16" || v === "16m" || v === "16mb") return "16mb";
-  return "";
+  const map = {
+    "4": "4mb", "4m": "4mb", "4mb": "4mb",
+    "8": "8mb", "8m": "8mb", "8mb": "8mb",
+    "16": "16mb", "16m": "16mb", "16mb": "16mb",
+    "32": "32mb", "32m": "32mb", "32mb": "32mb",
+    "64": "64mb", "64m": "64mb", "64mb": "64mb",
+    "128": "128mb", "128m": "128mb", "128mb": "128mb",
+  };
+  return map[v] || "";
 }
 
 function preferredFlash(variants, fallbackKey) {
@@ -85,7 +90,10 @@ function currentVariant() {
       key: "4mb",
       label: "4MB",
       sizeMb: 4,
-      otaSlot: "2×1.88 MB",
+      ota: false,
+      otaSlot: "3.88 MB",
+      storageMb: 0,
+      chipCount: 0,
       prefix: "",
       manifest: "manifest.json",
       index: "index.json",
@@ -94,7 +102,12 @@ function currentVariant() {
 }
 
 function flashDisplayLabel(variant) {
-  return (variant.sizeMb ? variant.sizeMb + " MB" : variant.label || "4 MB");
+  return variant.sizeMb ? variant.sizeMb + " MB" : variant.label || "4 MB";
+}
+
+function flashShortLabel(key) {
+  const m = /^(\d+)mb$/i.exec(String(key || ""));
+  return m ? m[1] + "M" : String(key || "").toUpperCase();
 }
 
 function fillLangSelect() {
@@ -179,10 +192,22 @@ function renderFlashControls() {
   buildButtons(tableGroup);
 
   const v = currentVariant();
-  hint.textContent = fill(msg("flashHint"), {
+  const vars = {
     flash: flashDisplayLabel(v),
-    slot: v.otaSlot || "2×1.88 MB",
-  });
+    slot: v.otaSlot || (v.ota === false ? "3.88 MB" : "2×3.81 MB"),
+    storage: v.storageMb || 0,
+    count: v.chipCount || (firmwareIndex && firmwareIndex.chips ? firmwareIndex.chips.length : 0),
+  };
+  if (v.ota === false) {
+    hint.textContent = fill(msg("flashHintNoOta"), vars);
+    hint.className = "flash-hint warn-inline";
+  } else if (v.storageMb && v.storageMb > 0) {
+    hint.textContent = fill(msg("flashHintStorage"), vars);
+    hint.className = "flash-hint muted";
+  } else {
+    hint.textContent = fill(msg("flashHint"), vars);
+    hint.className = "flash-hint muted";
+  }
   picker.hidden = false;
   tableGroup.hidden = flashVariants.length < 2;
 }
@@ -200,12 +225,38 @@ function sizeText(bytes) {
   return (bytes / 1024 / 1024).toFixed(2) + " MB";
 }
 
+function chipCell(c) {
+  const td = el("td");
+  td.append(el("div", c.chipFamily, { class: "chip-name" }));
+  if (Array.isArray(c.supportedFlashes) && c.supportedFlashes.length > 1) {
+    const row = el("div", undefined, { class: "chip-flashes" });
+    c.supportedFlashes.forEach(function (fk) {
+      const tag = el("button", flashShortLabel(fk), {
+        type: "button",
+        class: "chip-flash-tag" + (fk === selectedFlash ? " active" : ""),
+      });
+      tag.addEventListener("click", function () {
+        selectFlash(fk);
+      });
+      row.append(tag);
+    });
+    td.append(row);
+  }
+  return td;
+}
+
 function downloadCell(prefix, chip, file) {
   const td = el("td");
   td.append(
     el("a", file.path, { href: FIRMWARE_DIR + prefix + chip + "/" + file.path, download: "" }),
     el("span", "  " + sizeText(file.size), { class: "muted" }),
   );
+  return td;
+}
+
+function noOtaCell() {
+  const td = el("td");
+  td.append(el("span", msg("otaDisabledCell"), { class: "muted" }));
   return td;
 }
 
@@ -233,7 +284,12 @@ function renderFirmware(index) {
     document.getElementById("chips"),
     index.chips.map(function (c) {
       const tr = el("tr");
-      tr.append(el("td", c.chipFamily), downloadCell(prefix, c.chip, c.app), downloadCell(prefix, c.chip, c.factory));
+      const otaSupported = c.ota !== false && variant.ota !== false;
+      tr.append(
+        chipCell(c),
+        otaSupported ? downloadCell(prefix, c.chip, c.app) : noOtaCell(),
+        downloadCell(prefix, c.chip, c.factory),
+      );
       return tr;
     }),
   );
@@ -280,9 +336,7 @@ function selectFlash(flashKey) {
 
   const seq = ++loadSeq;
   const tbody = document.getElementById("chips");
-  tbody.replaceChildren(
-    el("tr", undefined, {}),
-  );
+  tbody.replaceChildren(el("tr", undefined, {}));
   tbody.firstChild.append(
     el("td", fill(msg("flashLoading"), { flash: flashDisplayLabel(variant) }), { colspan: "3", class: "muted" }),
   );
@@ -335,7 +389,10 @@ fetch(FIRMWARE_DIR + "index.json", { cache: "no-cache" })
           key: defaultKey,
           label: index.flashSize || "4MB",
           sizeMb: 4,
-          otaSlot: "2×1.88 MB",
+          ota: index.ota !== false,
+          otaSlot: index.ota === false ? "3.88 MB" : "2×1.88 MB",
+          storageMb: index.storageMb || 0,
+          chipCount: Array.isArray(index.chips) ? index.chips.length : 0,
           prefix: index.pathPrefix || "",
           manifest: "manifest.json",
           index: "index.json",

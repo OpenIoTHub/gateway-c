@@ -49,10 +49,15 @@
         colFactory: "Full image (esptool)",
         chipsLoading: "Loading…",
         chipsNote:
-          "Firmware is available for 4 MB, 8 MB and 16 MB of flash. The ESP32-S3, S31, C3, C6, C61 and C5 builds include Bluetooth provisioning. The original ESP32 and the ESP32-S2 do not. The ESP32-P4 has no radio of its own: Wi-Fi comes from an ESP32-C6 coprocessor, and that build has no Bluetooth.",
+          "Each chip is built for the flash capacities supported by its hardware (4/8/16 MB for ESP32/S2/C3/C6/C61; up to 32 MB for S3/C5; up to 128 MB for P4/S31). 4 MB builds use a single app partition without web OTA (USB flashing only); 8 MB and above support dual-partition web OTA. The ESP32-S3, S31, C3, C6, C61 and C5 builds include Bluetooth provisioning. The original ESP32 and the ESP32-S2 do not. The ESP32-P4 has no radio of its own: Wi-Fi comes from an ESP32-C6 coprocessor, and that build has no Bluetooth.",
         flashLabel: "Flash size",
         flashHint:
-          "Choose the flash size of your board ({slot} dual OTA). If unsure, pick 4 MB (works on any board with 4 MB or more).",
+          "{flash}: {slot} dual OTA partition ({count} supported chips). Supports web OTA updates.",
+        flashHintNoOta:
+          "4 MB uses a single {slot} app partition for maximum firmware space; web OTA is disabled (USB / Web Serial flashing only).",
+        flashHintStorage:
+          "{flash}: {slot} dual OTA + {storage} MB storage partition ({count} supported chips). Supports web OTA updates.",
+        otaDisabledCell: "USB flash only (no OTA)",
         flashLoading: "Loading {flash} firmware…",
         setupTitle: "After flashing: join your Wi-Fi",
         setupSteps: [
@@ -107,9 +112,12 @@
         colApp: "升级包（网页 OTA 用）",
         colFactory: "整片镜像（esptool 用）",
         chipsLoading: "正在读取…",
-        chipsNote: "固件提供 4 MB / 8 MB / 16 MB Flash 版本可选。ESP32-S3 / S31 / C3 / C6 / C61 / C5 带蓝牙配网。初代 ESP32 和 ESP32-S2 没有。ESP32-P4 自己没有射频，Wi-Fi 由 ESP32-C6 协处理器提供，这份固件不带蓝牙。",
+        chipsNote: "各芯片按实际硬件支持提供对应 Flash 容量固件（ESP32 / S2 / C3 / C6 / C61 支持 4/8/16 MB；S3 / C5 支持至 32 MB；P4 / S31 支持至 128 MB）。4 MB 版本采用单分区且不支持网页 OTA（仅支持 USB / 网页串口线刷）；8 MB 及以上支持双分区网页 OTA。ESP32-S3 / S31 / C3 / C6 / C61 / C5 带蓝牙配网，初代 ESP32 和 ESP32-S2 没有；ESP32-P4 的 Wi-Fi 由 ESP32-C6 协处理器提供，不带蓝牙。",
         flashLabel: "Flash 容量",
-        flashHint: "按开发板 Flash 容量选择（双 OTA 分区 {slot}）。不确定时选 4 MB（兼容 4 MB 及以上开发板）。",
+        flashHint: "{flash}：双 OTA 分区（{slot}，支持 {count} 款芯片），支持网页 OTA 升级。",
+        flashHintNoOta: "4 MB 采用单分区（{slot}）以留出最大固件空间，不支持网页 OTA，仅支持 USB / 网页串口线刷。",
+        flashHintStorage: "{flash}：双 OTA 分区（{slot}）+ {storage} MB 数据分区（支持 {count} 款芯片），支持网页 OTA 升级。",
+        otaDisabledCell: "仅支持线刷（无 OTA）",
         flashLoading: "正在切换 {flash} 固件…",
         setupTitle: "刷完之后：配网",
         setupSteps: [
@@ -167,10 +175,12 @@
         colFactory: "全体イメージ（esptool）",
         chipsLoading: "読み込み中…",
         chipsNote:
-          "ファームウェアは 4 MB / 8 MB / 16 MB の Flash 容量に対応しています。ESP32-S3 / S31 / C3 / C6 / C61 / C5 には Bluetooth での初期設定が含まれ、初代 ESP32 と ESP32-S2 にはありません。ESP32-P4 自体に無線はなく、Wi-Fi は ESP32-C6 コプロセッサが提供し、このビルドに Bluetooth はありません。",
+          "各チップのハードウェア対応に応じて Flash 容量別ビルドを提供しています（ESP32/S2/C3/C6/C61 は 4/8/16 MB、S3/C5 は最大 32 MB、P4/S31 は最大 128 MB）。4 MB 版は単一パーティションのため Web OTA 非対応（USB 書き込み専用）、8 MB 以上はデュアル OTA 対応です。ESP32-S3 / S31 / C3 / C6 / C61 / C5 には Bluetooth での初期設定が含まれ、初代 ESP32 と ESP32-S2 にはありません。ESP32-P4 自体に無線はなく、Wi-Fi は ESP32-C6 コプロセッサが提供し、このビルドに Bluetooth はありません。",
         flashLabel: "Flash 容量",
-        flashHint:
-          "ボードの Flash 容量を選択（デュアル OTA {slot}）。不明な場合は 4 MB（4 MB 以上のボードで動作）を選んでください。",
+        flashHint: "{flash}：デュアル OTA（{slot}、対応チップ {count} 種）。Web OTA 更新に対応。",
+        flashHintNoOta: "4 MB は単一パーティション（{slot}）で最大容量を確保します。Web OTA 非対応（USB / Web Serial 書き込み専用）。",
+        flashHintStorage: "{flash}：デュアル OTA（{slot}）+ {storage} MB ストレージ領域（対応チップ {count} 種）。",
+        otaDisabledCell: "USB 書き込み専用（OTA 非対応）",
         flashLoading: "{flash} ファームウェアを読み込み中…",
         setupTitle: "書き込み後：Wi-Fi の設定",
         setupSteps: [
@@ -341,9 +351,12 @@
         colApp: "更新套件（網頁 OTA 用）",
         colFactory: "完整映像（esptool 用）",
         chipsLoading: "正在讀取…",
-        chipsNote: "韌體提供 4 MB / 8 MB / 16 MB Flash 版本可選。ESP32-S3 / S31 / C3 / C6 / C61 / C5 含藍牙配網。初代 ESP32 和 ESP32-S2 沒有。ESP32-P4 自己沒有射頻，Wi-Fi 由 ESP32-C6 協同處理器提供，這份韌體不含藍牙。",
+        chipsNote: "各晶片依實際硬體支援提供對應 Flash 容量韌體（ESP32 / S2 / C3 / C6 / C61 支援 4/8/16 MB；S3 / C5 支援至 32 MB；P4 / S31 支援至 128 MB）。4 MB 版本採用單分割區且不支援網頁 OTA（僅支援 USB / 網頁序列埠線刷）；8 MB 以上支援雙分割區網頁 OTA。ESP32-S3 / S31 / C3 / C6 / C61 / C5 含藍牙配網，初代 ESP32 和 ESP32-S2 沒有；ESP32-P4 的 Wi-Fi 由 ESP32-C6 協同處理器提供，不含藍牙。",
         flashLabel: "Flash 容量",
-        flashHint: "依開發板 Flash 容量選擇（雙 OTA 分區 {slot}）。不確定時選 4 MB（相容 4 MB 及以上開發板）。",
+        flashHint: "{flash}：雙 OTA 分割區（{slot}，支援 {count} 款晶片），支援網頁 OTA 更新。",
+        flashHintNoOta: "4 MB 採用單分割區（{slot}）以保留最大韌體空間，不支援網頁 OTA，僅支援 USB / 網頁序列埠線刷。",
+        flashHintStorage: "{flash}：雙 OTA 分割區（{slot}）+ {storage} MB 資料分割區（支援 {count} 款晶片），支援網頁 OTA 更新。",
+        otaDisabledCell: "僅支援線刷（無 OTA）",
         flashLoading: "正在切換 {flash} 韌體…",
         setupTitle: "燒錄之後：配網",
         setupSteps: [
@@ -401,10 +414,12 @@
         colFactory: "전체 이미지 (esptool)",
         chipsLoading: "읽는 중…",
         chipsNote:
-          "펌웨어는 4 MB / 8 MB / 16 MB Flash 용량별로 제공됩니다. ESP32-S3 / S31 / C3 / C6 / C61 / C5에는 블루투스 프로비저닝이 들어 있고, 초기의 ESP32와 ESP32-S2에는 없습니다. ESP32-P4에는 자체 무선이 없고 Wi-Fi는 ESP32-C6 코프로세서가 제공하며, 이 빌드에는 블루투스가 없습니다.",
+          "각 칩의 실제 하드웨어 지원에 맞춰 Flash 용량별 펌웨어를 제공합니다(ESP32/S2/C3/C6/C61: 4/8/16 MB, S3/C5: 최대 32 MB, P4/S31: 최대 128 MB). 4 MB 버전은 단일 파티션으로 웹 OTA를 지원하지 않으며(USB 플래시 전용), 8 MB 이상은 듀얼 OTA를 지원합니다. ESP32-S3 / S31 / C3 / C6 / C61 / C5에는 블루투스 프로비저닝이 들어 있고, 초기의 ESP32와 ESP32-S2에는 없습니다. ESP32-P4에는 자체 무선이 없고 Wi-Fi는 ESP32-C6 코프로세서가 제공하며, 이 빌드에는 블루투스가 없습니다.",
         flashLabel: "Flash 용량",
-        flashHint:
-          "보드의 Flash 용량을 선택하세요(듀얼 OTA {slot}). 잘 모르면 4 MB(4 MB 이상 보드 호환)를 선택하세요.",
+        flashHint: "{flash}: 듀얼 OTA({slot}, 지원 칩 {count}종). 웹 OTA 업데이트 지원.",
+        flashHintNoOta: "4 MB는 단일 파티션({slot})으로 최대 펌웨어 공간을 확보합니다. 웹 OTA 미지원(USB / 웹 시리얼 전용).",
+        flashHintStorage: "{flash}: 듀얼 OTA({slot}) + {storage} MB 저장 파티션(지원 칩 {count}종).",
+        otaDisabledCell: "USB 플래시 전용(OTA 미지원)",
         flashLoading: "{flash} 펌웨어 불러오는 중…",
         setupTitle: "굽은 다음: Wi-Fi 설정",
         setupSteps: [

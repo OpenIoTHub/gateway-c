@@ -56,7 +56,7 @@ jobs:
     name: 固件 ${{ matrix.chip }}
     needs: version
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     # 镜像里的 ESP-IDF 在 /opt/esp/idf（IDF_PATH 已设好）。
     # 已有芯片保持 v5.5.3。esp32s31 从 v6.1 起才进入 ESP-IDF，单独用 v6.1.1。
     # esp32e22 是 Wi-Fi 6E 协处理器，Espressif 没有提供 ESP-IDF 目标，不能在这里编。
@@ -85,7 +85,7 @@ jobs:
             idf: v6.1.1
     steps:
       - uses: actions/checkout@v4
-      - name: 构建（4MB / 8MB / 16MB）
+      - name: 构建（按芯片支持的 Flash 容量列表）
         env:
           OIH_FW_COMMIT: ${{ github.sha }}
           OIH_FW_VERSION: ${{ needs.version.outputs.fw }}
@@ -95,7 +95,9 @@ jobs:
             echo "没有发布版本号（版本号在容器外算好再传进来）" >&2
             exit 1
           fi
-          for flash in 4mb 8mb 16mb; do
+          flashes="$(esp-idf/tools/build-firmware.sh --list-flashes "${{ matrix.chip }}")"
+          echo "目标 ${{ matrix.chip }} 支持的 Flash 列表：${flashes}"
+          for flash in $flashes; do
             echo "::group::${{ matrix.chip }} (${flash})"
             esp-idf/tools/build-firmware.sh "${{ matrix.chip }}" dist/firmware "$flash"
             echo "::endgroup::"

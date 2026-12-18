@@ -29,6 +29,8 @@ button.ghost{background:#fff;color:#333;border:1px solid #bbb}
 <div class="bar"><label id="lang-label" for="lang">Language</label><select id="lang"></select></div>
 <h2 id="ota-title">Firmware update</h2>
 <p id="cur"></p>
+<p class="bad" id="ota-unavail" style="display:none"></p>
+<div id="ota-box">
 <p class="bad" id="ota-warn">Do not power off or unplug the device during an update.</p>
 <p id="netmsg"></p>
 <button id="btn-net" style="display:none" onclick="fwUpdate()">Download and update</button>
@@ -36,6 +38,7 @@ button.ghost{background:#fff;color:#333;border:1px solid #bbb}
 <p id="ota-or">Or choose a firmware file on this computer.</p>
 <input type="file" id="f" accept=".bin">
 <button id="btn-up" onclick="up()">Upload and update</button><div id="st"></div>
+</div>
 <h2 id="rst-title">Factory reset</h2>
 <p id="rst-help">Clears Wi-Fi, tokens and the gateway ID. After restart, set up the device again.</p>
 <button id="btn-rst" class="d" onclick="rst()">Factory reset</button>
@@ -62,10 +65,22 @@ function apply() {
   document.getElementById("lang-label").textContent = L("langLabel");
   document.getElementById("ota-title").textContent = L("otaTitle");
   document.getElementById("cur").textContent = OIH_WEB.fmt("otaCurrent", BOOT);
-  document.getElementById("ota-warn").textContent = L("otaWarn");
-  document.getElementById("ota-or").textContent = L("otaOr");
-  document.getElementById("btn-up").textContent = L("otaUpload");
-  renderNet();
+  var otaBox = document.getElementById("ota-box");
+  var otaUnavail = document.getElementById("ota-unavail");
+  if (BOOT.ota === false) {
+    if (otaBox) otaBox.style.display = "none";
+    if (otaUnavail) {
+      otaUnavail.textContent = L("otaUnsupported");
+      otaUnavail.style.display = "block";
+    }
+  } else {
+    if (otaBox) otaBox.style.display = "block";
+    if (otaUnavail) otaUnavail.style.display = "none";
+    document.getElementById("ota-warn").textContent = L("otaWarn");
+    document.getElementById("ota-or").textContent = L("otaOr");
+    document.getElementById("btn-up").textContent = L("otaUpload");
+    renderNet();
+  }
   document.getElementById("rst-title").textContent = L("rstTitle");
   document.getElementById("rst-help").textContent = L("rstHelp");
   document.getElementById("btn-rst").textContent = L("rstBtn");
@@ -462,12 +477,14 @@ function rst() {
 }
 OIH_WEB.bind(document.getElementById("lang"), apply);
 apply();
-checkFw();
-fwResume();
-window.addEventListener("pageshow", function () { fwResume(); });
-document.addEventListener("visibilitychange", function () {
-  if (document.visibilityState === "visible") fwResume();
-});
+if (BOOT.ota !== false) {
+  checkFw();
+  fwResume();
+  window.addEventListener("pageshow", function () { fwResume(); });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") fwResume();
+  });
+}
 </script>
 </body>
 </html>

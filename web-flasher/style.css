@@ -100,6 +100,34 @@ a { color: var(--accent); }
 }
 .flash-label { font-weight: 600; font-size: 0.95rem; }
 .flash-hint { margin: 8px 0 0; font-size: 0.86rem; }
+.flash-hint.warn-inline {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+.chip-name { font-weight: 500; }
+.chip-flashes { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.chip-flash-tag {
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+  background: var(--bg);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.chip-flash-tag:hover { border-color: var(--accent); color: var(--accent); }
+.chip-flash-tag.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
 
 .flash-options {
   display: inline-flex;

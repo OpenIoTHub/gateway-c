@@ -1,0 +1,8 @@
+# 64 MB Flash：双 OTA 分区（每槽 7.81 MB，位于低 16 MB）+ 48 MB 数据存储分区
+# Name,     Type, SubType,  Offset,     Size
+nvs,        data, nvs,      0x9000,     0x6000
+otadata,    data, ota,      0xf000,     0x2000
+phy_init,   data, phy,      0x11000,    0x1000
+ota_0,      app,  ota_0,    0x20000,    0x7D0000
+ota_1,      app,  ota_1,    0x7F0000,   0x7D0000
+storage,    data, fat,      0x1000000,  0x3000000
