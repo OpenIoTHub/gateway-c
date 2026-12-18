@@ -104,6 +104,37 @@ static void test_null_current_wants_update(void)
     CHECK(o.update == 1);
 }
 
+static void test_flash_variants_8mb_and_16mb(void)
+{
+    oih_fw_offer_t o;
+    const char *idx8 =
+        "{\"version\":\"20261218-abcdef0\",\"flashSize\":\"8MB\",\"flashKey\":\"8mb\",\"chips\":["
+        "{\"chip\":\"esp32s3\",\"version\":\"20261218-abcdef0\","
+        "\"app\":{\"path\":\"gateway-c-esp32s3-8mb-app.bin\",\"size\":2100000}}]}";
+    const char *idx16 =
+        "{\"version\":\"20261218-abcdef0\",\"flashSize\":\"16MB\",\"flashKey\":\"16mb\",\"chips\":["
+        "{\"chip\":\"esp32s31\",\"version\":\"20261218-abcdef0\","
+        "\"app\":{\"path\":\"gateway-c-esp32s31-16mb-app.bin\",\"size\":5200000}}]}";
+
+    CHECK(oih_fw_index_offer_flash(idx8, "esp32s3", "8mb", "0.1.0", &o) == OIH_FW_INDEX_OK);
+    CHECK(o.update == 1);
+    CHECK(strcmp(o.path, "8mb/esp32s3/gateway-c-esp32s3-8mb-app.bin") == 0);
+    CHECK(o.size == 2100000);
+
+    /* 4MB 设备不能接受 8MB 清单里的文件名 */
+    CHECK(oih_fw_index_offer_flash(idx8, "esp32s3", "4mb", "0.1.0", &o) == OIH_FW_INDEX_BAD);
+
+    /* 16MB 允许超过 4 MB 的镜像（单槽 ~8 MB） */
+    CHECK(oih_fw_index_offer_flash(idx16, "esp32s31", "16mb", "0.1.0", &o) == OIH_FW_INDEX_OK);
+    CHECK(o.update == 1);
+    CHECK(strcmp(o.path, "16mb/esp32s31/gateway-c-esp32s31-16mb-app.bin") == 0);
+    CHECK(o.size == 5200000);
+
+    /* 非法 flash_key 被拒绝 */
+    CHECK(oih_fw_index_offer_flash(idx8, "esp32s3", "32mb", "0.1.0", &o) == OIH_FW_INDEX_BAD);
+    CHECK(oih_fw_index_offer_flash(idx8, "esp32s3", "../8mb", "0.1.0", &o) == OIH_FW_INDEX_BAD);
+}
+
 int main(void)
 {
     RUN(test_offers_this_chip);
@@ -112,5 +143,6 @@ int main(void)
     RUN(test_missing_chip_and_garbage);
     RUN(test_rejects_tampered_app);
     RUN(test_null_current_wants_update);
+    RUN(test_flash_variants_8mb_and_16mb);
     TEST_MAIN_END();
 }

@@ -3,14 +3,22 @@
 
     python3 web-flasher/build_site.py --firmware dist/firmware --out dist/site
 
---firmware 是 esp-idf/tools/build-firmware.sh 的输出目录（每个芯片一个子目录，里面有 info.json）。
+--firmware 是 esp-idf/tools/build-firmware.sh 的输出目录：
+  - 4MB（默认，兼容旧设备）：<firmware>/<芯片>/info.json（也兼容 <firmware>/4mb/<芯片>/info.json）
+  - 8MB：                    <firmware>/8mb/<芯片>/info.json
+  - 16MB：                   <firmware>/16mb/<芯片>/info.json
+
 输出：
 
-    <out>/index.html style.css app.js      本目录的页面
-    <out>/vendor/esp-web-tools/            刷机组件（从 npm 的发布包里取 dist/web，版本和校验值固定）
-    <out>/firmware/<芯片>/…                 固件文件
-    <out>/firmware/manifest.json           ESP Web Tools 的清单：按芯片型号选固件
-    <out>/firmware/index.json              页面上的版本信息与下载表
+    <out>/index.html style.css app.js i18n.js   本目录的页面
+    <out>/vendor/esp-web-tools/                 刷机组件（从 npm 的发布包里取 dist/web，版本和校验值固定）
+    <out>/firmware/<芯片>/…                      4MB 固件文件（兼容已部署设备 OTA）
+    <out>/firmware/8mb/<芯片>/…                  8MB 固件文件
+    <out>/firmware/16mb/<芯片>/…                 16MB 固件文件
+    <out>/firmware/manifest.json                默认（4MB）ESP Web Tools 清单
+    <out>/firmware/manifest-{4mb,8mb,16mb}.json 各 Flash 规格的 ESP Web Tools 清单
+    <out>/firmware/index.json                   默认（4MB）版本信息与下载表（< 16 KiB，兼容旧设备 OTA）
+    <out>/firmware/index-{4mb,8mb,16mb}.json    各 Flash 规格的版本信息与下载表
 
 只用标准库。--esp-web-tools 给一个已下载的 tgz 时不访问网络。
 """
@@ -39,6 +47,13 @@ ESP_WEB_TOOLS_URL = (
 
 # 页面上的排列顺序；不在表里的芯片排在后面
 CHIP_ORDER = ["esp32", "esp32s2", "esp32s3", "esp32s31", "esp32c3", "esp32c6", "esp32c61", "esp32c5", "esp32p4"]
+
+# 支持的 Flash 规格；4mb 放在 firmware/<芯片>/ 下保持向后兼容
+FLASH_SPECS = [
+    {"key": "4mb", "label": "4MB", "sizeMb": 4, "prefix": "", "otaSlot": "2×1.88 MB"},
+    {"key": "8mb", "label": "8MB", "sizeMb": 8, "prefix": "8mb/", "otaSlot": "2×3.81 MB"},
+    {"key": "16mb", "label": "16MB", "sizeMb": 16, "prefix": "16mb/", "otaSlot": "2×7.81 MB"},
+]
 
 
 def vendor_esp_web_tools(dest: Path, tgz: Path | None) -> None:
@@ -71,24 +86,85 @@ def vendor_esp_web_tools(dest: Path, tgz: Path | None) -> None:
     print(f"esp-web-tools {ESP_WEB_TOOLS_VERSION}：{count} 个文件")
 
 
-def load_chips(firmware: Path) -> list[dict]:
-    chips = []
-    for info_path in sorted(firmware.glob("*/info.json")):
+def load_chips_in_dir(root: Path, spec: dict) -> list[tuple[Path, dict]]:
+    if not root.is_dir():
+        return []
+    entries: list[tuple[Path, dict]] = []
+    for info_path in sorted(root.glob("*/info.json")):
         info = json.loads(info_path.read_text(encoding="utf-8"))
         if info["chip"] != info_path.parent.name:
             sys.exit(f"{info_path}: chip 与目录名不一致")
         for part in [*info["parts"], info["app"], info["factory"]]:
             if not (info_path.parent / part["path"]).is_file():
                 sys.exit(f"{info_path.parent}: 缺少 {part['path']}")
-        chips.append(info)
-    if not chips:
-        sys.exit(f"{firmware} 下没有任何 <芯片>/info.json")
-    chips.sort(key=lambda c: (CHIP_ORDER.index(c["chip"]) if c["chip"] in CHIP_ORDER else len(CHIP_ORDER),
-                              c["chip"]))
-    versions = {c["version"] for c in chips}
+        info.setdefault("flashSize", spec["label"])
+        info.setdefault("flashKey", spec["key"])
+        entries.append((info_path.parent, info))
+    entries.sort(
+        key=lambda item: (
+            CHIP_ORDER.index(item[1]["chip"]) if item[1]["chip"] in CHIP_ORDER else len(CHIP_ORDER),
+            item[1]["chip"],
+        )
+    )
+    return entries
+
+
+def load_variants(firmware: Path) -> list[tuple[dict, list[tuple[Path, dict]]]]:
+    found: list[tuple[dict, list[tuple[Path, dict]]]] = []
+    for spec in FLASH_SPECS:
+        if spec["key"] == "4mb":
+            entries = load_chips_in_dir(firmware, spec)
+            if not entries:
+                entries = load_chips_in_dir(firmware / "4mb", spec)
+        else:
+            entries = load_chips_in_dir(firmware / spec["key"], spec)
+        if entries:
+            found.append((spec, entries))
+    if not found:
+        sys.exit(f"{firmware} 下没有任何 <芯片>/info.json 或 <flash>/<芯片>/info.json")
+    versions = {info["version"] for _, entries in found for _, info in entries}
     if len(versions) != 1:
         sys.exit(f"各芯片的固件版本不一致：{sorted(versions)}")
-    return chips
+    return found
+
+
+def build_manifest(spec: dict, chips: list[dict], shown_version: str) -> dict:
+    prefix = spec["prefix"]
+    return {
+        "name": f"OpenIoTHub Gateway ({spec['label']})",
+        "version": shown_version,
+        # 让用户自己决定要不要先擦除：不擦除时 NVS 里的 Wi-Fi 与网关配置保留
+        "new_install_prompt_erase": True,
+        "builds": [
+            {
+                "chipFamily": c["chipFamily"],
+                "parts": [{"path": f"{prefix}{c['chip']}/{p['path']}", "offset": p["offset"]} for p in c["parts"]],
+            }
+            for c in chips
+        ],
+    }
+
+
+def build_index(
+    spec: dict,
+    chips: list[dict],
+    version: str,
+    commit: str,
+    repo: str,
+    flash_variants: list[dict],
+) -> dict:
+    return {
+        "name": "gateway-c",
+        "version": version,
+        "commit": commit,
+        "built": max(c["built"] for c in chips),
+        "repo": repo,
+        "flashSize": spec["label"],
+        "flashKey": spec["key"],
+        "pathPrefix": spec["prefix"],
+        "flashVariants": flash_variants,
+        "chips": chips,
+    }
 
 
 def main() -> None:
@@ -99,7 +175,7 @@ def main() -> None:
     ap.add_argument("--esp-web-tools", type=Path, metavar="TGZ", help="已下载的 esp-web-tools 发布包，给了就不联网")
     args = ap.parse_args()
 
-    chips = load_chips(args.firmware)
+    variants = load_variants(args.firmware)
     out: Path = args.out
     if out.exists():
         shutil.rmtree(out)
@@ -110,40 +186,57 @@ def main() -> None:
     vendor_esp_web_tools(out / "vendor" / "esp-web-tools", args.esp_web_tools)
 
     fw_out = out / "firmware"
-    for chip in chips:
-        shutil.copytree(args.firmware / chip["chip"], fw_out / chip["chip"])
+    fw_out.mkdir(parents=True, exist_ok=True)
 
-    version = chips[0]["version"]
-    commit = next((c["commit"] for c in chips if c.get("commit")), "")
+    all_infos = [info for _, entries in variants for _, info in entries]
+    version = all_infos[0]["version"]
+    commit = next((c["commit"] for c in all_infos if c.get("commit")), "")
     # 发布版本已经是「日期-短提交号」时不再重复拼一次
     short = commit[:7] if commit else ""
     shown = f"{version}+{short}" if short and short not in version else version
-    manifest = {
-        "name": "OpenIoTHub Gateway",
-        "version": shown,
-        # 让用户自己决定要不要先擦除：不擦除时 NVS 里的 Wi-Fi 与网关配置保留
-        "new_install_prompt_erase": True,
-        "builds": [
-            {
-                "chipFamily": c["chipFamily"],
-                "parts": [{"path": f"{c['chip']}/{p['path']}", "offset": p["offset"]} for p in c["parts"]],
-            }
-            for c in chips
-        ],
-    }
-    index = {
-        "name": "gateway-c",
-        "version": version,
-        "commit": commit,
-        "built": max(c["built"] for c in chips),
-        "repo": args.repo,
-        "chips": chips,
-    }
-    for name, doc in (("manifest.json", manifest), ("index.json", index)):
-        (fw_out / name).write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    flash_variants = [
+        {
+            "key": spec["key"],
+            "label": spec["label"],
+            "sizeMb": spec["sizeMb"],
+            "otaSlot": spec["otaSlot"],
+            "prefix": spec["prefix"],
+            "manifest": f"manifest-{spec['key']}.json",
+            "index": f"index-{spec['key']}.json",
+        }
+        for spec, _ in variants
+    ]
+
+    default_key = "4mb" if any(spec["key"] == "4mb" for spec, _ in variants) else variants[0][0]["key"]
+    summary_parts = []
+
+    for spec, entries in variants:
+        chips = [info for _, info in entries]
+        for src_dir, info in entries:
+            dest_dir = fw_out / spec["prefix"] / info["chip"] if spec["prefix"] else fw_out / info["chip"]
+            shutil.copytree(src_dir, dest_dir)
+
+        manifest = build_manifest(spec, chips, shown)
+        index = build_index(spec, chips, version, commit, args.repo, flash_variants)
+
+        manifest_text = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+        # 设备端 OTA 检查更新时 index.json 上限为 16 KiB（fw_update.c INDEX_MAX），紧凑序列化以留足余量
+        index_text = json.dumps(index, ensure_ascii=False, separators=(",", ":")) + "\n"
+        if len(index_text.encode("utf-8")) > 16384:
+            sys.exit(f"index-{spec['key']}.json 超过设备端 16 KiB 上限：{len(index_text.encode('utf-8'))} B")
+
+        (fw_out / f"manifest-{spec['key']}.json").write_text(manifest_text, encoding="utf-8")
+        (fw_out / f"index-{spec['key']}.json").write_text(index_text, encoding="utf-8")
+
+        if spec["key"] == default_key:
+            (fw_out / "manifest.json").write_text(manifest_text, encoding="utf-8")
+            (fw_out / "index.json").write_text(index_text, encoding="utf-8")
+
+        summary_parts.append(f"{spec['label']}({len(chips)} 芯片)")
 
     total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
-    print(f"站点 → {out}（{len(chips)} 个芯片：{' '.join(c['chip'] for c in chips)}；共 {total / 1024 / 1024:.1f} MB）")
+    print(f"站点 → {out}（{', '.join(summary_parts)}；共 {total / 1024 / 1024:.1f} MB）")
 
 
 if __name__ == "__main__":

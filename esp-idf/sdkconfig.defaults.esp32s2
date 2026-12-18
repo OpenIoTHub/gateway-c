@@ -6,3 +6,9 @@ CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
 # CPU 跑满 240 MHz（IDF 缺省 160）。转发时 lwIP、Wi-Fi 驱动和网关的拷贝都在 CPU 上，
 # 网关多半插着电，功耗多出的这点不是问题。
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# ESP32-S2 片内 IRAM/DRAM 共用约 172 KiB 静态区，同时包含 ESPCAM、迷你 NAS（含 USB Host MSC）
+# 与 ZigBee/Thread 服务时默认把 Wi-Fi 热路径放入 IRAM 会挤爆 dram0_0_seg。关闭 Wi-Fi IRAM 优化
+# 可释放约 26 KiB 静态 SRAM 给驱动与运行期堆。
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n

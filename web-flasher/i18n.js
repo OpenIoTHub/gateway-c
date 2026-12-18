@@ -49,7 +49,11 @@
         colFactory: "Full image (esptool)",
         chipsLoading: "Loading…",
         chipsNote:
-          "Firmware is built for 4 MB of flash. The ESP32-S3, S31, C3, C6, C61 and C5 builds include Bluetooth provisioning. The original ESP32 and the ESP32-S2 do not. The ESP32-P4 has no radio of its own: Wi-Fi comes from an ESP32-C6 coprocessor, and that build has no Bluetooth.",
+          "Firmware is available for 4 MB, 8 MB and 16 MB of flash. The ESP32-S3, S31, C3, C6, C61 and C5 builds include Bluetooth provisioning. The original ESP32 and the ESP32-S2 do not. The ESP32-P4 has no radio of its own: Wi-Fi comes from an ESP32-C6 coprocessor, and that build has no Bluetooth.",
+        flashLabel: "Flash size",
+        flashHint:
+          "Choose the flash size of your board ({slot} dual OTA). If unsure, pick 4 MB (works on any board with 4 MB or more).",
+        flashLoading: "Loading {flash} firmware…",
         setupTitle: "After flashing: join your Wi-Fi",
         setupSteps: [
           "On startup the board opens a hotspot named {c}OIH-Gateway-XXXX{/c}. Join it from a phone and the setup page should open on its own. If it does not, open {c}http://192.168.4.1/{/c}.",
@@ -103,7 +107,10 @@
         colApp: "升级包（网页 OTA 用）",
         colFactory: "整片镜像（esptool 用）",
         chipsLoading: "正在读取…",
-        chipsNote: "固件按 4 MB Flash 编译。ESP32-S3 / S31 / C3 / C6 / C61 / C5 带蓝牙配网。初代 ESP32 和 ESP32-S2 没有。ESP32-P4 自己没有射频，Wi-Fi 由 ESP32-C6 协处理器提供，这份固件不带蓝牙。",
+        chipsNote: "固件提供 4 MB / 8 MB / 16 MB Flash 版本可选。ESP32-S3 / S31 / C3 / C6 / C61 / C5 带蓝牙配网。初代 ESP32 和 ESP32-S2 没有。ESP32-P4 自己没有射频，Wi-Fi 由 ESP32-C6 协处理器提供，这份固件不带蓝牙。",
+        flashLabel: "Flash 容量",
+        flashHint: "按开发板 Flash 容量选择（双 OTA 分区 {slot}）。不确定时选 4 MB（兼容 4 MB 及以上开发板）。",
+        flashLoading: "正在切换 {flash} 固件…",
         setupTitle: "刷完之后：配网",
         setupSteps: [
           "开发板启动后会开一个名为 {c}OIH-Gateway-XXXX{/c} 的热点。手机连上它，配网页面会自动弹出；没弹出就打开 {c}http://192.168.4.1/{/c}。",
@@ -160,7 +167,11 @@
         colFactory: "全体イメージ（esptool）",
         chipsLoading: "読み込み中…",
         chipsNote:
-          "ファームウェアは 4 MB の Flash 向けです。ESP32-S3 / S31 / C3 / C6 / C61 / C5 には Bluetooth での初期設定が含まれ、初代 ESP32 と ESP32-S2 にはありません。ESP32-P4 自体に無線はなく、Wi-Fi は ESP32-C6 コプロセッサが提供し、このビルドに Bluetooth はありません。",
+          "ファームウェアは 4 MB / 8 MB / 16 MB の Flash 容量に対応しています。ESP32-S3 / S31 / C3 / C6 / C61 / C5 には Bluetooth での初期設定が含まれ、初代 ESP32 と ESP32-S2 にはありません。ESP32-P4 自体に無線はなく、Wi-Fi は ESP32-C6 コプロセッサが提供し、このビルドに Bluetooth はありません。",
+        flashLabel: "Flash 容量",
+        flashHint:
+          "ボードの Flash 容量を選択（デュアル OTA {slot}）。不明な場合は 4 MB（4 MB 以上のボードで動作）を選んでください。",
+        flashLoading: "{flash} ファームウェアを読み込み中…",
         setupTitle: "書き込み後：Wi-Fi の設定",
         setupSteps: [
           "起動すると {c}OIH-Gateway-XXXX{/c} というアクセスポイントが開きます。スマートフォンで接続すると設定ページが自動で開きます。開かない場合は {c}http://192.168.4.1/{/c} を開いてください。",
@@ -330,7 +341,10 @@
         colApp: "更新套件（網頁 OTA 用）",
         colFactory: "完整映像（esptool 用）",
         chipsLoading: "正在讀取…",
-        chipsNote: "韌體依 4 MB Flash 編譯。ESP32-S3 / S31 / C3 / C6 / C61 / C5 含藍牙配網。初代 ESP32 和 ESP32-S2 沒有。ESP32-P4 自己沒有射頻，Wi-Fi 由 ESP32-C6 協同處理器提供，這份韌體不含藍牙。",
+        chipsNote: "韌體提供 4 MB / 8 MB / 16 MB Flash 版本可選。ESP32-S3 / S31 / C3 / C6 / C61 / C5 含藍牙配網。初代 ESP32 和 ESP32-S2 沒有。ESP32-P4 自己沒有射頻，Wi-Fi 由 ESP32-C6 協同處理器提供，這份韌體不含藍牙。",
+        flashLabel: "Flash 容量",
+        flashHint: "依開發板 Flash 容量選擇（雙 OTA 分區 {slot}）。不確定時選 4 MB（相容 4 MB 及以上開發板）。",
+        flashLoading: "正在切換 {flash} 韌體…",
         setupTitle: "燒錄之後：配網",
         setupSteps: [
           "開發板啟動後會開啟名為 {c}OIH-Gateway-XXXX{/c} 的熱點。手機連上它，配網頁面會自動跳出；沒跳出就開啟 {c}http://192.168.4.1/{/c}。",
@@ -387,7 +401,11 @@
         colFactory: "전체 이미지 (esptool)",
         chipsLoading: "읽는 중…",
         chipsNote:
-          "펌웨어는 4 MB Flash용으로 빌드되어 있습니다. ESP32-S3 / S31 / C3 / C6 / C61 / C5에는 블루투스 프로비저닝이 들어 있고, 초기의 ESP32와 ESP32-S2에는 없습니다. ESP32-P4에는 자체 무선이 없고 Wi-Fi는 ESP32-C6 코프로세서가 제공하며, 이 빌드에는 블루투스가 없습니다.",
+          "펌웨어는 4 MB / 8 MB / 16 MB Flash 용량별로 제공됩니다. ESP32-S3 / S31 / C3 / C6 / C61 / C5에는 블루투스 프로비저닝이 들어 있고, 초기의 ESP32와 ESP32-S2에는 없습니다. ESP32-P4에는 자체 무선이 없고 Wi-Fi는 ESP32-C6 코프로세서가 제공하며, 이 빌드에는 블루투스가 없습니다.",
+        flashLabel: "Flash 용량",
+        flashHint:
+          "보드의 Flash 용량을 선택하세요(듀얼 OTA {slot}). 잘 모르면 4 MB(4 MB 이상 보드 호환)를 선택하세요.",
+        flashLoading: "{flash} 펌웨어 불러오는 중…",
         setupTitle: "굽은 다음: Wi-Fi 설정",
         setupSteps: [
           "보드가 켜지면 {c}OIH-Gateway-XXXX{/c}라는 핫스팟이 열립니다. 휴대폰으로 연결하면 설정 페이지가 저절로 열립니다. 열리지 않으면 {c}http://192.168.4.1/{/c}을 여세요.",

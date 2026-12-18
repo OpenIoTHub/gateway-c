@@ -66,6 +66,13 @@
       <li>Click the button below and pick the board's serial port from the list.</li>
       <li>The page detects the chip and selects the matching firmware. Follow the prompts; writing takes a minute or two.</li>
     </ol>
+    <div class="flash-picker" id="flash-picker" hidden>
+      <div class="flash-picker-head">
+        <span class="flash-label" data-i18n="flashLabel">Flash size</span>
+        <div class="flash-options" id="flash-options" role="radiogroup" aria-label="Flash size"></div>
+      </div>
+      <p class="flash-hint muted" id="flash-hint"></p>
+    </div>
     <div class="action" id="action">
       <esp-web-install-button id="install-button" hidden>
         <button slot="activate" class="primary" data-i18n="btnInstall">Connect and flash</button>
@@ -82,7 +89,10 @@
   </section>
 
   <section class="card">
-    <h2 data-i18n="chipsTitle">Supported chips and downloads</h2>
+    <div class="card-head">
+      <h2 data-i18n="chipsTitle">Supported chips and downloads</h2>
+      <div class="flash-options flash-options-sm" id="chips-flash-options" role="radiogroup" aria-label="Flash size" hidden></div>
+    </div>
     <div class="table-wrap">
       <table>
         <thead>
@@ -97,7 +107,7 @@
         </tbody>
       </table>
     </div>
-    <p class="muted" data-i18n="chipsNote">Firmware is built for 4 MB of flash. The ESP32-S3, S31, C3, C6, C61 and C5 builds include Bluetooth provisioning. The original ESP32 and the ESP32-S2 do not. The ESP32-P4 has no radio of its own: Wi-Fi comes from an ESP32-C6 coprocessor, and that build has no Bluetooth.</p>
+    <p class="muted" data-i18n="chipsNote">Firmware is available for 4 MB, 8 MB and 16 MB of flash. The ESP32-S3, S31, C3, C6, C61 and C5 builds include Bluetooth provisioning. The original ESP32 and the ESP32-S2 do not. The ESP32-P4 has no radio of its own: Wi-Fi comes from an ESP32-C6 coprocessor, and that build has no Bluetooth.</p>
   </section>
 
   <section class="card">

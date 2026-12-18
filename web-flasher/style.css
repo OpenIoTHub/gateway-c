@@ -84,6 +84,63 @@ a { color: var(--accent); }
 
 .action { margin: 16px 0; }
 
+.flash-picker {
+  margin: 14px 0 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.flash-picker-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.flash-label { font-weight: 600; font-size: 0.95rem; }
+.flash-hint { margin: 8px 0 0; font-size: 0.86rem; }
+
+.flash-options {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.flash-btn {
+  appearance: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 14px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.92rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+}
+.flash-btn:hover { border-color: var(--accent); }
+.flash-btn[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.flash-options-sm .flash-btn {
+  padding: 4px 10px;
+  font-size: 0.84rem;
+}
+
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.card-head h2 { margin: 0; }
+
 button.primary {
   appearance: none;
   border: 0;

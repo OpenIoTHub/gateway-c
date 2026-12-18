@@ -34,6 +34,17 @@
 
 static const char *TAG = "fw";
 
+#if defined(CONFIG_ESPTOOLPY_FLASHSIZE_16MB) && CONFIG_ESPTOOLPY_FLASHSIZE_16MB
+#define OIH_FW_FLASH_KEY "16mb"
+#define OIH_FW_FLASH_LABEL "16MB"
+#elif defined(CONFIG_ESPTOOLPY_FLASHSIZE_8MB) && CONFIG_ESPTOOLPY_FLASHSIZE_8MB
+#define OIH_FW_FLASH_KEY "8mb"
+#define OIH_FW_FLASH_LABEL "8MB"
+#else
+#define OIH_FW_FLASH_KEY "4mb"
+#define OIH_FW_FLASH_LABEL "4MB"
+#endif
+
 #define INDEX_MAX (16 * 1024)
 #define READ_CHUNK 2048
 #define QUERY_CACHE_US (60LL * 1000000LL)
@@ -132,8 +143,8 @@ static void offer_json(const char *current, const oih_fw_offer_t *offer, const c
     json_copy(cur, sizeof(cur), current);
     json_copy(latest, sizeof(latest), offer ? offer->version : "");
     n = snprintf(out, cap,
-                 "{\"current\":\"%s\",\"latest\":\"%s\",\"update\":%s,\"chip\":\"%s\",\"size\":%lu,\"error\":\"%s\"}",
-                 cur, latest, (offer && offer->update) ? "true" : "false", CONFIG_IDF_TARGET,
+                 "{\"current\":\"%s\",\"latest\":\"%s\",\"update\":%s,\"chip\":\"%s\",\"flash\":\"%s\",\"size\":%lu,\"error\":\"%s\"}",
+                 cur, latest, (offer && offer->update) ? "true" : "false", CONFIG_IDF_TARGET, OIH_FW_FLASH_LABEL,
                  offer ? (unsigned long)offer->size : 0ul, error ? error : "");
     if (n < 0 || (size_t)n >= cap) {
         snprintf(out, cap, "{\"current\":\"\",\"latest\":\"\",\"update\":false,\"chip\":\"\",\"size\":0,\"error\":\"%s\"}",
@@ -170,7 +181,7 @@ static esp_err_t https_open(const char *url, size_t from, esp_http_client_handle
     int64_t hdr;
     int status;
 
-    snprintf(ua, sizeof(ua), "gateway-c/%s (%s)", desc->version, CONFIG_IDF_TARGET);
+    snprintf(ua, sizeof(ua), "gateway-c/%s (%s; %s)", desc->version, CONFIG_IDF_TARGET, OIH_FW_FLASH_LABEL);
     client = esp_http_client_init(&cfg);
     if (!client) {
         return ESP_ERR_NO_MEM;
@@ -302,22 +313,45 @@ static esp_err_t fetch_index(const char *index_url, char **body)
     return rc;
 }
 
+/* 4MB 固件继续读 firmware/index.json；8MB/16MB 固件读同目录下的 index-8mb.json / index-16mb.json。 */
+static int resolve_index_url(const char *base_url, const char *flash_key, char *out, size_t cap)
+{
+    const char *slash;
+    size_t prefix;
+    int n;
+
+    if (!index_url_ok(base_url) || !out || cap == 0) {
+        return -1;
+    }
+    if (!flash_key || strcmp(flash_key, "4mb") == 0) {
+        n = snprintf(out, cap, "%s", base_url);
+        return (n > 0 && (size_t)n < cap) ? 0 : -1;
+    }
+    slash = strrchr(base_url, '/');
+    if (!slash) {
+        return -1;
+    }
+    prefix = (size_t)(slash - base_url + 1);
+    n = snprintf(out, cap, "%.*sindex-%s.json", (int)prefix, base_url, flash_key);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
 /* 页面查询只试一次（期间 httpd 在等）；真要升级时多试几次，免得一次卡住的请求就让升级失败。 */
 static esp_err_t load_offer(oih_fw_offer_t *offer, char *err, size_t errcap, int tries)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
-    const char *index_url = CONFIG_OIH_APP_FW_INDEX_URL;
+    char index_url[192];
     char *body = NULL;
     int parsed;
     esp_err_t rc = ESP_FAIL;
 
     memset(offer, 0, sizeof(*offer));
-    if (!index_url_ok(index_url)) {
+    if (resolve_index_url(CONFIG_OIH_APP_FW_INDEX_URL, OIH_FW_FLASH_KEY, index_url, sizeof(index_url)) != 0) {
         ESP_LOGE(TAG, "固件清单地址无效");
         set_msg(err, errcap, "暂时无法检查更新");
         return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "检查更新 %s（本机 %s）", index_url, desc->version);
+    ESP_LOGI(TAG, "检查更新 %s（本机 %s，Flash %s）", index_url, desc->version, OIH_FW_FLASH_LABEL);
     for (int i = 0; i < tries; i++) {
         if (i > 0) {
             vTaskDelay(pdMS_TO_TICKS(2000));
@@ -334,7 +368,7 @@ static esp_err_t load_offer(oih_fw_offer_t *offer, char *err, size_t errcap, int
                                              : "暂时无法检查更新");
         return rc == ESP_ERR_INVALID_SIZE ? ESP_FAIL : rc;
     }
-    parsed = oih_fw_index_offer(body, CONFIG_IDF_TARGET, desc->version, offer);
+    parsed = oih_fw_index_offer_flash(body, CONFIG_IDF_TARGET, OIH_FW_FLASH_KEY, desc->version, offer);
     free(body);
     if (parsed == OIH_FW_INDEX_NO_CHIP) {
         set_msg(err, errcap, "站点上没有本芯片的固件");

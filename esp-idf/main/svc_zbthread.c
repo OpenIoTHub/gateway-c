@@ -46,7 +46,7 @@ static const char *TAG = "zbthread";
 
 #if CONFIG_OIH_APP_ZBTHREAD_NATIVE_154 && SOC_IEEE802154_SUPPORTED
 #include "esp_ieee802154.h"
-#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE && CONFIG_SOC_IEEE802154_SUPPORTED
 #include "esp_coexist.h"
 #endif
 #define ZB_HAS_NATIVE_154 1
@@ -658,7 +658,7 @@ static int native_154_start_hw(const zbthread_cfg_t *cfg, char *err_out, size_t 
     }
     xQueueReset(s_radio_q);
 
-#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE && CONFIG_SOC_IEEE802154_SUPPORTED
     if (!s_coex_enabled) {
         err = esp_coex_wifi_i154_enable();
         if (err != ESP_OK) {
@@ -1444,7 +1444,7 @@ cJSON *svc_zbthread_energy_scan_cjson(char *err, size_t err_cap)
         esp_ieee802154_event_cb_list_t cbs;
         memset(&cbs, 0, sizeof(cbs));
         cbs.ed_done_cb = on_154_ed_done;
-#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE && CONFIG_SOC_IEEE802154_SUPPORTED
         if (!s_coex_enabled && esp_coex_wifi_i154_enable() == ESP_OK) {
             s_coex_enabled = true;
         }

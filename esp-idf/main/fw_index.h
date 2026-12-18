@@ -13,7 +13,7 @@
 
 typedef struct {
     char version[32]; /* 站点上的版本，与 esp_app_desc.version 同一套字符串 */
-    char path[80];    /* 相对 firmware/ 的路径，如 esp32c3/gateway-c-esp32c3-app.bin */
+    char path[80];    /* 相对 firmware/ 的路径，如 esp32c3/gateway-c-esp32c3-app.bin 或 8mb/esp32c3/... */
     size_t size;      /* app 镜像字节数 */
     int update;       /* 1：应提示用户更新 */
 } oih_fw_offer_t;
@@ -22,5 +22,9 @@ typedef struct {
  * 版本相同则不更新。两边都是 YYYYMMDD- 开头、且本机日期更晚时也不更新，避免把新构建降回旧站点。
  * 其余情况（含开发构建 0.1.0）只要版本不同就更新。 */
 int oih_fw_index_offer(const char *json, const char *chip, const char *current, oih_fw_offer_t *out);
+
+/* 与 oih_fw_index_offer 相同，但可指定 Flash 规格（"4mb" / "8mb" / "16mb"，NULL 或空串等同 "4mb"）。 */
+int oih_fw_index_offer_flash(const char *json, const char *chip, const char *flash_key, const char *current,
+                             oih_fw_offer_t *out);
 
 #endif /* OIH_FW_INDEX_H */

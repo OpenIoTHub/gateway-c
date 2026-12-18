@@ -5,7 +5,7 @@
 # BT_ENABLED=n 时这个组件几乎是空的。
 idf_build_get_property(_oih_target IDF_TARGET)
 set(_oih_extra_priv_requires "")
-if(_oih_target STREQUAL "esp32c6" OR _oih_target STREQUAL "esp32c5")
+if(_oih_target STREQUAL "esp32c6" OR _oih_target STREQUAL "esp32c5" OR _oih_target STREQUAL "esp32s31")
     # 在具备片内 IEEE 802.15.4 射频的芯片上加载 ieee802154 / esp_coex 的 Kconfig
     list(APPEND _oih_extra_priv_requires ieee802154 esp_coex)
 endif()
@@ -90,6 +90,9 @@ if(CONFIG_OIH_APP_NAS)
 endif()
 if(CONFIG_OIH_APP_NAS_USB_MSC)
     idf_component_optional_requires(PRIVATE usb usb_host_msc)
+endif()
+if(CONFIG_OIH_APP_ZBTHREAD_NATIVE_154)
+    idf_component_optional_requires(PRIVATE ieee802154 esp_coex)
 endif()
 
 # S3 在 esp_psram 里挂上四线/八线自动选择。--wrap 让 IDF 的调用进到 psram_auto_s3.c。

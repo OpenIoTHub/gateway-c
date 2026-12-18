@@ -34,6 +34,10 @@ int main(void)
     zbthread_format_connect_uri(&cfg, "192.168.1.50", uri, sizeof(uri));
     CHECK(strcmp(uri, "spinel+hdlc+tcp://192.168.1.50:6638") == 0);
 
+    zbthread_cfg_default(&cfg, "esp32s31", true);
+    CHECK(strcmp(cfg.preset, "esp32s31_native") == 0);
+    CHECK(strcmp(cfg.backend, "native_rcp") == 0);
+
     /* 2. ESP32-S3 缺省选择 ESP Thread BR / Zigbee GW (S3 + H2 UART 460800) */
     zbthread_cfg_default(&cfg, "esp32s3", false);
     CHECK(strcmp(cfg.preset, "esp_tbr_s3_h2") == 0);

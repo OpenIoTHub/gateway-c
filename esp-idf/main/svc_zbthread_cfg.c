@@ -52,6 +52,17 @@ static const zbthread_preset_t k_presets[] = {
         { .tx = -1, .rx = -1, .rts = -1, .cts = -1, .rst = -1, .bsl = -1 },
     },
     {
+        "esp32s31_native",
+        "ESP32-S31 Native 802.15.4 (Thread / ZigBee RCP)",
+        "esp32s31",
+        "native_rcp",
+        "multipan",
+        "spinel",
+        460800,
+        "none",
+        { .tx = -1, .rx = -1, .rts = -1, .cts = -1, .rst = -1, .bsl = -1 },
+    },
+    {
         "esp_tbr_s3_h2",
         "ESP Thread BR / Zigbee GW (S3 + H2 UART)",
         "esp32s3",
@@ -276,7 +287,7 @@ void zbthread_cfg_default(zbthread_cfg_t *cfg, const char *target, bool allow_na
         } else if (strcmp(target, "esp32p4") == 0) {
             preset = "esp32p4_uart";
         } else if (strcmp(target, "esp32s31") == 0) {
-            preset = "esp32s31_uart";
+            preset = allow_native_154 ? "esp32s31_native" : "esp32s31_uart";
         } else if (strcmp(target, "esp32") == 0) {
             preset = "esp32_uart";
         }

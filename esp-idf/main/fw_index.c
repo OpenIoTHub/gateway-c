@@ -59,7 +59,7 @@ static int copy_version(char *dst, size_t cap, const cJSON *n)
     return 0;
 }
 
-static int read_size(const cJSON *n, size_t *out)
+static int read_size(const cJSON *n, size_t max_size, size_t *out)
 {
     double v;
 
@@ -67,8 +67,8 @@ static int read_size(const cJSON *n, size_t *out)
         return -1;
     }
     v = n->valuedouble;
-    /* 分区上限是 1920 KB。这里只挡住明显不是固件的数字，真正放不放得下由 OTA 分区再判。 */
-    if (v < 32.0 || v > (double)(4 * 1024 * 1024) || v != (double)(size_t)v) {
+    /* 4MB/8MB 单槽上限 < 4 MB，16MB 单槽上限 < 8 MB。这里只挡住明显不是固件的数字，真正放不放得下由 OTA 分区再判。 */
+    if (v < 32.0 || v > (double)max_size || v != (double)(size_t)v) {
         return -1;
     }
     *out = (size_t)v;
@@ -105,18 +105,33 @@ static int should_update(const char *current, const char *latest)
     return 1;
 }
 
-int oih_fw_index_offer(const char *json, const char *chip, const char *current, oih_fw_offer_t *out)
+int oih_fw_index_offer_flash(const char *json, const char *chip, const char *flash_key, const char *current,
+                             oih_fw_offer_t *out)
 {
     cJSON *root, *chips, *it;
     char top[32], file[64];
     int rc = OIH_FW_INDEX_BAD;
+    int is_default_flash = 0;
+    size_t max_size = 4 * 1024 * 1024;
     int n;
 
     if (!json || !out || !chip_ok(chip)) {
         return OIH_FW_INDEX_BAD;
     }
     memset(out, 0, sizeof(*out));
-    n = snprintf(file, sizeof(file), "gateway-c-%s-app.bin", chip);
+    if (!flash_key || flash_key[0] == '\0' || strcmp(flash_key, "4mb") == 0) {
+        is_default_flash = 1;
+        max_size = 4 * 1024 * 1024;
+        n = snprintf(file, sizeof(file), "gateway-c-%s-app.bin", chip);
+    } else if (strcmp(flash_key, "8mb") == 0) {
+        max_size = 4 * 1024 * 1024;
+        n = snprintf(file, sizeof(file), "gateway-c-%s-8mb-app.bin", chip);
+    } else if (strcmp(flash_key, "16mb") == 0) {
+        max_size = 8 * 1024 * 1024;
+        n = snprintf(file, sizeof(file), "gateway-c-%s-16mb-app.bin", chip);
+    } else {
+        return OIH_FW_INDEX_BAD;
+    }
     if (n < 0 || (size_t)n >= sizeof(file)) {
         return OIH_FW_INDEX_BAD;
     }
@@ -156,12 +171,16 @@ int oih_fw_index_offer(const char *json, const char *chip, const char *current, 
         }
         path = cJSON_GetObjectItemCaseSensitive(app, "path");
         size = cJSON_GetObjectItemCaseSensitive(app, "size");
-        if (!cJSON_IsString(path) || strcmp(path->valuestring, file) != 0 || read_size(size, &sz) != 0) {
+        if (!cJSON_IsString(path) || strcmp(path->valuestring, file) != 0 || read_size(size, max_size, &sz) != 0) {
             rc = OIH_FW_INDEX_BAD;
             goto done;
         }
         memcpy(out->version, top, sizeof(out->version));
-        n = snprintf(out->path, sizeof(out->path), "%s/%s", chip, file);
+        if (is_default_flash) {
+            n = snprintf(out->path, sizeof(out->path), "%s/%s", chip, file);
+        } else {
+            n = snprintf(out->path, sizeof(out->path), "%s/%s/%s", flash_key, chip, file);
+        }
         if (n < 0 || (size_t)n >= sizeof(out->path)) {
             rc = OIH_FW_INDEX_BAD;
             goto done;
@@ -174,4 +193,9 @@ int oih_fw_index_offer(const char *json, const char *chip, const char *current, 
 done:
     cJSON_Delete(root);
     return rc;
+}
+
+int oih_fw_index_offer(const char *json, const char *chip, const char *current, oih_fw_offer_t *out)
+{
+    return oih_fw_index_offer_flash(json, chip, "4mb", current, out);
 }
