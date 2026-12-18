@@ -339,6 +339,8 @@ static size_t tls_stays_internal(size_t n)
 #if CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
     (void)n;
     return 0;
+#elif CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC
+    return n;
 #elif CONFIG_SPIRAM_USE_MALLOC
     if (oih_pal_queue_external() && n > (size_t)CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL) {
         return 0;

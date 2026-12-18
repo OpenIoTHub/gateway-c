@@ -11,3 +11,9 @@ CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 # lwIP 的堆优先向 PSRAM 要。Wi-Fi 的零拷贝发送在「找不到颗粒也继续启动」时被 IDF 关掉，
 # DMA 缓冲仍留在片内，没有颗粒的板子也能开机。
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# mbedTLS 缺省强制从片内 DRAM 分配（MBEDTLS_INTERNAL_MEM_ALLOC=y），一次 HTTPS 握手会占掉
+# 约 36 KiB 片内内存（16 KiB RX + 4 KiB TX + 证书链与握手缓冲）。在片内较紧的芯片（如 ESP32-C5，
+# 繁忙时片内空闲约 50 KiB）上会导致在线检查更新与 TLS 转发因片内内存不足失败。
+# 改为默认分配器（标准 calloc）：有 PSRAM 时大于 4 KB 的缓冲，以及片内触及 32 KB 预留线后的分配，
+# 自动落入 PSRAM；无 PSRAM 的板子（SPIRAM_IGNORE_NOTFOUND=y）透明退回片内。
+CONFIG_MBEDTLS_DEFAULT_MEM_ALLOC=y

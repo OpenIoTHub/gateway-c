@@ -30,6 +30,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 
+#include "oih/oih_pal.h"
 #include "pal_esp.h"
 
 static const char *TAG = "fw";
@@ -211,10 +212,13 @@ static esp_err_t https_open(const char *url, size_t from, esp_http_client_handle
         snprintf(range, sizeof(range), "bytes=%u-", (unsigned)from);
         esp_http_client_set_header(client, "Range", range);
     }
-    if (esp_http_client_open(client, 0) != ESP_OK) {
-        ESP_LOGW(TAG, "连接失败：%s", url);
-        https_close(client);
-        return ESP_FAIL;
+    {
+        esp_err_t open_err = esp_http_client_open(client, 0);
+        if (open_err != ESP_OK) {
+            ESP_LOGW(TAG, "连接失败：%s（%s）", url, esp_err_to_name(open_err));
+            https_close(client);
+            return open_err == ESP_ERR_NO_MEM ? ESP_ERR_NO_MEM : ESP_FAIL;
+        }
     }
     hdr = esp_http_client_fetch_headers(client);
     status = esp_http_client_get_status_code(client);
@@ -325,7 +329,7 @@ static esp_err_t fetch_index(const char *index_url, char **body)
         https_close(client);
         return ESP_ERR_INVALID_SIZE;
     }
-    rc = https_read_body(client, body, INDEX_MAX);
+    rc = https_read_body(client, body, (clen > 0 && clen <= INDEX_MAX) ? (size_t)clen : INDEX_MAX);
     https_close(client);
     if (rc == ESP_OK && !*body) {
         rc = ESP_FAIL;
@@ -763,14 +767,23 @@ static esp_err_t do_apply(char *msg, size_t cap)
     return rc;
 }
 
-/* 后台检查更新。栈在片内（xTaskCreate 的缺省），TLS 握手的栈和云端登录同一量级；跑完自己删掉。 */
+/* 后台检查更新。有 PSRAM 且芯片允许片外栈时放片外，避免在片内较紧的芯片（如 ESP32-C5）上与
+ * 转发连接争抢片内内存；检查不写 Flash，不触发关缓存。跑完自己删掉。 */
 static void query_worker(void *arg)
 {
-    (void)arg;
+    int ext = arg != NULL;
+
     do_query();
     portENTER_CRITICAL(&s_cache_lock);
     s_query_running = 0;
     portEXIT_CRITICAL(&s_cache_lock);
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    if (ext) {
+        vTaskDeleteWithCaps(NULL);
+    }
+#else
+    (void)ext;
+#endif
     vTaskDelete(NULL);
 }
 
@@ -838,16 +851,27 @@ esp_err_t fw_update_query(char *out, size_t cap)
     running = s_query_running;
     portEXIT_CRITICAL(&s_cache_lock);
 
-    if (start && xTaskCreatePinnedToCore(query_worker, "fw_chk", 12288, NULL, QUERY_TASK_PRIO, NULL, tskNO_AFFINITY) !=
-                     pdPASS) {
-        portENTER_CRITICAL(&s_cache_lock);
-        s_query_running = 0;
-        portEXIT_CRITICAL(&s_cache_lock);
-        running = 0;
-        ESP_LOGW(TAG, "检查更新的任务创建失败");
-        if (!have) {
-            offer_json(desc->version, NULL, "内存不足，无法检查更新", out, cap);
-            return ESP_OK;
+    if (start) {
+        BaseType_t ok = pdFAIL;
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        if (oih_pal_thread_stack_external()) {
+            ok = xTaskCreatePinnedToCoreWithCaps(query_worker, "fw_chk", 12288, (void *)(uintptr_t)1, QUERY_TASK_PRIO,
+                                                 NULL, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+#endif
+        if (ok != pdPASS) {
+            ok = xTaskCreatePinnedToCore(query_worker, "fw_chk", 12288, NULL, QUERY_TASK_PRIO, NULL, tskNO_AFFINITY);
+        }
+        if (ok != pdPASS) {
+            portENTER_CRITICAL(&s_cache_lock);
+            s_query_running = 0;
+            portEXIT_CRITICAL(&s_cache_lock);
+            running = 0;
+            ESP_LOGW(TAG, "检查更新的任务创建失败");
+            if (!have) {
+                offer_json(desc->version, NULL, "内存不足，无法检查更新", out, cap);
+                return ESP_OK;
+            }
         }
     }
     /* 不等检查结束：先给上一次的结果（没有就给空结果），检查还在进行时标上 checking */
@@ -892,14 +916,27 @@ esp_err_t fw_update_begin(char *msg, size_t cap)
     s_worker_err = ESP_FAIL;
     s_worker = NULL;
     s_last_pct = -1;
-    /* TLS 握手的栈和云端登录同一量级。只在这一次升级里占用，放在片内。 */
-    if (xTaskCreateWithCaps(apply_worker, "fw_upd", 12288, NULL, 5, &s_worker, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) !=
-        pdPASS) {
-        snap_set_busy(0);
-        notes_stop();
-        ESP_LOGW(TAG, "升级任务创建失败");
-        set_msg(msg, cap, "内存不足，无法下载固件");
-        return ESP_ERR_NO_MEM;
+    /* TLS 握手的栈和云端登录同一量级。写 Flash 的 OTA 调用全部经 oih_esp_call_internal 转到片内栈，
+     * 所以有 PSRAM 且芯片允许片外栈时优先放片外，避免在片内较紧时升级任务起不来。 */
+    {
+        BaseType_t ok = pdFAIL;
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        if (oih_pal_thread_stack_external()) {
+            ok = xTaskCreateWithCaps(apply_worker, "fw_upd", 12288, NULL, 5, &s_worker,
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+#endif
+        if (ok != pdPASS) {
+            ok = xTaskCreateWithCaps(apply_worker, "fw_upd", 12288, NULL, 5, &s_worker,
+                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        if (ok != pdPASS) {
+            snap_set_busy(0);
+            notes_stop();
+            ESP_LOGW(TAG, "升级任务创建失败");
+            set_msg(msg, cap, "内存不足，无法下载固件");
+            return ESP_ERR_NO_MEM;
+        }
     }
     return ESP_OK;
 }
