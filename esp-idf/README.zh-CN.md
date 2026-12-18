@@ -20,7 +20,7 @@ QEMU 测试用 `tools/qemu-e2e.sh`。它在芯片 defaults 之后叠上 `sdkconf
 
 ## 配网与管理页
 
-热点名是 `OIH-Gateway-` 加上 SoftAP MAC 的末两字节，开放网络，页面在 `http://192.168.4.1/`。手机连上后 DNS 被指到本机，系统的联网探测会打开这个页面。
+热点名是 `OIH-Gateway-` 加上 SoftAP MAC 的末两字节，开放网络，页面在 `http://192.168.4.1/`。热点开启前即就绪 DNS 与 HTTP 服务，通过 DHCP 下发本机 DNS 与 Option 114（`/capport` RFC 8908 接口），并在 DNS 劫持中剥离 EDNS0 扩展记录、对非 A 查询回 NODATA、对 DoH / iCloud Private Relay 金丝雀域名回 NXDOMAIN；HTTP 侧对外域探测与未知路径统一回带非空 HTML 正文的 302 跳转（`Cache-Control: no-store`），从而在 iOS / macOS / Windows 上自动弹出、在 Android / 鸿蒙 / Linux 上提示打开配网管理页面（表现因设备系统而异）。手机或电脑连上热点后会立即暂停 AirKiss / ESP-Touch，避免跳信道影响 DHCP 与门户探测。
 
 同时能开的方式取决于芯片和 Kconfig：
 

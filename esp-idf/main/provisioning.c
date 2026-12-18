@@ -38,6 +38,7 @@
 #endif
 
 #include "app_config.h"
+#include "captive_portal.h"
 #include "oih/oih_pal.h"
 #include "pal_esp.h"
 #include "web_i18n.h"
@@ -49,12 +50,24 @@ static const char *TAG = "prov";
 
 #define AP_IP_STR "192.168.4.1"
 
+static uint8_t s_ap_ip[4] = { 192, 168, 4, 1 };
+static char s_ap_ip_str[16] = AP_IP_STR;
+static char s_capport_uri[40] = "http://" AP_IP_STR "/capport";
+
 static SemaphoreHandle_t s_radio;
 static SemaphoreHandle_t s_commit;
+static SemaphoreHandle_t s_wake;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile int s_saved;
 /* 连在配网热点上的手机数。有人连着时不能让 SmartConfig 改信道，否则热点会消失。 */
 static volatile int s_ap_clients;
+
+static void prov_wake(void)
+{
+    if (s_wake) {
+        xSemaphoreGive(s_wake);
+    }
+}
 
 #if CONFIG_OIH_APP_PROV_SMARTCONFIG
 static char s_sc_ssid[33];
@@ -224,16 +237,19 @@ static void sc_start(void)
     radio_unlock();
 }
 
-/* ---------------- captive DNS：任何 A 查询都回 AP 的地址 ---------------- */
+/* ---------------- captive DNS：解析首条查询并剥离 EDNS0，A 查询回 AP 地址 ---------------- */
 
 static void dns_task(void *arg)
 {
-    static const uint8_t answer[] = { 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 192, 168, 4, 1 };
     static uint8_t buf[512];
     struct sockaddr_in addr;
+    int yes = 1;
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 
     (void)arg;
+    if (sock >= 0) {
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    }
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(53);
@@ -249,22 +265,56 @@ static void dns_task(void *arg)
     for (;;) {
         struct sockaddr_in from;
         socklen_t flen = sizeof(from);
-        int len = (int)recvfrom(sock, buf, sizeof(buf) - sizeof(answer), 0, (struct sockaddr *)&from, &flen);
-        if (len < 12 || (buf[2] & 0x80)) {
+        int len = (int)recvfrom(sock, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+        size_t rlen;
+
+        if (len <= 0) {
             continue;
         }
-        buf[2] = (uint8_t)(0x84 | (buf[2] & 0x01));
-        buf[3] = 0x00;
-        buf[6] = 0;
-        buf[7] = 1;
-        buf[8] = buf[9] = buf[10] = buf[11] = 0;
-        memcpy(buf + len, answer, sizeof(answer));
-        sendto(sock, buf, (size_t)len + sizeof(answer), 0, (struct sockaddr *)&from, flen);
+        rlen = oih_captive_dns_build_reply(buf, (size_t)len, s_ap_ip, buf, sizeof(buf));
+        if (rlen > 0) {
+            sendto(sock, buf, rlen, 0, (struct sockaddr *)&from, flen);
+        }
     }
 }
 
-/* ---------------- 配网页面 ---------------- */
+/* ---------------- 配网页面与强制门户跳转 ---------------- */
 
+static bool req_is_portal_host(httpd_req_t *req)
+{
+    char host[96];
+    esp_err_t rc = httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host));
+
+    if (rc == ESP_ERR_NOT_FOUND) {
+        return true; /* HTTP/1.0 无 Host 头时直接返回门户页 */
+    }
+    if (rc != ESP_OK) {
+        return false; /* 过长的外域 Host 头，按外域跳转 */
+    }
+    return oih_captive_host_is_portal(host, s_ap_ip_str) != 0;
+}
+
+static esp_err_t send_captive_redirect(httpd_req_t *req)
+{
+    char hdrs[192];
+    char body[320];
+    int n = snprintf(hdrs, sizeof(hdrs),
+                     "Location: http://%s/\r\n"
+                     "Cache-Control: no-store, no-cache, must-revalidate\r\n"
+                     "Pragma: no-cache\r\n"
+                     "Connection: close\r\n",
+                     s_ap_ip_str);
+    if (n < 0 || (size_t)n >= sizeof(hdrs)) {
+        return httpd_resp_send_500(req);
+    }
+    if (req->method == HTTP_HEAD) {
+        return oih_web_send_whole(req, "302 Found", "text/html; charset=utf-8", hdrs, NULL, 0);
+    }
+    {
+        size_t blen = oih_captive_format_redirect_html(body, sizeof(body), s_ap_ip_str);
+        return oih_web_send_whole(req, "302 Found", "text/html; charset=utf-8", hdrs, body, blen);
+    }
+}
 
 static esp_err_t send_status(httpd_req_t *req, const char *status, const char *text)
 {
@@ -276,10 +326,14 @@ static esp_err_t send_status(httpd_req_t *req, const char *status, const char *t
 static esp_err_t portal_get(httpd_req_t *req)
 {
     char hostname[32];
-    cJSON *o = cJSON_CreateObject();
+    cJSON *o;
     char *json;
     esp_err_t rc;
 
+    if (!req_is_portal_host(req)) {
+        return send_captive_redirect(req);
+    }
+    o = cJSON_CreateObject();
     if (!o) {
         return httpd_resp_send_500(req);
     }
@@ -295,6 +349,33 @@ static esp_err_t portal_get(httpd_req_t *req)
     rc = oih_web_send_html(req, oih_page_portal_html_start, json);
     free(json);
     return rc;
+}
+
+static esp_err_t capport_get(httpd_req_t *req)
+{
+    char accept[128] = "";
+    char body[128];
+    size_t blen;
+
+    if (!req_is_portal_host(req)) {
+        return send_captive_redirect(req);
+    }
+    if (httpd_req_get_hdr_value_str(req, "Accept", accept, sizeof(accept)) == ESP_OK &&
+        !oih_captive_accepts_json_api(accept)) {
+        return send_captive_redirect(req);
+    }
+    blen = oih_captive_format_capport_json(body, sizeof(body), s_ap_ip_str);
+    if (blen == 0) {
+        return httpd_resp_send_500(req);
+    }
+    return oih_web_send_whole(req, "200 OK", "application/captive+json", "Cache-Control: private, no-store\r\n",
+                              body, blen);
+}
+
+static esp_err_t favicon_get(httpd_req_t *req)
+{
+    return oih_web_send_whole(req, "204 No Content", "image/x-icon", "Cache-Control: public, max-age=3600\r\n",
+                              NULL, 0);
 }
 
 static esp_err_t info_get(httpd_req_t *req)
@@ -465,10 +546,13 @@ static esp_err_t wps_post(httpd_req_t *req)
 
 static esp_err_t redirect_handler(httpd_req_t *req, httpd_err_code_t err)
 {
-    (void)err;
-    httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", "http://" AP_IP_STR "/");
-    return httpd_resp_send(req, NULL, 0);
+    esp_err_t rc = send_captive_redirect(req);
+
+    /* 解析出错（超长 URI / 超大 Cookie 头）或带有未读请求体时立即关连接，避免残留字节被当成下一条请求 */
+    if (err == HTTPD_414_URI_TOO_LONG || err == HTTPD_431_REQ_HDR_FIELDS_TOO_LARGE || req->content_len > 0) {
+        return ESP_FAIL;
+    }
+    return rc;
 }
 
 #if CONFIG_OIH_APP_PROV_SMARTCONFIG
@@ -494,9 +578,11 @@ static void on_smartconfig(void *arg, esp_event_base_t base, int32_t id, void *d
         s_sc_have = 1;
         taskEXIT_CRITICAL(&s_mux);
         ESP_LOGI(TAG, "收到 %s 配网，Wi-Fi \"%s\"", evt->type == SC_TYPE_AIRKISS ? "AirKiss" : "ESP-Touch", ssid);
+        prov_wake();
     } else if (id == SC_EVENT_SEND_ACK_DONE) {
         s_sc_ack = 1;
         ESP_LOGI(TAG, "已向手机确认配网结果");
+        prov_wake();
     }
 }
 
@@ -585,12 +671,14 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
     (void)base;
     if (id == WIFI_EVENT_AP_STACONNECTED) {
         s_ap_clients++;
-        ESP_LOGI(TAG, "手机已连上热点（%d 个）", s_ap_clients);
+        ESP_LOGI(TAG, "设备已连上热点（%d 台）", s_ap_clients);
+        prov_wake();
     } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
         if (s_ap_clients > 0) {
             s_ap_clients--;
         }
-        ESP_LOGI(TAG, "手机离开热点（还剩 %d 个）", s_ap_clients);
+        ESP_LOGI(TAG, "设备离开热点（还剩 %d 台）", s_ap_clients);
+        prov_wake();
     }
 #if CONFIG_OIH_APP_PROV_SMARTCONFIG
     if (id == WIFI_EVENT_STA_DISCONNECTED && s_phase == 1) {
@@ -624,10 +712,12 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_wps_have = 1;
         taskEXIT_CRITICAL(&s_mux);
         ESP_LOGI(TAG, "WPS 成功，Wi-Fi \"%s\"", ssid);
+        prov_wake();
     } else if (id == WIFI_EVENT_STA_WPS_ER_FAILED || id == WIFI_EVENT_STA_WPS_ER_TIMEOUT ||
                id == WIFI_EVENT_STA_WPS_ER_PBC_OVERLAP) {
         s_wps_fail = 1;
         ESP_LOGW(TAG, "WPS 未成功（事件 %ld）", (long)id);
+        prov_wake();
     }
 #else
     (void)id;
@@ -644,6 +734,7 @@ static void on_got_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 #if CONFIG_OIH_APP_PROV_SMARTCONFIG
     if (s_phase == 1 || s_phase == 2) {
         s_sta_ip = 1;
+        prov_wake();
     }
 #endif
 }
@@ -717,6 +808,8 @@ static void drive(void)
 void provisioning_run(int timeout_sec)
 {
     static const httpd_uri_t u_index = { .uri = "/", .method = HTTP_GET, .handler = portal_get };
+    static const httpd_uri_t u_capport = { .uri = "/capport", .method = HTTP_GET, .handler = capport_get };
+    static const httpd_uri_t u_favicon = { .uri = "/favicon.ico", .method = HTTP_GET, .handler = favicon_get };
     static const httpd_uri_t u_i18n = { .uri = "/web_i18n.js", .method = HTTP_GET, .handler = oih_web_send_i18n_js };
     static const httpd_uri_t u_scan = { .uri = "/scan", .method = HTTP_GET, .handler = scan_get };
     static const httpd_uri_t u_save = { .uri = "/save", .method = HTTP_POST, .handler = save_post };
@@ -726,32 +819,78 @@ void provisioning_run(int timeout_sec)
 #endif
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     httpd_config_t http_cfg = HTTPD_DEFAULT_CONFIG();
+    esp_netif_ip_info_t ip_info;
     esp_netif_dns_info_t dns_info;
     esp_netif_t *ap_netif;
     httpd_handle_t srv = NULL;
     wifi_config_t ap;
     char ap_name[32];
-    uint8_t offer_dns = 2; /* DHCPS_OFFER_DNS */
-    int elapsed_ms = 0;
+    uint8_t offer_dns = 1;
+    uint64_t start_ms;
 
     net_init();
     ap_netif = esp_netif_create_default_wifi_ap();
     esp_netif_create_default_wifi_sta();
 
+    if (esp_netif_get_ip_info(ap_netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
+        s_ap_ip[0] = (uint8_t)esp_ip4_addr1_16(&ip_info.ip);
+        s_ap_ip[1] = (uint8_t)esp_ip4_addr2_16(&ip_info.ip);
+        s_ap_ip[2] = (uint8_t)esp_ip4_addr3_16(&ip_info.ip);
+        s_ap_ip[3] = (uint8_t)esp_ip4_addr4_16(&ip_info.ip);
+        snprintf(s_ap_ip_str, sizeof(s_ap_ip_str), "%u.%u.%u.%u", s_ap_ip[0], s_ap_ip[1], s_ap_ip[2], s_ap_ip[3]);
+        snprintf(s_capport_uri, sizeof(s_capport_uri), "http://%s/capport", s_ap_ip_str);
+    }
+
     esp_netif_dhcps_stop(ap_netif);
     memset(&dns_info, 0, sizeof(dns_info));
     dns_info.ip.type = ESP_IPADDR_TYPE_V4;
-    esp_netif_str_to_ip4(AP_IP_STR, &dns_info.ip.u_addr.ip4);
+    esp_netif_str_to_ip4(s_ap_ip_str, &dns_info.ip.u_addr.ip4);
     esp_netif_set_dns_info(ap_netif, ESP_NETIF_DNS_MAIN, &dns_info);
     esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns, sizeof(offer_dns));
+    esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_CAPTIVEPORTAL_URI, (void *)s_capport_uri,
+                           strlen(s_capport_uri));
     esp_netif_dhcps_start(ap_netif);
 
     s_radio = xSemaphoreCreateMutex();
     s_commit = xSemaphoreCreateMutex();
-    if (!s_radio || !s_commit) {
+    s_wake = xSemaphoreCreateBinary();
+    if (!s_radio || !s_commit || !s_wake) {
         ESP_LOGE(TAG, "配网锁创建失败，重启");
         oih_esp_restart();
     }
+
+    /* 配网模式下外域探测会集中打到 404 / 重定向，降级 httpd_uri / httpd_parse 日志避免刷屏 */
+    esp_log_level_set("httpd_uri", ESP_LOG_ERROR);
+    esp_log_level_set("httpd_parse", ESP_LOG_ERROR);
+
+    /* 在打开 SoftAP 信标前先就绪 DNS 与 HTTP 服务，避免设备刚连上时的首轮门户探测落空 */
+    http_cfg.server_port = 80;
+    http_cfg.lru_purge_enable = true;
+    http_cfg.max_open_sockets = 12;
+    http_cfg.backlog_conn = 8;
+    http_cfg.max_uri_handlers = 14;
+    http_cfg.max_req_hdr_len = 2048;
+    http_cfg.stack_size = 8192;
+    if (oih_pal_thread_stack_external()) {
+        http_cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    }
+    ESP_ERROR_CHECK(httpd_start(&srv, &http_cfg));
+    httpd_register_uri_handler(srv, &u_index);
+    httpd_register_uri_handler(srv, &u_capport);
+    httpd_register_uri_handler(srv, &u_favicon);
+    httpd_register_uri_handler(srv, &u_i18n);
+    httpd_register_uri_handler(srv, &u_scan);
+    httpd_register_uri_handler(srv, &u_save);
+    httpd_register_uri_handler(srv, &u_info);
+#if CONFIG_OIH_APP_PROV_WPS
+    httpd_register_uri_handler(srv, &u_wps);
+#endif
+    httpd_register_err_handler(srv, HTTPD_404_NOT_FOUND, redirect_handler);
+    httpd_register_err_handler(srv, HTTPD_405_METHOD_NOT_ALLOWED, redirect_handler);
+    httpd_register_err_handler(srv, HTTPD_414_URI_TOO_LONG, redirect_handler);
+    httpd_register_err_handler(srv, HTTPD_431_REQ_HDR_FIELDS_TOO_LARGE, redirect_handler);
+
+    xTaskCreate(dns_task, "captive_dns", 3072, NULL, 5, NULL);
 
     ESP_ERROR_CHECK(esp_wifi_init(&init));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
@@ -776,39 +915,21 @@ void provisioning_run(int timeout_sec)
     /* 和蓝牙共存时不能关调制解调器休眠，否则调度会抢射频。 */
     esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 #endif
-    ESP_LOGI(TAG, "配网热点 \"%s\" 已开启，页面 http://" AP_IP_STR "/", ap_name);
+    ESP_LOGI(TAG, "配网热点 \"%s\" 已开启，页面 http://%s/", ap_name, s_ap_ip_str);
 
-    xTaskCreate(dns_task, "captive_dns", 3072, NULL, 5, NULL);
     sc_start();
     if (prov_ble_start(ap_name) != 0) {
         ESP_LOGI(TAG, "本机构建没有蓝牙配网");
     }
 
-    http_cfg.server_port = 80;
-    http_cfg.lru_purge_enable = true;
-    http_cfg.max_uri_handlers = 14;
-    http_cfg.stack_size = 8192;
-    if (oih_pal_thread_stack_external()) {
-        http_cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
-    }
-    ESP_ERROR_CHECK(httpd_start(&srv, &http_cfg));
-    httpd_register_uri_handler(srv, &u_index);
-    httpd_register_uri_handler(srv, &u_i18n);
-    httpd_register_uri_handler(srv, &u_scan);
-    httpd_register_uri_handler(srv, &u_save);
-    httpd_register_uri_handler(srv, &u_info);
-#if CONFIG_OIH_APP_PROV_WPS
-    httpd_register_uri_handler(srv, &u_wps);
-#endif
-    httpd_register_err_handler(srv, HTTPD_404_NOT_FOUND, redirect_handler);
-
+    start_ms = oih_pal_now_ms();
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(200));
+        xSemaphoreTake(s_wake, pdMS_TO_TICKS(200));
         drive();
         if (s_saved) {
             continue;
         }
-        if (timeout_sec > 0 && (elapsed_ms += 200) >= timeout_sec * 1000) {
+        if (timeout_sec > 0 && oih_pal_now_ms() - start_ms >= (uint64_t)timeout_sec * 1000u) {
             ESP_LOGW(TAG, "配网模式 %d 秒内无人操作，重启后重试已保存的 Wi-Fi", timeout_sec);
             oih_esp_restart();
         }

@@ -19,6 +19,7 @@ idf_component_register(
         "net.c"
         "net_recover.c"
         "provisioning.c"
+        "captive_portal.c"
         "prov_boot.c"
         "prov_env.c"
         "prov_ble.c"

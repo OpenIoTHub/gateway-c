@@ -20,7 +20,7 @@ QEMU tests use `tools/qemu-e2e.sh`. After the chip defaults it layers on `sdkcon
 
 ## Provisioning and the management page
 
-The hotspot name is `OIH-Gateway-` plus the last two bytes of the SoftAP MAC. It is an open network, and the page is at `http://192.168.4.1/`. After a phone connects, DNS is pointed at this device, and the operating system's connectivity check opens this page.
+The hotspot name is `OIH-Gateway-` plus the last two bytes of the SoftAP MAC. It is an open network, and the page is at `http://192.168.4.1/`. The DNS and HTTP servers start before the SoftAP beacons, DHCP advertises this device as DNS plus Option 114 (`/capport` RFC 8908 endpoint), the captive DNS strips EDNS0 OPT records, returns NODATA for non-A queries, and returns NXDOMAIN for DoH / iCloud Private Relay canary domains, and HTTP responds to external-host probes and unknown paths with a non-empty HTML `302 Found` redirect (`Cache-Control: no-store`). This automatically opens or prompts to open the setup page across iOS, macOS, Windows, Android, HarmonyOS, and Linux (exact UX varies by OS). As soon as a client associates, AirKiss / ESP-Touch pauses immediately so channel hopping does not disturb DHCP or captive-portal probing.
 
 Which of these can be on at the same time depends on the chip and on Kconfig:
 
