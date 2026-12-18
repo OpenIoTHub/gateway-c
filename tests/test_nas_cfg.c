@@ -80,5 +80,58 @@ int main(void)
     CHECK(strcmp(nas_mime_type("/clip.mp4"), "video/mp4") == 0);
     CHECK(strcmp(nas_mime_type("/noext"), "application/octet-stream") == 0);
 
+    /* 按芯片过滤预设与各芯片默认预设的 GPIO 安全性 */
+    {
+        const char *targets[] = { "esp32", "esp32s2", "esp32s3", "esp32c3", "esp32c5", "esp32c6", "esp32p4" };
+        size_t ti;
+        for (ti = 0; ti < sizeof(targets) / sizeof(targets[0]); ti++) {
+            svc_gpio_caps_t caps;
+            bool allow_sdmmc = strcmp(targets[ti], "esp32") == 0 || strcmp(targets[ti], "esp32s3") == 0 ||
+                               strcmp(targets[ti], "esp32p4") == 0;
+            bool allow_usb = strcmp(targets[ti], "esp32s2") == 0 || strcmp(targets[ti], "esp32s3") == 0 ||
+                             strcmp(targets[ti], "esp32p4") == 0;
+            svc_gpio_caps_for_target(targets[ti], strcmp(targets[ti], "esp32s3") == 0,
+                                     strcmp(targets[ti], "esp32") == 0, 0, &caps);
+            nas_cfg_default(&cfg, targets[ti]);
+            CHECK(nas_cfg_validate_ex(&cfg, &caps, targets[ti], 34323, 0, 0, NULL,
+                                      allow_sdmmc, allow_usb, err, sizeof(err)) == 0);
+        }
+
+        /* ESP32-S3 过滤后仅含 S3 预设 + 通用 USB Host */
+        arr = nas_presets_to_cjson_for_target("esp32s3", true, true);
+        CHECK(cJSON_IsArray(arr) && cJSON_GetArraySize(arr) == 3);
+        cJSON_Delete(arr);
+
+        /* ESP32-S3 拦截 Flash/PSRAM 引脚、重复引脚、端口冲突与 USB OTG (GPIO19/20) 冲突 */
+        svc_gpio_caps_t s3_caps;
+        svc_gpio_caps_for_target("esp32s3", true, true, 0, &s3_caps);
+        nas_cfg_default(&cfg, "esp32s3");
+        CHECK(nas_cfg_validate_ex(&cfg, &s3_caps, "esp32s3", 34323, 8082, 0, "ESPCAM",
+                                  true, true, err, sizeof(err)) != 0);
+        CHECK(nas_cfg_validate_ex(&cfg, &s3_caps, "esp32s3", 34323, 8081, (1ULL << 39), "ESPCAM",
+                                  true, true, err, sizeof(err)) != 0);
+        cfg.pins.clk = 35; /* 八线 PSRAM 保留引脚 */
+        CHECK(nas_cfg_validate_ex(&cfg, &s3_caps, "esp32s3", 34323, 0, 0, NULL,
+                                  true, true, err, sizeof(err)) != 0);
+        cfg.pins.clk = 39;
+        cfg.pins.cmd = 39; /* 重复引脚 */
+        CHECK(nas_cfg_validate_ex(&cfg, &s3_caps, "esp32s3", 34323, 0, 0, NULL,
+                                  true, true, err, sizeof(err)) != 0);
+
+        /* USB MSC 模式检查 VBUS 与 GPIO19/20 冲突 */
+        CHECK(nas_cfg_apply_preset(&cfg, "usb_host"));
+        CHECK(nas_cfg_validate_ex(&cfg, &s3_caps, "esp32s3", 34323, 8081, (1ULL << 19), "ESPCAM",
+                                  true, true, err, sizeof(err)) != 0);
+        cfg.pins.vbus = 20;
+        CHECK(nas_cfg_validate_ex(&cfg, &s3_caps, "esp32s3", 34323, 0, 0, NULL,
+                                  true, true, err, sizeof(err)) != 0);
+        cfg.pins.vbus = 30; /* Flash 引脚 */
+        CHECK(nas_cfg_validate_ex(&cfg, &s3_caps, "esp32s3", 34323, 0, 0, NULL,
+                                  true, true, err, sizeof(err)) != 0);
+        cfg.pins.vbus = -1;
+        CHECK(nas_cfg_validate_ex(&cfg, &s3_caps, "esp32s3", 34323, 0, 0, NULL,
+                                  true, true, err, sizeof(err)) == 0);
+    }
+
     TEST_MAIN_END();
 }

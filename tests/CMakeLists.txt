@@ -47,12 +47,20 @@ target_include_directories(test_fwd_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..
 oih_add_test(test_net_recover ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/net_recover.c)
 target_include_directories(test_net_recover PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
+# ESP32 内置服务 GPIO 安全校验与启动崩溃熔断状态机：纯 C99，不依赖 ESP-IDF
+oih_add_test(test_svc_guard ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_guard.c)
+target_include_directories(test_svc_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
 # ESP32 内置 ESPCAM 服务配置、开发板预设与校验：纯 C99，不依赖 ESP-IDF
-oih_add_test(test_espcam_cfg ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_espcam_cfg.c)
+oih_add_test(test_espcam_cfg
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_espcam_cfg.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_guard.c)
 target_include_directories(test_espcam_cfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
 # ESP32 内置迷你 NAS 服务配置、路径穿越防护与 MIME 类型：纯 C99，不依赖 ESP-IDF
-oih_add_test(test_nas_cfg ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_nas_cfg.c)
+oih_add_test(test_nas_cfg
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_nas_cfg.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_guard.c)
 target_include_directories(test_nas_cfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
 oih_add_test(test_bufpool)

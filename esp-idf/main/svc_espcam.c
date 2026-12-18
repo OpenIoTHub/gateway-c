@@ -6,6 +6,7 @@
 
 #include "sdkconfig.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "app_config.h"
@@ -14,13 +15,15 @@
 #include "oih/oih_config.h"
 #include "oih/oih_pal.h"
 #include "svc_espcam_cfg.h"
-
-static const char *TAG = "espcam";
+#include "svc_guard_esp.h"
+#include "svc_nas.h"
 
 #define ESPCAM_INSTANCE "gateway-c-espcam"
 #define ESPCAM_SERVICE  "_iotdevice._tcp"
 
 #if CONFIG_OIH_APP_ESPCAM
+
+static const char *TAG = "espcam";
 
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -47,7 +50,7 @@ static volatile bool s_stop_stream;
 static int s_led_intensity;
 static httpd_handle_t s_httpd;
 static char s_sensor_name[32];
-static char s_error[160];
+static char s_error[192];
 
 static void set_str(char *dst, size_t cap, const char *src)
 {
@@ -563,6 +566,29 @@ static int start_locked(void)
     s_error[0] = '\0';
     s_stop_stream = false;
 
+    /* 启动前内存水位防线，避免低内存板上触发 OOM 崩溃重启 */
+    {
+        size_t free_dram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        size_t min_dram = psram ? (20u * 1024u) : (48u * 1024u);
+        if (free_dram < min_dram) {
+            snprintf(s_error, sizeof(s_error),
+                     "片内空闲内存不足（仅 %u 字节），已跳过启动 ESPCAM 以防系统重启", (unsigned)free_dram);
+            ESP_LOGW(TAG, "%s", s_error);
+            return -1;
+        }
+#if CONFIG_SPIRAM
+        if (psram) {
+            size_t free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+            if (free_psram < 128u * 1024u) {
+                snprintf(s_error, sizeof(s_error),
+                         "外置 PSRAM 空闲不足（仅 %u 字节），已跳过启动 ESPCAM", (unsigned)free_psram);
+                ESP_LOGW(TAG, "%s", s_error);
+                return -1;
+            }
+        }
+#endif
+    }
+
     memset(&cam, 0, sizeof(cam));
     cam.ledc_channel = LEDC_CHANNEL_0;
     cam.ledc_timer = LEDC_TIMER_0;
@@ -645,6 +671,21 @@ static int start_locked(void)
     return 0;
 }
 
+static int save_cfg_locked(const espcam_cfg_t *cfg)
+{
+    cJSON *ser = espcam_cfg_to_cjson(cfg);
+    char *text = ser ? cJSON_PrintUnformatted(ser) : NULL;
+    int rc;
+
+    cJSON_Delete(ser);
+    if (!text) {
+        return OIH_STORE_ERR_IO;
+    }
+    rc = app_config_set_str(OIH_ESPCAM_NVS_KEY, text);
+    free(text);
+    return rc;
+}
+
 static void ensure_init_locked(void)
 {
     char raw[512];
@@ -664,8 +705,48 @@ bool svc_espcam_supported(void)
     return true;
 }
 
+bool svc_espcam_active_resources(int *port_out, uint64_t *pins_out)
+{
+    bool active = false;
+    int port = 0;
+    uint64_t pins = 0;
+
+    if (!s_mx) {
+        if (port_out) *port_out = 0;
+        if (pins_out) *pins_out = 0;
+        return false;
+    }
+    oih_mutex_lock(s_mx);
+    ensure_init_locked();
+    if (s_running || s_cfg.enabled) {
+        active = true;
+        port = s_cfg.port;
+        pins = espcam_cfg_pin_mask(&s_cfg);
+    }
+    oih_mutex_unlock(s_mx);
+    if (port_out) *port_out = port;
+    if (pins_out) *pins_out = pins;
+    return active;
+}
+
+void svc_espcam_mark_verified(void)
+{
+    if (!s_mx) {
+        return;
+    }
+    oih_mutex_lock(s_mx);
+    if (s_inited && s_cfg.enabled && s_running && !s_cfg.verified) {
+        s_cfg.verified = true;
+        (void)save_cfg_locked(&s_cfg);
+    }
+    oih_mutex_unlock(s_mx);
+}
+
 void svc_espcam_init(void)
 {
+    int peer_port = 0;
+    uint64_t peer_pins = 0;
+
     if (!s_mx) {
         s_mx = oih_mutex_new();
     }
@@ -675,10 +756,40 @@ void svc_espcam_init(void)
     if (!s_mx || !s_cam_mx) {
         return;
     }
+    (void)svc_nas_active_resources(&peer_port, &peer_pins);
+
     oih_mutex_lock(s_mx);
     ensure_init_locked();
+    if (svc_guard_esp_is_tripped(SVC_GUARD_ESPCAM, "ESPCAM", s_error, sizeof(s_error))) {
+        if (s_cfg.enabled || s_cfg.verified) {
+            s_cfg.enabled = false;
+            s_cfg.verified = false;
+            (void)save_cfg_locked(&s_cfg);
+        }
+        ESP_LOGE(TAG, "%s", s_error);
+        oih_mutex_unlock(s_mx);
+        return;
+    }
     if (s_cfg.enabled) {
-        (void)start_locked();
+        svc_gpio_caps_t caps;
+        char val_err[128];
+        svc_guard_esp_build_gpio_caps(0, &caps);
+        if (espcam_cfg_validate_ex(&s_cfg, &caps, app_config_http_port(),
+                                   peer_port, peer_pins, "迷你 NAS",
+                                   val_err, sizeof(val_err)) != 0) {
+            snprintf(s_error, sizeof(s_error), "已拦截不安全的 ESPCAM 配置并自动关闭：%s", val_err);
+            ESP_LOGE(TAG, "%s", s_error);
+            s_cfg.enabled = false;
+            s_cfg.verified = false;
+            (void)save_cfg_locked(&s_cfg);
+            oih_mutex_unlock(s_mx);
+            return;
+        }
+        svc_guard_esp_begin(SVC_GUARD_ESPCAM, !s_cfg.verified);
+        {
+            int rc = start_locked();
+            svc_guard_esp_end(SVC_GUARD_ESPCAM, rc == 0, s_cfg.verified);
+        }
     }
     oih_mutex_unlock(s_mx);
 }
@@ -721,13 +832,14 @@ cJSON *svc_espcam_status_cjson(bool include_presets)
     cJSON_AddBoolToObject(o, "supported", true);
     cJSON_AddBoolToObject(o, "enabled", s_cfg.enabled);
     cJSON_AddBoolToObject(o, "running", s_running);
+    cJSON_AddBoolToObject(o, "tripped", svc_guard_esp_is_tripped(SVC_GUARD_ESPCAM, "ESPCAM", NULL, 0));
     cJSON_AddNumberToObject(o, "port", s_cfg.port);
     cJSON_AddStringToObject(o, "name", s_cfg.name);
     cJSON_AddStringToObject(o, "sensor", s_sensor_name);
     cJSON_AddStringToObject(o, "error", s_error);
     cJSON_AddItemToObject(o, "config", cfg_j);
     if (include_presets) {
-        cJSON *presets = espcam_presets_to_cjson();
+        cJSON *presets = espcam_presets_to_cjson_for_target(CONFIG_IDF_TARGET);
         if (presets) {
             cJSON_AddItemToObject(o, "presets", presets);
         }
@@ -738,9 +850,11 @@ cJSON *svc_espcam_status_cjson(bool include_presets)
 
 int svc_espcam_configure_json(const char *json, char *err, size_t err_cap)
 {
-    espcam_cfg_t next;
-    cJSON *ser;
-    char *text;
+    espcam_cfg_t prev, next;
+    svc_gpio_caps_t caps;
+    int peer_port = 0;
+    uint64_t peer_pins = 0;
+    uint64_t self_owned;
     int rc;
 
     if (!s_mx) {
@@ -750,35 +864,73 @@ int svc_espcam_configure_json(const char *json, char *err, size_t err_cap)
         set_str(err, err_cap, "服务尚未初始化");
         return -1;
     }
+    (void)svc_nas_active_resources(&peer_port, &peer_pins);
+
     oih_mutex_lock(s_mx);
     ensure_init_locked();
+    prev = s_cfg;
     next = s_cfg;
-    if (espcam_cfg_apply_json(&next, json, err, err_cap) != 0 ||
-        espcam_cfg_validate(&next, app_config_http_port(), err, err_cap) != 0) {
+    if (espcam_cfg_apply_json(&next, json, err, err_cap) != 0) {
         oih_mutex_unlock(s_mx);
         return -1;
     }
-    ser = espcam_cfg_to_cjson(&next);
-    text = ser ? cJSON_PrintUnformatted(ser) : NULL;
-    cJSON_Delete(ser);
-    if (!text) {
+    self_owned = s_running ? espcam_cfg_pin_mask(&s_cfg) : 0;
+    svc_guard_esp_build_gpio_caps(self_owned, &caps);
+    if (espcam_cfg_validate_ex(&next, &caps, app_config_http_port(),
+                               next.enabled ? peer_port : 0,
+                               next.enabled ? peer_pins : 0, "迷你 NAS",
+                               err, err_cap) != 0) {
         oih_mutex_unlock(s_mx);
-        set_str(err, err_cap, "内存不足");
         return -1;
     }
-    rc = app_config_set_str(OIH_ESPCAM_NVS_KEY, text);
-    free(text);
-    if (rc != OIH_STORE_OK) {
+
+    svc_guard_esp_clear_tripped(SVC_GUARD_ESPCAM);
+    if (!next.enabled) {
+        stop_locked();
+        svc_guard_esp_stop(SVC_GUARD_ESPCAM);
+        next.verified = false;
+        rc = save_cfg_locked(&next);
+        if (rc != OIH_STORE_OK) {
+            oih_mutex_unlock(s_mx);
+            set_str(err, err_cap, "保存配置到 NVS 失败");
+            return -1;
+        }
+        s_cfg = next;
+        s_error[0] = '\0';
+        oih_mutex_unlock(s_mx);
+        if (err && err_cap > 0) {
+            err[0] = '\0';
+        }
+        return 0;
+    }
+
+    /* 先以保护态尝试启动硬件，确认不会崩溃或启动失败后再把 enabled=true 写入 NVS */
+    next.verified = false;
+    s_cfg = next;
+    s_error[0] = '\0';
+    svc_guard_esp_begin(SVC_GUARD_ESPCAM, true);
+    rc = start_locked();
+    svc_guard_esp_end(SVC_GUARD_ESPCAM, rc == 0, false);
+
+    if (rc != 0) {
+        /* 硬件初始化或端口绑定失败：保留用户填写的引脚与参数，但自动回退为关闭状态防止下次开机反复尝试 */
+        s_cfg.enabled = false;
+        s_cfg.verified = false;
+        (void)save_cfg_locked(&s_cfg);
+        oih_mutex_unlock(s_mx);
+        if (err && err_cap > 0) {
+            err[0] = '\0';
+        }
+        return 0;
+    }
+
+    if (save_cfg_locked(&s_cfg) != OIH_STORE_OK) {
+        stop_locked();
+        svc_guard_esp_stop(SVC_GUARD_ESPCAM);
+        s_cfg = prev;
         oih_mutex_unlock(s_mx);
         set_str(err, err_cap, "保存配置到 NVS 失败");
         return -1;
-    }
-    s_cfg = next;
-    s_error[0] = '\0';
-    if (s_cfg.enabled) {
-        (void)start_locked();
-    } else {
-        stop_locked();
     }
     oih_mutex_unlock(s_mx);
     if (err && err_cap > 0) {
@@ -802,6 +954,17 @@ void svc_espcam_refresh_mdns(void)
 {
 }
 
+bool svc_espcam_active_resources(int *port_out, uint64_t *pins_out)
+{
+    if (port_out) *port_out = 0;
+    if (pins_out) *pins_out = 0;
+    return false;
+}
+
+void svc_espcam_mark_verified(void)
+{
+}
+
 cJSON *svc_espcam_status_cjson(bool include_presets)
 {
     espcam_cfg_t def;
@@ -821,13 +984,14 @@ cJSON *svc_espcam_status_cjson(bool include_presets)
     cJSON_AddBoolToObject(o, "supported", false);
     cJSON_AddBoolToObject(o, "enabled", false);
     cJSON_AddBoolToObject(o, "running", false);
+    cJSON_AddBoolToObject(o, "tripped", false);
     cJSON_AddNumberToObject(o, "port", def.port);
     cJSON_AddStringToObject(o, "name", def.name);
     cJSON_AddStringToObject(o, "sensor", "");
     cJSON_AddStringToObject(o, "error", "当前芯片不支持内置 ESPCAM 服务");
     cJSON_AddItemToObject(o, "config", cfg_j);
     if (include_presets) {
-        cJSON *presets = espcam_presets_to_cjson();
+        cJSON *presets = espcam_presets_to_cjson_for_target(CONFIG_IDF_TARGET);
         if (presets) {
             cJSON_AddItemToObject(o, "presets", presets);
         }

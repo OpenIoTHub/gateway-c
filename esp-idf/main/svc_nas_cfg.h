@@ -7,8 +7,10 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "cJSON.h"
+#include "svc_guard.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -39,6 +41,7 @@ typedef struct {
 
 typedef struct {
     bool enabled;
+    bool verified; /* 已连续稳定运行过稳定期 */
     bool read_only;
     int port;
     char name[48];
@@ -68,9 +71,16 @@ const nas_preset_t *nas_presets(size_t *count_out);
 /* 校验 backend 是否合法。 */
 bool nas_backend_valid(const char *backend);
 
-/* 校验端口、频率、后端与引脚合法性。0 合法，-1 非法并在 err 中写原因。
- * web_port / other_port > 0 时检查端口不冲突。 */
+/* 返回当前存储模式实际占用的 GPIO 位图（USB OTG 模式包含芯片 D-/D+ 引脚与可选 VBUS）。 */
+uint64_t nas_cfg_pin_mask(const nas_cfg_t *cfg, const char *target);
+
+/* 校验端口、频率、后端与引脚合法性（通用版）。0 合法，-1 非法并在 err 中写原因。 */
 int nas_cfg_validate(const nas_cfg_t *cfg, int web_port, bool allow_sdmmc, bool allow_usb, char *err, size_t err_cap);
+
+/* 完整校验：包含芯片 GPIO 能力/保留引脚（Flash/PSRAM）、端口与跨服务引脚冲突检查。 */
+int nas_cfg_validate_ex(const nas_cfg_t *cfg, const svc_gpio_caps_t *caps, const char *target,
+                        int web_port, int peer_port, uint64_t peer_pins, const char *peer_name,
+                        bool allow_sdmmc, bool allow_usb, char *err, size_t err_cap);
 
 /* 从 JSON 覆盖配置字段。0 成功，-1 失败。 */
 int nas_cfg_apply_json(nas_cfg_t *cfg, const char *json, char *err, size_t err_cap);
@@ -78,8 +88,9 @@ int nas_cfg_apply_json(nas_cfg_t *cfg, const char *json, char *err, size_t err_c
 /* 序列化配置为 cJSON 对象（调用者 cJSON_Delete）。 */
 cJSON *nas_cfg_to_cjson(const nas_cfg_t *cfg);
 
-/* 序列化预设列表为 cJSON 数组（按芯片能力可过滤或全部列出）。 */
+/* 序列化预设列表为 cJSON 数组；target 非空时仅返回适用于当前芯片的预设。 */
 cJSON *nas_presets_to_cjson(bool allow_sdmmc, bool allow_usb);
+cJSON *nas_presets_to_cjson_for_target(const char *target, bool allow_sdmmc, bool allow_usb);
 
 /* 安全拼接挂载点与相对路径，防止 ".." 路径穿越、反斜杠与控制字符。
  * 规范化后的绝对路径写入 out（如 "/nas" 或 "/nas/photos/a.jpg"），规范化相对路径写入 norm_rel（可为 NULL，如 "/" 或 "/photos/a.jpg"）。

@@ -131,6 +131,7 @@ void espcam_cfg_default(espcam_cfg_t *cfg, const char *target)
     }
     memset(cfg, 0, sizeof(*cfg));
     cfg->enabled = false;
+    cfg->verified = false;
     cfg->port = OIH_ESPCAM_DEFAULT_PORT;
     cfg->xclk_hz = OIH_ESPCAM_DEFAULT_XCLK_HZ;
     if (target && target[0]) {
@@ -146,17 +147,34 @@ void espcam_cfg_default(espcam_cfg_t *cfg, const char *target)
     espcam_cfg_apply_preset(cfg, def_preset);
 }
 
-static bool pin_ok(int pin, bool allow_none)
+static uint64_t pin_bit(int pin)
 {
-    if (allow_none && pin == -1) {
-        return true;
+    if (pin < 0 || pin >= 64) {
+        return 0;
     }
-    return pin >= 0 && pin <= OIH_ESPCAM_MAX_GPIO;
+    return 1ULL << (unsigned)pin;
 }
 
-int espcam_cfg_validate(const espcam_cfg_t *cfg, int web_port, char *err, size_t err_cap)
+uint64_t espcam_cfg_pin_mask(const espcam_cfg_t *cfg)
 {
     const espcam_pins_t *p;
+    if (!cfg) {
+        return 0;
+    }
+    p = &cfg->pins;
+    return pin_bit(p->pwdn) | pin_bit(p->reset) | pin_bit(p->xclk) | pin_bit(p->siod) | pin_bit(p->sioc) |
+           pin_bit(p->d7) | pin_bit(p->d6) | pin_bit(p->d5) | pin_bit(p->d4) |
+           pin_bit(p->d3) | pin_bit(p->d2) | pin_bit(p->d1) | pin_bit(p->d0) |
+           pin_bit(p->vsync) | pin_bit(p->href) | pin_bit(p->pclk) | pin_bit(p->led);
+}
+
+int espcam_cfg_validate_ex(const espcam_cfg_t *cfg, const svc_gpio_caps_t *caps, int web_port,
+                           int peer_port, uint64_t peer_pins, const char *peer_name,
+                           char *err, size_t err_cap)
+{
+    const espcam_pins_t *p;
+    svc_gpio_caps_t fallback_caps;
+    svc_pin_spec_t specs[17];
 
     if (!cfg) {
         copy_str(err, err_cap, "配置为空");
@@ -170,23 +188,48 @@ int espcam_cfg_validate(const espcam_cfg_t *cfg, int web_port, char *err, size_t
         copy_str(err, err_cap, "端口不能与网关管理网页端口相同");
         return -1;
     }
+    if (peer_port > 0 && cfg->port == peer_port) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "端口不能与已开启的 %s 服务端口（%d）相同",
+                     (peer_name && peer_name[0]) ? peer_name : "其他", peer_port);
+        }
+        return -1;
+    }
     if (cfg->xclk_hz < 5000000 || cfg->xclk_hz > 24000000) {
         copy_str(err, err_cap, "XCLK 频率必须在 5~24 MHz 之间");
         return -1;
     }
+
+    if (!caps) {
+        svc_gpio_caps_for_target(NULL, false, false, 0, &fallback_caps);
+        caps = &fallback_caps;
+    }
+
     p = &cfg->pins;
-    if (!pin_ok(p->pwdn, true) || !pin_ok(p->reset, true) || !pin_ok(p->led, true) ||
-        !pin_ok(p->xclk, false) || !pin_ok(p->siod, false) || !pin_ok(p->sioc, false) ||
-        !pin_ok(p->d7, false) || !pin_ok(p->d6, false) || !pin_ok(p->d5, false) || !pin_ok(p->d4, false) ||
-        !pin_ok(p->d3, false) || !pin_ok(p->d2, false) || !pin_ok(p->d1, false) || !pin_ok(p->d0, false) ||
-        !pin_ok(p->vsync, false) || !pin_ok(p->href, false) || !pin_ok(p->pclk, false)) {
-        copy_str(err, err_cap, "GPIO 引脚编号不合法（有效范围 0~48，可选引脚可填 -1）");
-        return -1;
-    }
-    if (err && err_cap > 0) {
-        err[0] = '\0';
-    }
-    return 0;
+    specs[0]  = (svc_pin_spec_t){ "PWDN",  p->pwdn,  true,  true  };
+    specs[1]  = (svc_pin_spec_t){ "RESET", p->reset, true,  true  };
+    specs[2]  = (svc_pin_spec_t){ "XCLK",  p->xclk,  false, true  };
+    specs[3]  = (svc_pin_spec_t){ "SIOD",  p->siod,  false, true  };
+    specs[4]  = (svc_pin_spec_t){ "SIOC",  p->sioc,  false, true  };
+    specs[5]  = (svc_pin_spec_t){ "D7",    p->d7,    false, false };
+    specs[6]  = (svc_pin_spec_t){ "D6",    p->d6,    false, false };
+    specs[7]  = (svc_pin_spec_t){ "D5",    p->d5,    false, false };
+    specs[8]  = (svc_pin_spec_t){ "D4",    p->d4,    false, false };
+    specs[9]  = (svc_pin_spec_t){ "D3",    p->d3,    false, false };
+    specs[10] = (svc_pin_spec_t){ "D2",    p->d2,    false, false };
+    specs[11] = (svc_pin_spec_t){ "D1",    p->d1,    false, false };
+    specs[12] = (svc_pin_spec_t){ "D0",    p->d0,    false, false };
+    specs[13] = (svc_pin_spec_t){ "VSYNC", p->vsync, false, false };
+    specs[14] = (svc_pin_spec_t){ "HREF",  p->href,  false, false };
+    specs[15] = (svc_pin_spec_t){ "PCLK",  p->pclk,  false, false };
+    specs[16] = (svc_pin_spec_t){ "LED",   p->led,   true,  true  };
+
+    return svc_gpio_validate_pins(caps, specs, 17, peer_pins, peer_name, err, err_cap);
+}
+
+int espcam_cfg_validate(const espcam_cfg_t *cfg, int web_port, char *err, size_t err_cap)
+{
+    return espcam_cfg_validate_ex(cfg, NULL, web_port, 0, 0, NULL, err, err_cap);
 }
 
 static void read_int(const cJSON *obj, const char *key, int *out)
@@ -240,6 +283,10 @@ int espcam_cfg_apply_json(espcam_cfg_t *cfg, const char *json, char *err, size_t
     it = cJSON_GetObjectItemCaseSensitive(root, "enabled");
     if (cJSON_IsBool(it)) {
         cfg->enabled = cJSON_IsTrue(it);
+    }
+    it = cJSON_GetObjectItemCaseSensitive(root, "verified");
+    if (cJSON_IsBool(it)) {
+        cfg->verified = cJSON_IsTrue(it);
     }
     read_int(root, "port", &cfg->port);
     read_int(root, "xclk_hz", &cfg->xclk_hz);
@@ -296,6 +343,7 @@ cJSON *espcam_cfg_to_cjson(const espcam_cfg_t *cfg)
         return NULL;
     }
     cJSON_AddBoolToObject(o, "enabled", cfg->enabled);
+    cJSON_AddBoolToObject(o, "verified", cfg->verified);
     cJSON_AddNumberToObject(o, "port", cfg->port);
     cJSON_AddStringToObject(o, "name", cfg->name);
     cJSON_AddStringToObject(o, "preset", cfg->preset);
@@ -304,7 +352,7 @@ cJSON *espcam_cfg_to_cjson(const espcam_cfg_t *cfg)
     return o;
 }
 
-cJSON *espcam_presets_to_cjson(void)
+cJSON *espcam_presets_to_cjson_for_target(const char *target)
 {
     cJSON *arr = cJSON_CreateArray();
     size_t i, n = sizeof(k_presets) / sizeof(k_presets[0]);
@@ -312,8 +360,13 @@ cJSON *espcam_presets_to_cjson(void)
         return NULL;
     }
     for (i = 0; i < n; i++) {
-        cJSON *o = cJSON_CreateObject();
-        cJSON *pins = pins_to_cjson(&k_presets[i].pins);
+        cJSON *o, *pins;
+        if (target && target[0] && k_presets[i].target && k_presets[i].target[0] &&
+            strcmp(k_presets[i].target, target) != 0) {
+            continue;
+        }
+        o = cJSON_CreateObject();
+        pins = pins_to_cjson(&k_presets[i].pins);
         if (!o || !pins) {
             cJSON_Delete(o);
             cJSON_Delete(pins);
@@ -327,4 +380,9 @@ cJSON *espcam_presets_to_cjson(void)
         cJSON_AddItemToArray(arr, o);
     }
     return arr;
+}
+
+cJSON *espcam_presets_to_cjson(void)
+{
+    return espcam_presets_to_cjson_for_target(NULL);
 }

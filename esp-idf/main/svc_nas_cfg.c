@@ -48,8 +48,15 @@ static const nas_preset_t k_presets[] = {
         .pins = { .mosi = 6, .miso = 5, .sclk = 4, .cs = 7, .clk = -1, .cmd = -1, .d0 = -1, .d1 = -1, .d2 = -1, .d3 = -1, .vbus = -1 },
     },
     {
+        .id = "esp32c5_spi",
+        .label = "ESP32-C5 TF Card (SPI)",
+        .target = "esp32c5",
+        .backend = "sd_spi",
+        .pins = { .mosi = 2, .miso = 3, .sclk = 4, .cs = 5, .clk = -1, .cmd = -1, .d0 = -1, .d1 = -1, .d2 = -1, .d3 = -1, .vbus = -1 },
+    },
+    {
         .id = "esp32c6_spi",
-        .label = "ESP32-C6 / C5 TF Card (SPI)",
+        .label = "ESP32-C6 TF Card (SPI)",
         .target = "esp32c6",
         .backend = "sd_spi",
         .pins = { .mosi = 19, .miso = 20, .sclk = 21, .cs = 18, .clk = -1, .cmd = -1, .d0 = -1, .d1 = -1, .d2 = -1, .d3 = -1, .vbus = -1 },
@@ -57,7 +64,7 @@ static const nas_preset_t k_presets[] = {
     {
         .id = "usb_host",
         .label = "USB OTG Flash Drive (USB Host MSC)",
-        .target = "esp32s3",
+        .target = "",
         .backend = "usb_msc",
         .pins = { .mosi = -1, .miso = -1, .sclk = -1, .cs = -1, .clk = -1, .cmd = -1, .d0 = -1, .d1 = -1, .d2 = -1, .d3 = -1, .vbus = -1 },
     },
@@ -128,6 +135,7 @@ void nas_cfg_default(nas_cfg_t *cfg, const char *target)
     }
     memset(cfg, 0, sizeof(*cfg));
     cfg->enabled = false;
+    cfg->verified = false;
     cfg->read_only = false;
     cfg->port = OIH_NAS_DEFAULT_PORT;
     cfg->max_freq_khz = OIH_NAS_DEFAULT_FREQ_KHZ;
@@ -140,27 +148,57 @@ void nas_cfg_default(nas_cfg_t *cfg, const char *target)
         def_preset = "ai_thinker_sd1";
     } else if (target && strcmp(target, "esp32s3") == 0) {
         def_preset = "esp32s3_sd1";
-    } else if (target && strcmp(target, "esp32s2") == 0) {
+    } else if (target && (strcmp(target, "esp32s2") == 0 || strcmp(target, "esp32p4") == 0)) {
         def_preset = "usb_host";
-    } else if (target && strcmp(target, "esp32c3") == 0) {
+    } else if (target && (strcmp(target, "esp32c3") == 0 || strcmp(target, "esp32c2") == 0)) {
         def_preset = "esp32c3_spi";
-    } else if (target && (strcmp(target, "esp32c6") == 0 || strcmp(target, "esp32c5") == 0)) {
+    } else if (target && strcmp(target, "esp32c5") == 0) {
+        def_preset = "esp32c5_spi";
+    } else if (target && strcmp(target, "esp32c6") == 0) {
         def_preset = "esp32c6_spi";
+    } else if (target && strcmp(target, "esp32c61") == 0) {
+        def_preset = "esp32c5_spi";
     }
     nas_cfg_apply_preset(cfg, def_preset);
 }
 
-static bool pin_ok(int pin, bool allow_none)
+static uint64_t pin_bit(int pin)
 {
-    if (allow_none && pin == -1) {
-        return true;
+    if (pin < 0 || pin >= 64) {
+        return 0;
     }
-    return pin >= 0 && pin <= OIH_NAS_MAX_GPIO;
+    return 1ULL << (unsigned)pin;
 }
 
-int nas_cfg_validate(const nas_cfg_t *cfg, int web_port, bool allow_sdmmc, bool allow_usb, char *err, size_t err_cap)
+uint64_t nas_cfg_pin_mask(const nas_cfg_t *cfg, const char *target)
 {
     const nas_pins_t *p;
+    if (!cfg) {
+        return 0;
+    }
+    p = &cfg->pins;
+    if (strcmp(cfg->backend, "sd_spi") == 0) {
+        return pin_bit(p->mosi) | pin_bit(p->miso) | pin_bit(p->sclk) | pin_bit(p->cs);
+    }
+    if (strcmp(cfg->backend, "sd_mmc_1bit") == 0) {
+        return pin_bit(p->clk) | pin_bit(p->cmd) | pin_bit(p->d0);
+    }
+    if (strcmp(cfg->backend, "sd_mmc_4bit") == 0) {
+        return pin_bit(p->clk) | pin_bit(p->cmd) | pin_bit(p->d0) |
+               pin_bit(p->d1) | pin_bit(p->d2) | pin_bit(p->d3);
+    }
+    if (strcmp(cfg->backend, "usb_msc") == 0) {
+        return svc_gpio_usb_otg_mask(target) | pin_bit(p->vbus);
+    }
+    return 0;
+}
+
+int nas_cfg_validate_ex(const nas_cfg_t *cfg, const svc_gpio_caps_t *caps, const char *target,
+                        int web_port, int peer_port, uint64_t peer_pins, const char *peer_name,
+                        bool allow_sdmmc, bool allow_usb, char *err, size_t err_cap)
+{
+    const nas_pins_t *p;
+    svc_gpio_caps_t fallback_caps;
 
     if (!cfg) {
         copy_str(err, err_cap, "配置为空");
@@ -172,6 +210,13 @@ int nas_cfg_validate(const nas_cfg_t *cfg, int web_port, bool allow_sdmmc, bool 
     }
     if (web_port > 0 && cfg->port == web_port) {
         copy_str(err, err_cap, "端口不能与网关管理网页端口相同");
+        return -1;
+    }
+    if (peer_port > 0 && cfg->port == peer_port) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "端口不能与已开启的 %s 服务端口（%d）相同",
+                     (peer_name && peer_name[0]) ? peer_name : "其他", peer_port);
+        }
         return -1;
     }
     if (!nas_backend_valid(cfg->backend)) {
@@ -190,33 +235,70 @@ int nas_cfg_validate(const nas_cfg_t *cfg, int web_port, bool allow_sdmmc, bool 
         copy_str(err, err_cap, "总线频率必须在 400~40000 kHz 之间");
         return -1;
     }
+
+    if (!caps) {
+        svc_gpio_caps_for_target(target, false, false, 0, &fallback_caps);
+        caps = &fallback_caps;
+    }
+
     p = &cfg->pins;
     if (strcmp(cfg->backend, "sd_spi") == 0) {
-        if (!pin_ok(p->mosi, false) || !pin_ok(p->miso, false) || !pin_ok(p->sclk, false) || !pin_ok(p->cs, false)) {
-            copy_str(err, err_cap, "SPI 引脚（MOSI / MISO / SCLK / CS）必须在 0~48 之间");
+        svc_pin_spec_t specs[4] = {
+            { "MOSI", p->mosi, false, true  },
+            { "MISO", p->miso, false, false },
+            { "SCLK", p->sclk, false, true  },
+            { "CS",   p->cs,   false, true  },
+        };
+        return svc_gpio_validate_pins(caps, specs, 4, peer_pins, peer_name, err, err_cap);
+    }
+    if (strcmp(cfg->backend, "sd_mmc_1bit") == 0) {
+        svc_pin_spec_t specs[3] = {
+            { "CLK", p->clk, false, true },
+            { "CMD", p->cmd, false, true },
+            { "D0",  p->d0,  false, true },
+        };
+        return svc_gpio_validate_pins(caps, specs, 3, peer_pins, peer_name, err, err_cap);
+    }
+    if (strcmp(cfg->backend, "sd_mmc_4bit") == 0) {
+        svc_pin_spec_t specs[6] = {
+            { "CLK", p->clk, false, true },
+            { "CMD", p->cmd, false, true },
+            { "D0",  p->d0,  false, true },
+            { "D1",  p->d1,  false, true },
+            { "D2",  p->d2,  false, true },
+            { "D3",  p->d3,  false, true },
+        };
+        return svc_gpio_validate_pins(caps, specs, 6, peer_pins, peer_name, err, err_cap);
+    }
+    if (strcmp(cfg->backend, "usb_msc") == 0) {
+        uint64_t usb_mask = svc_gpio_usb_otg_mask(target);
+        svc_pin_spec_t specs[1] = {
+            { "VBUS", p->vbus, true, true },
+        };
+        if (usb_mask != 0 && (peer_pins & usb_mask) != 0) {
+            if (err && err_cap > 0) {
+                snprintf(err, err_cap, "USB OTG 引脚（GPIO19/20）与已开启的 %s 服务冲突",
+                         (peer_name && peer_name[0]) ? peer_name : "其他");
+            }
             return -1;
         }
-    } else if (strcmp(cfg->backend, "sd_mmc_1bit") == 0) {
-        if (!pin_ok(p->clk, false) || !pin_ok(p->cmd, false) || !pin_ok(p->d0, false)) {
-            copy_str(err, err_cap, "SDMMC 1-bit 引脚（CLK / CMD / D0）必须在 0~48 之间");
+        if (p->vbus >= 0 && (usb_mask & pin_bit(p->vbus)) != 0) {
+            if (err && err_cap > 0) {
+                snprintf(err, err_cap, "GPIO%d（VBUS）与 USB OTG 数据线（GPIO19/20）冲突", p->vbus);
+            }
             return -1;
         }
-    } else if (strcmp(cfg->backend, "sd_mmc_4bit") == 0) {
-        if (!pin_ok(p->clk, false) || !pin_ok(p->cmd, false) || !pin_ok(p->d0, false) ||
-            !pin_ok(p->d1, false) || !pin_ok(p->d2, false) || !pin_ok(p->d3, false)) {
-            copy_str(err, err_cap, "SDMMC 4-bit 引脚（CLK / CMD / D0~D3）必须在 0~48 之间");
-            return -1;
-        }
-    } else if (strcmp(cfg->backend, "usb_msc") == 0) {
-        if (!pin_ok(p->vbus, true)) {
-            copy_str(err, err_cap, "USB VBUS 引脚必须在 0~48 之间或填 -1");
-            return -1;
-        }
+        return svc_gpio_validate_pins(caps, specs, 1, peer_pins, peer_name, err, err_cap);
     }
     if (err && err_cap > 0) {
         err[0] = '\0';
     }
     return 0;
+}
+
+int nas_cfg_validate(const nas_cfg_t *cfg, int web_port, bool allow_sdmmc, bool allow_usb, char *err, size_t err_cap)
+{
+    return nas_cfg_validate_ex(cfg, NULL, NULL, web_port, 0, 0, NULL, allow_sdmmc, allow_usb, err, err_cap);
 }
 
 static void read_int(const cJSON *obj, const char *key, int *out)
@@ -264,6 +346,10 @@ int nas_cfg_apply_json(nas_cfg_t *cfg, const char *json, char *err, size_t err_c
     it = cJSON_GetObjectItemCaseSensitive(root, "enabled");
     if (cJSON_IsBool(it)) {
         cfg->enabled = cJSON_IsTrue(it);
+    }
+    it = cJSON_GetObjectItemCaseSensitive(root, "verified");
+    if (cJSON_IsBool(it)) {
+        cfg->verified = cJSON_IsTrue(it);
     }
     it = cJSON_GetObjectItemCaseSensitive(root, "read_only");
     if (cJSON_IsBool(it)) {
@@ -327,6 +413,7 @@ cJSON *nas_cfg_to_cjson(const nas_cfg_t *cfg)
         return NULL;
     }
     cJSON_AddBoolToObject(o, "enabled", cfg->enabled);
+    cJSON_AddBoolToObject(o, "verified", cfg->verified);
     cJSON_AddBoolToObject(o, "read_only", cfg->read_only);
     cJSON_AddNumberToObject(o, "port", cfg->port);
     cJSON_AddStringToObject(o, "name", cfg->name);
@@ -337,7 +424,7 @@ cJSON *nas_cfg_to_cjson(const nas_cfg_t *cfg)
     return o;
 }
 
-cJSON *nas_presets_to_cjson(bool allow_sdmmc, bool allow_usb)
+cJSON *nas_presets_to_cjson_for_target(const char *target, bool allow_sdmmc, bool allow_usb)
 {
     cJSON *arr = cJSON_CreateArray();
     size_t i, n = sizeof(k_presets) / sizeof(k_presets[0]);
@@ -351,6 +438,10 @@ cJSON *nas_presets_to_cjson(bool allow_sdmmc, bool allow_usb)
             continue;
         }
         if (strcmp(k_presets[i].backend, "usb_msc") == 0 && !allow_usb) {
+            continue;
+        }
+        if (target && target[0] && k_presets[i].target && k_presets[i].target[0] &&
+            strcmp(k_presets[i].target, target) != 0) {
             continue;
         }
         o = cJSON_CreateObject();
@@ -369,6 +460,11 @@ cJSON *nas_presets_to_cjson(bool allow_sdmmc, bool allow_usb)
         cJSON_AddItemToArray(arr, o);
     }
     return arr;
+}
+
+cJSON *nas_presets_to_cjson(bool allow_sdmmc, bool allow_usb)
+{
+    return nas_presets_to_cjson_for_target(NULL, allow_sdmmc, allow_usb);
 }
 
 int nas_resolve_path(const char *mount_point, const char *rel_path, char *out, size_t out_cap,

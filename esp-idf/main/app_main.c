@@ -44,6 +44,7 @@
 #include "prov_boot.h"
 #include "provisioning.h"
 #include "svc_espcam.h"
+#include "svc_guard_esp.h"
 #include "svc_nas.h"
 #include "web_ui.h"
 
@@ -217,6 +218,7 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(5000));
         esp_restart();
     }
+    svc_guard_esp_boot_init();
     ESP_LOGI(TAG, "网关 UUID：%s", app_config_uuid());
     factory_reset_button_start();
 
@@ -229,13 +231,14 @@ void app_main(void)
         esp_restart();
     }
     web_ui_start(app_config_http_port());
-    svc_espcam_init();
-    svc_nas_init();
     mdns_gen = app_gateway_generation();
     mdns_svc_refresh();
 
-    /* 走到这里说明新固件能联网、能起服务：确认本次 OTA 有效（否则下次重启会回滚到旧固件） */
+    /* 先确认核心网关、管理网页与本次 OTA 有效，再启动可选的内置硬件服务（ESPCAM / 迷你 NAS），
+     * 避免外设配置错误或硬件异常阻断核心系统运行或误触发 OTA 回滚。 */
     esp_ota_mark_app_valid_cancel_rollback();
+    svc_espcam_init();
+    svc_nas_init();
     log_stats();
     last_stats_ms = oih_pal_now_ms();
 
@@ -245,6 +248,7 @@ void app_main(void)
         uint64_t now;
         net_wait_event(2000);
         net_maintain();
+        svc_guard_esp_maintain();
         gen = app_gateway_generation();
         if (gen != mdns_gen) {
             mdns_gen = gen;

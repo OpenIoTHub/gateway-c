@@ -11,6 +11,7 @@
 
 #include "sdkconfig.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "app_config.h"
@@ -18,15 +19,17 @@
 #include "net.h"
 #include "oih/oih_config.h"
 #include "oih/oih_pal.h"
+#include "svc_espcam.h"
+#include "svc_guard_esp.h"
 #include "svc_nas_cfg.h"
-
-static const char *TAG = "nas";
 
 #define NAS_INSTANCE    "gateway-c-nas"
 #define NAS_SERVICE     "_iotdevice._tcp"
 #define NAS_MOUNT_POINT "/nas"
 
 #if CONFIG_OIH_APP_NAS
+
+static const char *TAG = "nas";
 
 #include "driver/gpio.h"
 #include "driver/sdspi_host.h"
@@ -74,7 +77,7 @@ static bool s_mounted;
 static bool s_waiting_usb;
 static httpd_handle_t s_httpd;
 static char s_label[48];
-static char s_error[160];
+static char s_error[192];
 
 /* SD 卡挂载状态 */
 static sdmmc_card_t *s_card;
@@ -362,19 +365,26 @@ static void stop_usb_msc_locked(void)
     if (!s_usb_active) {
         return;
     }
-    s_usb_stopping = true;
+    /* 1. 先停应用事件任务，阻止并发的设备挂载/卸载 */
     if (s_usb_q) {
         usb_ev_t stop_ev = { .type = 3 };
         xQueueSend(s_usb_q, &stop_ev, pdMS_TO_TICKS(100));
     }
-    for (int i = 0; i < 40 && (s_usb_app_task || s_usb_daemon_task); i++) {
+    for (int i = 0; i < 40 && s_usb_app_task; i++) {
         vTaskDelay(pdMS_TO_TICKS(25));
     }
+    /* 2. 在 USB 守护线程仍在泵送事件时卸载设备并注销 MSC 客户端，否则 usb_host_uninstall 会因未处理 NO_CLIENTS 失败 */
     oih_mutex_lock(s_fs_mx);
     usb_unmount_dev_locked();
     oih_mutex_unlock(s_fs_mx);
-    msc_host_uninstall();
-    usb_host_uninstall();
+    (void)msc_host_uninstall();
+    /* 3. 等待守护线程消费 NO_CLIENTS / ALL_FREE 事件后再停止守护线程并卸载 USB Host */
+    vTaskDelay(pdMS_TO_TICKS(120));
+    s_usb_stopping = true;
+    for (int i = 0; i < 40 && s_usb_daemon_task; i++) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    (void)usb_host_uninstall();
     if (s_usb_q) {
         vQueueDelete(s_usb_q);
         s_usb_q = NULL;
@@ -414,13 +424,21 @@ static int start_usb_msc_locked(void)
             .pull_down_en = GPIO_PULLDOWN_DISABLE,
             .intr_type = GPIO_INTR_DISABLE,
         };
-        gpio_config(&io);
+        err = gpio_config(&io);
+        if (err != ESP_OK) {
+            snprintf(s_error, sizeof(s_error), "USB VBUS 引脚初始化失败：%s", esp_err_to_name(err));
+            return -1;
+        }
         gpio_set_level((gpio_num_t)s_cfg.pins.vbus, 1);
         s_vbus_gpio = s_cfg.pins.vbus;
     }
 
     s_usb_q = xQueueCreate(6, sizeof(usb_ev_t));
     if (!s_usb_q) {
+        if (s_vbus_gpio >= 0) {
+            gpio_set_level((gpio_num_t)s_vbus_gpio, 0);
+            s_vbus_gpio = -1;
+        }
         set_str(s_error, sizeof(s_error), "内存不足，无法启动 USB Host");
         return -1;
     }
@@ -428,6 +446,10 @@ static int start_usb_msc_locked(void)
     if (err != ESP_OK) {
         vQueueDelete(s_usb_q);
         s_usb_q = NULL;
+        if (s_vbus_gpio >= 0) {
+            gpio_set_level((gpio_num_t)s_vbus_gpio, 0);
+            s_vbus_gpio = -1;
+        }
         snprintf(s_error, sizeof(s_error), "USB Host 启动失败：%s", esp_err_to_name(err));
         return -1;
     }
@@ -436,13 +458,21 @@ static int start_usb_msc_locked(void)
         usb_host_uninstall();
         vQueueDelete(s_usb_q);
         s_usb_q = NULL;
+        if (s_vbus_gpio >= 0) {
+            gpio_set_level((gpio_num_t)s_vbus_gpio, 0);
+            s_vbus_gpio = -1;
+        }
         snprintf(s_error, sizeof(s_error), "USB MSC 驱动安装失败：%s", esp_err_to_name(err));
         return -1;
     }
     s_usb_active = true;
     s_waiting_usb = true;
-    xTaskCreate(usb_daemon_task, "nas_usb_d", 3072, NULL, 5, &s_usb_daemon_task);
-    xTaskCreate(usb_app_task, "nas_usb_app", 4096, NULL, 4, &s_usb_app_task);
+    if (xTaskCreate(usb_daemon_task, "nas_usb_d", 3072, NULL, 5, &s_usb_daemon_task) != pdPASS ||
+        xTaskCreate(usb_app_task, "nas_usb_app", 4096, NULL, 4, &s_usb_app_task) != pdPASS) {
+        set_str(s_error, sizeof(s_error), "内存不足，无法创建 USB Host 任务");
+        stop_usb_msc_locked();
+        return -1;
+    }
     ESP_LOGI(TAG, "USB Host MSC 已就绪，等待插入 U 盘");
     return 0;
 }
@@ -1137,8 +1167,27 @@ static int start_locked(void)
     stop_locked();
     s_error[0] = '\0';
 
-    /* 即使暂时没插 TF 卡或 U 盘，只要 HTTP 端口启动成功也照常运行，小程序能提示插卡/重挂。 */
-    (void)mount_storage_locked();
+    /* 启动前内存水位防线，避免低内存板上触发 OOM 崩溃重启 */
+    {
+        size_t free_dram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (free_dram < 24u * 1024u) {
+            snprintf(s_error, sizeof(s_error),
+                     "片内空闲内存不足（仅 %u 字节），已跳过启动迷你 NAS 以防系统重启", (unsigned)free_dram);
+            ESP_LOGW(TAG, "%s", s_error);
+            return -1;
+        }
+    }
+
+    /* TF 卡模式即使暂时没插卡，只要 HTTP 端口启动成功也照常运行，小程序能提示插卡/重挂；
+     * USB Host 模式若驱动本身安装失败则直接返回失败，避免留存损坏状态。 */
+    {
+        int mrc = mount_storage_locked();
+        if (mrc != 0 && strcmp(s_cfg.backend, "usb_msc") == 0) {
+            ESP_LOGE(TAG, "%s", s_error[0] ? s_error : "USB Host 启动失败");
+            stop_locked();
+            return -1;
+        }
+    }
 
     hcfg.server_port = (uint16_t)s_cfg.port;
     hcfg.ctrl_port = (uint16_t)(ESP_HTTPD_DEF_CTRL_PORT + 3);
@@ -1166,6 +1215,21 @@ static int start_locked(void)
     return 0;
 }
 
+static int save_cfg_locked(const nas_cfg_t *cfg)
+{
+    cJSON *ser = nas_cfg_to_cjson(cfg);
+    char *text = ser ? cJSON_PrintUnformatted(ser) : NULL;
+    int rc;
+
+    cJSON_Delete(ser);
+    if (!text) {
+        return OIH_STORE_ERR_IO;
+    }
+    rc = app_config_set_str(OIH_NAS_NVS_KEY, text);
+    free(text);
+    return rc;
+}
+
 static void ensure_init_locked(void)
 {
     char raw[512];
@@ -1185,8 +1249,48 @@ bool svc_nas_supported(void)
     return true;
 }
 
+bool svc_nas_active_resources(int *port_out, uint64_t *pins_out)
+{
+    bool active = false;
+    int port = 0;
+    uint64_t pins = 0;
+
+    if (!s_mx) {
+        if (port_out) *port_out = 0;
+        if (pins_out) *pins_out = 0;
+        return false;
+    }
+    oih_mutex_lock(s_mx);
+    ensure_init_locked();
+    if (s_running || s_cfg.enabled) {
+        active = true;
+        port = s_cfg.port;
+        pins = nas_cfg_pin_mask(&s_cfg, CONFIG_IDF_TARGET);
+    }
+    oih_mutex_unlock(s_mx);
+    if (port_out) *port_out = port;
+    if (pins_out) *pins_out = pins;
+    return active;
+}
+
+void svc_nas_mark_verified(void)
+{
+    if (!s_mx) {
+        return;
+    }
+    oih_mutex_lock(s_mx);
+    if (s_inited && s_cfg.enabled && s_running && !s_cfg.verified) {
+        s_cfg.verified = true;
+        (void)save_cfg_locked(&s_cfg);
+    }
+    oih_mutex_unlock(s_mx);
+}
+
 void svc_nas_init(void)
 {
+    int peer_port = 0;
+    uint64_t peer_pins = 0;
+
     if (!s_mx) {
         s_mx = oih_mutex_new();
     }
@@ -1196,10 +1300,40 @@ void svc_nas_init(void)
     if (!s_mx || !s_fs_mx) {
         return;
     }
+    (void)svc_espcam_active_resources(&peer_port, &peer_pins);
+
     oih_mutex_lock(s_mx);
     ensure_init_locked();
+    if (svc_guard_esp_is_tripped(SVC_GUARD_NAS, "迷你 NAS", s_error, sizeof(s_error))) {
+        if (s_cfg.enabled || s_cfg.verified) {
+            s_cfg.enabled = false;
+            s_cfg.verified = false;
+            (void)save_cfg_locked(&s_cfg);
+        }
+        ESP_LOGE(TAG, "%s", s_error);
+        oih_mutex_unlock(s_mx);
+        return;
+    }
     if (s_cfg.enabled) {
-        (void)start_locked();
+        svc_gpio_caps_t caps;
+        char val_err[128];
+        svc_guard_esp_build_gpio_caps(0, &caps);
+        if (nas_cfg_validate_ex(&s_cfg, &caps, CONFIG_IDF_TARGET, app_config_http_port(),
+                                peer_port, peer_pins, "ESPCAM",
+                                s_allow_sdmmc(), s_allow_usb(), val_err, sizeof(val_err)) != 0) {
+            snprintf(s_error, sizeof(s_error), "已拦截不安全的迷你 NAS 配置并自动关闭：%s", val_err);
+            ESP_LOGE(TAG, "%s", s_error);
+            s_cfg.enabled = false;
+            s_cfg.verified = false;
+            (void)save_cfg_locked(&s_cfg);
+            oih_mutex_unlock(s_mx);
+            return;
+        }
+        svc_guard_esp_begin(SVC_GUARD_NAS, !s_cfg.verified);
+        {
+            int rc = start_locked();
+            svc_guard_esp_end(SVC_GUARD_NAS, rc == 0, s_cfg.verified);
+        }
     }
     oih_mutex_unlock(s_mx);
 }
@@ -1254,6 +1388,7 @@ cJSON *svc_nas_status_cjson(bool include_presets)
     cJSON_AddBoolToObject(o, "supported", true);
     cJSON_AddBoolToObject(o, "enabled", s_cfg.enabled);
     cJSON_AddBoolToObject(o, "running", s_running);
+    cJSON_AddBoolToObject(o, "tripped", svc_guard_esp_is_tripped(SVC_GUARD_NAS, "迷你 NAS", NULL, 0));
     cJSON_AddNumberToObject(o, "port", s_cfg.port);
     cJSON_AddStringToObject(o, "name", s_cfg.name);
     cJSON_AddItemToObject(o, "backends", backends);
@@ -1276,7 +1411,7 @@ cJSON *svc_nas_status_cjson(bool include_presets)
 
     cJSON_AddItemToObject(o, "config", cfg_j);
     if (include_presets) {
-        cJSON *presets = nas_presets_to_cjson(s_allow_sdmmc(), s_allow_usb());
+        cJSON *presets = nas_presets_to_cjson_for_target(CONFIG_IDF_TARGET, s_allow_sdmmc(), s_allow_usb());
         if (presets) {
             cJSON_AddItemToObject(o, "presets", presets);
         }
@@ -1287,9 +1422,11 @@ cJSON *svc_nas_status_cjson(bool include_presets)
 
 int svc_nas_configure_json(const char *json, char *err, size_t err_cap)
 {
-    nas_cfg_t next;
-    cJSON *ser;
-    char *text;
+    nas_cfg_t prev, next;
+    svc_gpio_caps_t caps;
+    int peer_port = 0;
+    uint64_t peer_pins = 0;
+    uint64_t self_owned;
     int rc;
 
     if (!s_mx) {
@@ -1299,35 +1436,72 @@ int svc_nas_configure_json(const char *json, char *err, size_t err_cap)
         set_str(err, err_cap, "服务尚未初始化");
         return -1;
     }
+    (void)svc_espcam_active_resources(&peer_port, &peer_pins);
+
     oih_mutex_lock(s_mx);
     ensure_init_locked();
+    prev = s_cfg;
     next = s_cfg;
-    if (nas_cfg_apply_json(&next, json, err, err_cap) != 0 ||
-        nas_cfg_validate(&next, app_config_http_port(), s_allow_sdmmc(), s_allow_usb(), err, err_cap) != 0) {
+    if (nas_cfg_apply_json(&next, json, err, err_cap) != 0) {
         oih_mutex_unlock(s_mx);
         return -1;
     }
-    ser = nas_cfg_to_cjson(&next);
-    text = ser ? cJSON_PrintUnformatted(ser) : NULL;
-    cJSON_Delete(ser);
-    if (!text) {
+    self_owned = s_running ? nas_cfg_pin_mask(&s_cfg, CONFIG_IDF_TARGET) : 0;
+    svc_guard_esp_build_gpio_caps(self_owned, &caps);
+    if (nas_cfg_validate_ex(&next, &caps, CONFIG_IDF_TARGET, app_config_http_port(),
+                            next.enabled ? peer_port : 0,
+                            next.enabled ? peer_pins : 0, "ESPCAM",
+                            s_allow_sdmmc(), s_allow_usb(), err, err_cap) != 0) {
         oih_mutex_unlock(s_mx);
-        set_str(err, err_cap, "内存不足");
         return -1;
     }
-    rc = app_config_set_str(OIH_NAS_NVS_KEY, text);
-    free(text);
-    if (rc != OIH_STORE_OK) {
+
+    svc_guard_esp_clear_tripped(SVC_GUARD_NAS);
+    if (!next.enabled) {
+        stop_locked();
+        svc_guard_esp_stop(SVC_GUARD_NAS);
+        next.verified = false;
+        rc = save_cfg_locked(&next);
+        if (rc != OIH_STORE_OK) {
+            oih_mutex_unlock(s_mx);
+            set_str(err, err_cap, "保存配置到 NVS 失败");
+            return -1;
+        }
+        s_cfg = next;
+        s_error[0] = '\0';
+        oih_mutex_unlock(s_mx);
+        if (err && err_cap > 0) {
+            err[0] = '\0';
+        }
+        return 0;
+    }
+
+    /* 先以保护态尝试启动服务，确认不会崩溃或启动失败后再把 enabled=true 写入 NVS */
+    next.verified = false;
+    s_cfg = next;
+    s_error[0] = '\0';
+    svc_guard_esp_begin(SVC_GUARD_NAS, true);
+    rc = start_locked();
+    svc_guard_esp_end(SVC_GUARD_NAS, rc == 0, false);
+
+    if (rc != 0) {
+        s_cfg.enabled = false;
+        s_cfg.verified = false;
+        (void)save_cfg_locked(&s_cfg);
+        oih_mutex_unlock(s_mx);
+        if (err && err_cap > 0) {
+            err[0] = '\0';
+        }
+        return 0;
+    }
+
+    if (save_cfg_locked(&s_cfg) != OIH_STORE_OK) {
+        stop_locked();
+        svc_guard_esp_stop(SVC_GUARD_NAS);
+        s_cfg = prev;
         oih_mutex_unlock(s_mx);
         set_str(err, err_cap, "保存配置到 NVS 失败");
         return -1;
-    }
-    s_cfg = next;
-    s_error[0] = '\0';
-    if (s_cfg.enabled) {
-        (void)start_locked();
-    } else {
-        stop_locked();
     }
     oih_mutex_unlock(s_mx);
     if (err && err_cap > 0) {
@@ -1348,6 +1522,17 @@ void svc_nas_init(void)
 }
 
 void svc_nas_refresh_mdns(void)
+{
+}
+
+bool svc_nas_active_resources(int *port_out, uint64_t *pins_out)
+{
+    if (port_out) *port_out = 0;
+    if (pins_out) *pins_out = 0;
+    return false;
+}
+
+void svc_nas_mark_verified(void)
 {
 }
 
@@ -1372,6 +1557,7 @@ cJSON *svc_nas_status_cjson(bool include_presets)
     cJSON_AddBoolToObject(o, "supported", false);
     cJSON_AddBoolToObject(o, "enabled", false);
     cJSON_AddBoolToObject(o, "running", false);
+    cJSON_AddBoolToObject(o, "tripped", false);
     cJSON_AddBoolToObject(o, "mounted", false);
     cJSON_AddBoolToObject(o, "waiting_usb", false);
     cJSON_AddNumberToObject(o, "port", def.port);
@@ -1384,7 +1570,7 @@ cJSON *svc_nas_status_cjson(bool include_presets)
     cJSON_AddItemToObject(o, "backends", backends);
     cJSON_AddItemToObject(o, "config", cfg_j);
     if (include_presets) {
-        cJSON *presets = nas_presets_to_cjson(false, false);
+        cJSON *presets = nas_presets_to_cjson_for_target(CONFIG_IDF_TARGET, false, false);
         if (presets) {
             cJSON_AddItemToObject(o, "presets", presets);
         }

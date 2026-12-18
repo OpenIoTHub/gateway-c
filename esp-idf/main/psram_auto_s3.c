@@ -82,4 +82,9 @@ uint8_t __wrap_esp_psram_impl_get_cs_io(void)
     return __real_esp_psram_impl_get_cs_io();
 }
 
+bool oih_psram_s3_is_quad(void)
+{
+    return s_use_quad != 0;
+}
+
 #endif

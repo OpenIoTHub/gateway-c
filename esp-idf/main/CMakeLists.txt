@@ -23,6 +23,8 @@ idf_component_register(
         "qemu_diag.c"
         "fw_index.c"
         "fw_update.c"
+        "svc_guard.c"
+        "svc_guard_esp.c"
         "svc_espcam_cfg.c"
         "svc_espcam.c"
         "svc_nas_cfg.c"

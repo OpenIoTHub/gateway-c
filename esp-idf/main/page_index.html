@@ -296,7 +296,7 @@ function buildCamPinGrid() {
   var h = "";
   camPinsList.forEach(function (k) {
     h += '<div><label for="cp-' + k + '">' + k.toUpperCase() + '</label>'
-      + '<input id="cp-' + k + '" type="number" min="-1" max="48" oninput="camPinEdited()"></div>';
+      + '<input id="cp-' + k + '" type="number" min="-1" max="62" oninput="camPinEdited()"></div>';
   });
   box.innerHTML = h;
 }
@@ -354,6 +354,7 @@ function renderCamMeta() {
     opt += '<option value="custom">' + esc(L("camCustom")) + '</option>';
     sel.innerHTML = opt;
     sel.value = cur;
+    if (!sel.value) sel.value = "custom";
   }
   if (camState.error) {
     var msg = document.getElementById("cam-msg");
@@ -407,6 +408,8 @@ function saveCam() {
       try { st = JSON.parse(x.t); } catch (e) {}
       if (st) {
         camState = st;
+        var enEl = document.getElementById("cam-en");
+        if (enEl && typeof st.enabled === "boolean") enEl.checked = st.enabled;
         renderCamMeta();
         if (msg) msg.textContent = st.error ? OIH_WEB.tr(st.error) : L("camSaved");
       } else if (msg) {
@@ -433,7 +436,7 @@ function buildNasPinGrid() {
   var h = "";
   nasPinsList.forEach(function (k) {
     h += '<div><label for="np-' + k + '">' + k.toUpperCase() + '</label>'
-      + '<input id="np-' + k + '" type="number" min="-1" max="48" oninput="nasPinEdited()"></div>';
+      + '<input id="np-' + k + '" type="number" min="-1" max="62" oninput="nasPinEdited()"></div>';
   });
   box.innerHTML = h;
 }
@@ -501,6 +504,7 @@ function renderNasMeta() {
     opt += '<option value="custom">' + esc(L("camCustom")) + '</option>';
     ps.innerHTML = opt;
     ps.value = curP;
+    if (!ps.value) ps.value = "custom";
   }
   if (bs) {
     var curB = bs.value || (nasState.config && nasState.config.backend) || "sd_spi";
@@ -568,6 +572,8 @@ function saveNas() {
       try { st = JSON.parse(x.t); } catch (e) {}
       if (st) {
         nasState = st;
+        var enEl = document.getElementById("nas-en");
+        if (enEl && typeof st.enabled === "boolean") enEl.checked = st.enabled;
         renderNasMeta();
         if (msg) msg.textContent = st.error ? OIH_WEB.tr(st.error) : L("camSaved");
       } else if (msg) {

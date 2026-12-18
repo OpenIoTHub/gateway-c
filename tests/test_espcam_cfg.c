@@ -89,5 +89,35 @@ int main(void)
     CHECK(espcam_cfg_apply_json(&parsed, "not json", err, sizeof(err)) != 0);
     CHECK(espcam_cfg_apply_json(&parsed, "{\"preset\":\"bogus\"}", err, sizeof(err)) != 0);
 
+    /* 按芯片过滤预设：ESP32-S3 只返回 S3 预设，不会把 ESP32 的 AI-Thinker（含 Flash/不存在引脚）暴露给用户 */
+    arr = espcam_presets_to_cjson_for_target("esp32s3");
+    CHECK(cJSON_IsArray(arr) && cJSON_GetArraySize(arr) == 2);
+    cJSON_Delete(arr);
+
+    /* 芯片级引脚安全校验：AI-Thinker 预设在 ESP32 上合法，在 ESP32-S3（八线 PSRAM）上必须被拦截 */
+    {
+        svc_gpio_caps_t s3_caps, esp32_caps;
+        svc_gpio_caps_for_target("esp32s3", true, true, 0, &s3_caps);
+        svc_gpio_caps_for_target("esp32", false, true, 0, &esp32_caps);
+
+        espcam_cfg_default(&cfg, "esp32");
+        CHECK(espcam_cfg_validate_ex(&cfg, &esp32_caps, 34323, 0, 0, NULL, err, sizeof(err)) == 0);
+        CHECK(espcam_cfg_validate_ex(&cfg, &s3_caps, 34323, 0, 0, NULL, err, sizeof(err)) != 0);
+
+        /* ESP32-S3 自身全部预设必须合法 */
+        espcam_cfg_default(&cfg, "esp32s3");
+        CHECK(espcam_cfg_validate_ex(&cfg, &s3_caps, 34323, 0, 0, NULL, err, sizeof(err)) == 0);
+        CHECK(espcam_cfg_apply_preset(&cfg, "xiao_esp32s3"));
+        CHECK(espcam_cfg_validate_ex(&cfg, &s3_caps, 34323, 0, 0, NULL, err, sizeof(err)) == 0);
+
+        /* 端口冲突与跨服务引脚冲突 */
+        CHECK(espcam_cfg_validate_ex(&cfg, &s3_caps, 34323, 8081, 0, "迷你 NAS", err, sizeof(err)) != 0);
+        CHECK(espcam_cfg_validate_ex(&cfg, &s3_caps, 34323, 8082, (1ULL << 10), "迷你 NAS", err, sizeof(err)) != 0);
+
+        /* 重复引脚拦截 */
+        cfg.pins.siod = cfg.pins.sioc;
+        CHECK(espcam_cfg_validate_ex(&cfg, &s3_caps, 34323, 0, 0, NULL, err, sizeof(err)) != 0);
+    }
+
     TEST_MAIN_END();
 }
