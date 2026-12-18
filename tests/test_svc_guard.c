@@ -119,5 +119,15 @@ int main(void)
     svc_guard_process_boot(&rtc, SVC_RST_PANIC, 0);
     CHECK(!svc_guard_rtc_is_tripped(&rtc, SVC_GUARD_NAS, NULL));
 
+    /* 9. 第 3 个服务（ZigBee/Thread 网关）独立熔断与清除 */
+    svc_guard_rtc_begin(&rtc, SVC_GUARD_ZBTHREAD);
+    svc_guard_process_boot(&rtc, SVC_RST_INT_WDT, 0);
+    CHECK(svc_guard_rtc_is_tripped(&rtc, SVC_GUARD_ZBTHREAD, &reason));
+    CHECK(reason == SVC_RST_INT_WDT);
+    CHECK(!svc_guard_rtc_is_tripped(&rtc, SVC_GUARD_ESPCAM, NULL));
+    CHECK(!svc_guard_rtc_is_tripped(&rtc, SVC_GUARD_NAS, NULL));
+    svc_guard_rtc_clear_tripped(&rtc, SVC_GUARD_ZBTHREAD);
+    CHECK(!svc_guard_rtc_is_tripped(&rtc, SVC_GUARD_ZBTHREAD, NULL));
+
     TEST_MAIN_END();
 }

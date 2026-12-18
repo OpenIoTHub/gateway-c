@@ -236,9 +236,13 @@ const char *svc_guard_reason_str(svc_guard_reset_t reason)
 static uint32_t rtc_checksum(const svc_guard_rtc_t *r)
 {
     uint32_t h = r->magic ^ (r->version * 0x9E3779B1u);
+    int i;
     h ^= (r->starting_mask << 1) ^ (r->warming_mask << 5) ^ (r->tripped_mask << 9);
-    h ^= ((uint32_t)r->crash_count[0] << 16) ^ ((uint32_t)r->crash_count[1] << 24);
-    h ^= ((uint32_t)r->last_reason[0] << 4) ^ ((uint32_t)r->last_reason[1] << 12);
+    for (i = 0; i < SVC_GUARD_COUNT; i++) {
+        h ^= ((uint32_t)r->crash_count[i] << (unsigned)((i * 7 + 16) % 24));
+        h ^= ((uint32_t)r->last_reason[i] << (unsigned)((i * 5 + 4) % 24));
+        h = (h << 3) | (h >> 29);
+    }
     h ^= 0xA5A55A5Au;
     return h;
 }

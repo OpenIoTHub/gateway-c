@@ -63,6 +63,17 @@ oih_add_test(test_nas_cfg
     ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_guard.c)
 target_include_directories(test_nas_cfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
+# ESP32 内置 ZigBee / Thread 网关服务配置、芯片预设与冲突校验：纯 C99，不依赖 ESP-IDF
+oih_add_test(test_zbthread_cfg
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_zbthread_cfg.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_guard.c)
+target_include_directories(test_zbthread_cfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
+# ESP32 内置 IEEE 802.15.4 Spinel/HDLC-Lite RCP 协议引擎：纯 C99，不依赖 ESP-IDF
+oih_add_test(test_zbthread_spinel
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_zbthread_spinel.c)
+target_include_directories(test_zbthread_spinel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
 oih_add_test(test_bufpool)
 
 # ---- 可裁剪能力的测试 ----

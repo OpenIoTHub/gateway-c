@@ -17,6 +17,7 @@
 #include "svc_espcam_cfg.h"
 #include "svc_guard_esp.h"
 #include "svc_nas.h"
+#include "svc_zbthread.h"
 
 #define ESPCAM_INSTANCE "gateway-c-espcam"
 #define ESPCAM_SERVICE  "_iotdevice._tcp"
@@ -852,8 +853,8 @@ int svc_espcam_configure_json(const char *json, char *err, size_t err_cap)
 {
     espcam_cfg_t prev, next;
     svc_gpio_caps_t caps;
-    int peer_port = 0;
-    uint64_t peer_pins = 0;
+    int peer_port = 0, zb_port = 0;
+    uint64_t peer_pins = 0, zb_pins = 0;
     uint64_t self_owned;
     int rc;
 
@@ -865,6 +866,7 @@ int svc_espcam_configure_json(const char *json, char *err, size_t err_cap)
         return -1;
     }
     (void)svc_nas_active_resources(&peer_port, &peer_pins);
+    (void)svc_zbthread_active_resources(&zb_port, &zb_pins);
 
     oih_mutex_lock(s_mx);
     ensure_init_locked();
@@ -879,7 +881,11 @@ int svc_espcam_configure_json(const char *json, char *err, size_t err_cap)
     if (espcam_cfg_validate_ex(&next, &caps, app_config_http_port(),
                                next.enabled ? peer_port : 0,
                                next.enabled ? peer_pins : 0, "迷你 NAS",
-                               err, err_cap) != 0) {
+                               err, err_cap) != 0 ||
+        (next.enabled && (zb_port > 0 || zb_pins != 0) &&
+         espcam_cfg_validate_ex(&next, &caps, app_config_http_port(),
+                                zb_port, zb_pins, "ZigBee/Thread 网关",
+                                err, err_cap) != 0)) {
         oih_mutex_unlock(s_mx);
         return -1;
     }

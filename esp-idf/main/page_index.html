@@ -95,6 +95,42 @@ details summary{cursor:pointer;font-size:.92em;margin:6px 0;color:#444}
 <details><summary id="nas-pins-toggle">GPIO pin mapping</summary><div class="pin-grid" id="nas-pins"></div></details>
 <button id="btn-nas-save" onclick="saveNas()">Save and apply</button>
 <div id="nas-msg"></div>
+</div></div>
+<hr style="border:0;border-top:1px solid #eee;margin:14px 0">
+<div id="zb-box">
+<div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
+<b id="zb-title">ZigBee / Thread Gateway</b><span id="zb-badge"></span></div>
+<div id="zb-unavail" style="display:none"><small id="zb-unavail-text"></small></div>
+<div id="zb-form" style="display:none">
+<div id="zb-meta" style="margin:4px 0 8px"></div>
+<label class="chk"><input type="checkbox" id="zb-en"><span id="zb-en-lbl">Enable ZigBee / Thread gateway</span></label>
+<small id="zb-name-lbl">Device name</small><input id="zb-name">
+<small id="zb-port-lbl">TCP port</small><input id="zb-port" type="number" min="1" max="65535">
+<small id="zb-preset-lbl">Board preset</small><select id="zb-preset" onchange="zbPresetChanged()"></select>
+<small id="zb-backend-lbl">Radio mode</small><select id="zb-backend" onchange="zbBackendChanged()"></select>
+<small id="zb-proto-lbl">Protocol role</small><select id="zb-proto"></select>
+<small id="zb-radio-lbl">Coordinator protocol</small><select id="zb-radio"></select>
+<div id="zb-native-opts">
+<small id="zb-chan-lbl">802.15.4 Channel (11–26)</small><input id="zb-chan" type="number" min="11" max="26">
+<small id="zb-txp-lbl">TX power (dBm, -15..20)</small><input id="zb-txp" type="number" min="-15" max="20">
+<small id="zb-pan-lbl">PAN ID (hex)</small><input id="zb-pan" placeholder="0x1A62">
+<button id="btn-zb-scan" class="alt" type="button" onclick="scanZbChannels()">Scan 2.4 GHz channels</button>
+<div id="zb-scan-res" style="margin:6px 0"></div>
+</div>
+<div id="zb-uart-opts">
+<small id="zb-baud-lbl">UART baud rate</small><select id="zb-baud">
+<option value="38400">38400</option><option value="57600">57600</option>
+<option value="115200">115200</option><option value="230400">230400</option>
+<option value="460800">460800</option><option value="921600">921600</option>
+</select>
+<small id="zb-fc-lbl">Flow control</small><select id="zb-fc">
+<option value="none">None</option><option value="rts_cts">RTS / CTS</option>
+</select>
+<details><summary id="zb-pins-toggle">GPIO pin mapping</summary><div class="pin-grid" id="zb-pins"></div></details>
+</div>
+<button id="btn-zb-save" onclick="saveZb()">Save and apply</button>
+<button id="btn-zb-rst" class="alt" type="button" style="display:none" onclick="resetZb()">Reset radio</button>
+<div id="zb-msg"></div>
 </div></div></div>
 <div class="card" id="info">Loading…</div>
 <div id="fw-mask" hidden>
@@ -111,8 +147,8 @@ details summary{cursor:pointer;font-size:.92em;margin:6px 0;color:#444}
 </div>
 <p style="text-align:center"><a id="ota-link" href="/ota">Firmware update / factory reset</a>
 <button id="btn-reboot" class="d" onclick="reboot()">Restart</button></p>
+<script src="/web_i18n.js"></script>
 <script>
-/*__I18N__*/
 var sig = null;
 function L(key) { return OIH_WEB.text(key); }
 function F(key, vars) { return OIH_WEB.fmt(key, vars); }
@@ -168,8 +204,27 @@ function apply() {
   setText("nas-freq-lbl", "nasFreq");
   setText("nas-pins-toggle", "camPinsToggle");
   setText("btn-nas-save", "camSave");
+  setText("zb-title", "zbTitle");
+  setText("zb-unavail-text", "zbUnsupported");
+  setText("zb-en-lbl", "zbEnable");
+  setText("zb-name-lbl", "camName");
+  setText("zb-port-lbl", "zbPort");
+  setText("zb-preset-lbl", "camPreset");
+  setText("zb-backend-lbl", "zbBackend");
+  setText("zb-proto-lbl", "zbProto");
+  setText("zb-radio-lbl", "zbRadio");
+  setText("zb-chan-lbl", "zbChan");
+  setText("zb-txp-lbl", "zbTxPower");
+  setText("zb-pan-lbl", "zbPanId");
+  setText("btn-zb-scan", "zbScan");
+  setText("zb-baud-lbl", "zbBaud");
+  setText("zb-fc-lbl", "zbFlow");
+  setText("zb-pins-toggle", "camPinsToggle");
+  setText("btn-zb-save", "camSave");
+  setText("btn-zb-rst", "zbReset");
   renderCamMeta();
   renderNasMeta();
+  renderZbMeta();
   renderFw();
   if (tk) tk.placeholder = L("tokPh");
   if (manual) manual.placeholder = L("wifiManual");
@@ -583,6 +638,272 @@ function saveNas() {
       if (msg) msg.textContent = L("scanFail");
     });
 }
+var zbPinsList = ["tx","rx","rts","cts","rst","bsl"];
+var zbBackendLabels = {
+  native_rcp: "Native 802.15.4 RCP (On-chip)",
+  uart_bridge: "External UART Bridge (SLZB / H2)"
+};
+var zbProtoLabels = {
+  zigbee: "ZigBee",
+  thread: "Thread",
+  multipan: "MultiPAN (ZigBee + Thread)"
+};
+var zbRadioLabels = {
+  spinel: "Spinel RCP (Thread / MultiPAN)",
+  znp: "TI Z-Stack (ZNP)",
+  ezsp: "Silicon Labs (EZSP)",
+  deconz: "deCONZ (ConBee)"
+};
+var zbState = null;
+var zbPresets = [];
+var zbBackends = [];
+var zbProtos = [];
+var zbRadios = [];
+var zbFormBound = false;
+function buildZbPinGrid() {
+  var box = document.getElementById("zb-pins");
+  if (!box || box.children.length) return;
+  var h = "";
+  zbPinsList.forEach(function (k) {
+    h += '<div><label for="zp-' + k + '">' + k.toUpperCase() + '</label>'
+      + '<input id="zp-' + k + '" type="number" min="-1" max="62" oninput="zbPinEdited()"></div>';
+  });
+  box.innerHTML = h;
+}
+function fillZbPins(pins) {
+  buildZbPinGrid();
+  if (!pins) return;
+  zbPinsList.forEach(function (k) {
+    var el = document.getElementById("zp-" + k);
+    if (el && pins[k] != null) el.value = pins[k];
+  });
+}
+function zbSyncModeSections() {
+  var bs = document.getElementById("zb-backend");
+  var isNative = bs && bs.value === "native_rcp";
+  var nat = document.getElementById("zb-native-opts");
+  var uart = document.getElementById("zb-uart-opts");
+  if (nat) nat.style.display = isNative ? "block" : "none";
+  if (uart) uart.style.display = isNative ? "none" : "block";
+}
+function zbPinEdited() {
+  var sel = document.getElementById("zb-preset");
+  if (sel) sel.value = "custom";
+}
+function zbBackendChanged() {
+  var sel = document.getElementById("zb-preset");
+  if (sel) sel.value = "custom";
+  zbSyncModeSections();
+}
+function zbPresetChanged() {
+  var sel = document.getElementById("zb-preset");
+  if (!sel) return;
+  var id = sel.value;
+  for (var i = 0; i < zbPresets.length; i++) {
+    var p = zbPresets[i];
+    if (p.id === id) {
+      if (p.backend) document.getElementById("zb-backend").value = p.backend;
+      if (p.protocol) document.getElementById("zb-proto").value = p.protocol;
+      if (p.radio_type) document.getElementById("zb-radio").value = p.radio_type;
+      if (p.baud_rate) document.getElementById("zb-baud").value = String(p.baud_rate);
+      if (p.flow_ctrl) document.getElementById("zb-fc").value = p.flow_ctrl;
+      fillZbPins(p.pins);
+      zbSyncModeSections();
+      break;
+    }
+  }
+}
+function renderZbMeta() {
+  var badge = document.getElementById("zb-badge");
+  var unavail = document.getElementById("zb-unavail");
+  var form = document.getElementById("zb-form");
+  var meta = document.getElementById("zb-meta");
+  var ps = document.getElementById("zb-preset");
+  var bs = document.getElementById("zb-backend");
+  var prs = document.getElementById("zb-proto");
+  var rs = document.getElementById("zb-radio");
+  var rstBtn = document.getElementById("btn-zb-rst");
+  if (!zbState || !badge) return;
+  if (!zbState.supported) {
+    badge.className = "bad";
+    badge.textContent = L("camStopped");
+    if (unavail) unavail.style.display = "block";
+    if (form) form.style.display = "none";
+    return;
+  }
+  if (unavail) unavail.style.display = "none";
+  if (form) form.style.display = "block";
+  if (zbState.running) {
+    badge.className = "ok";
+    var extra = zbState.client_connected ? (L("zbClient") + " " + (zbState.client_ip || "") + " · ") : "";
+    badge.textContent = L("camRunning") + " (" + extra + ":" + zbState.port + ")";
+  } else {
+    badge.className = "bad";
+    badge.textContent = L("camStopped");
+  }
+  if (rstBtn) rstBtn.style.display = zbState.running ? "block" : "none";
+  if (meta) {
+    var lines = [];
+    if (zbState.eui64) lines.push("EUI-64: " + esc(zbState.eui64));
+    if (zbState.connect_uri) lines.push(esc(L("zbUri")) + ": <code>" + esc(zbState.connect_uri) + "</code>");
+    if (zbState.running) {
+      lines.push("TX " + (zbState.tx_bytes || 0) + " B / RX " + (zbState.rx_bytes || 0) + " B"
+        + (zbState.native_154 ? (" · Frames " + (zbState.tx_frames || 0) + "/" + (zbState.rx_frames || 0)) : ""));
+    }
+    meta.innerHTML = lines.length ? "<small>" + lines.join("<br>") + "</small>" : "";
+  }
+  if (ps) {
+    var curP = ps.value || (zbState.config && zbState.config.preset) || "custom";
+    var opt = "";
+    zbPresets.forEach(function (p) {
+      opt += '<option value="' + esc(p.id) + '">' + esc(p.label) + '</option>';
+    });
+    opt += '<option value="custom">' + esc(L("camCustom")) + '</option>';
+    ps.innerHTML = opt;
+    ps.value = curP;
+    if (!ps.value) ps.value = "custom";
+  }
+  if (bs) {
+    var curB = bs.value || (zbState.config && zbState.config.backend) || "uart_bridge";
+    var bopt = "";
+    zbBackends.forEach(function (b) {
+      bopt += '<option value="' + esc(b) + '">' + esc(zbBackendLabels[b] || b) + '</option>';
+    });
+    bs.innerHTML = bopt;
+    bs.value = curB;
+  }
+  if (prs) {
+    var curPr = prs.value || (zbState.config && zbState.config.protocol) || "zigbee";
+    var propt = "";
+    zbProtos.forEach(function (p) {
+      propt += '<option value="' + esc(p) + '">' + esc(zbProtoLabels[p] || p) + '</option>';
+    });
+    prs.innerHTML = propt;
+    prs.value = curPr;
+  }
+  if (rs) {
+    var curR = rs.value || (zbState.config && zbState.config.radio_type) || "znp";
+    var ropt = "";
+    zbRadios.forEach(function (r) {
+      ropt += '<option value="' + esc(r) + '">' + esc(zbRadioLabels[r] || r) + '</option>';
+    });
+    rs.innerHTML = ropt;
+    rs.value = curR;
+  }
+  zbSyncModeSections();
+  if (zbState.error) {
+    var msg = document.getElementById("zb-msg");
+    if (msg) msg.textContent = OIH_WEB.tr(zbState.error);
+  }
+}
+function loadZbService() {
+  fetch("/api/services/zbthread", { cache: "no-store" }).then(function (r) {
+    if (!r.ok) throw new Error("zb");
+    return r.json();
+  }).then(function (s) {
+    zbState = s;
+    if (Array.isArray(s.presets)) zbPresets = s.presets;
+    if (Array.isArray(s.backends)) zbBackends = s.backends;
+    if (Array.isArray(s.protocols)) zbProtos = s.protocols;
+    if (Array.isArray(s.radio_types)) zbRadios = s.radio_types;
+    renderZbMeta();
+    if (s.supported && s.config && !zbFormBound) {
+      zbFormBound = true;
+      document.getElementById("zb-en").checked = !!s.config.enabled;
+      document.getElementById("zb-name").value = s.config.name || "";
+      document.getElementById("zb-port").value = s.config.port || 6638;
+      document.getElementById("zb-preset").value = s.config.preset || "custom";
+      document.getElementById("zb-backend").value = s.config.backend || "uart_bridge";
+      document.getElementById("zb-proto").value = s.config.protocol || "zigbee";
+      document.getElementById("zb-radio").value = s.config.radio_type || "znp";
+      document.getElementById("zb-chan").value = s.config.channel || 15;
+      document.getElementById("zb-txp").value = s.config.tx_power != null ? s.config.tx_power : 20;
+      document.getElementById("zb-pan").value = s.config.pan_id || "0x1A62";
+      document.getElementById("zb-baud").value = String(s.config.baud_rate || 115200);
+      document.getElementById("zb-fc").value = s.config.flow_ctrl || "none";
+      fillZbPins(s.config.pins);
+      zbSyncModeSections();
+    }
+  }).catch(function () {});
+}
+function saveZb() {
+  var pins = {};
+  zbPinsList.forEach(function (k) {
+    var el = document.getElementById("zp-" + k);
+    pins[k] = el ? parseInt(el.value, 10) : -1;
+  });
+  var body = JSON.stringify({
+    enabled: document.getElementById("zb-en").checked,
+    name: document.getElementById("zb-name").value.trim(),
+    port: parseInt(document.getElementById("zb-port").value, 10),
+    preset: document.getElementById("zb-preset").value,
+    backend: document.getElementById("zb-backend").value,
+    protocol: document.getElementById("zb-proto").value,
+    radio_type: document.getElementById("zb-radio").value,
+    channel: parseInt(document.getElementById("zb-chan").value, 10),
+    tx_power: parseInt(document.getElementById("zb-txp").value, 10),
+    pan_id: document.getElementById("zb-pan").value.trim(),
+    baud_rate: parseInt(document.getElementById("zb-baud").value, 10),
+    flow_ctrl: document.getElementById("zb-fc").value,
+    pins: pins
+  });
+  var msg = document.getElementById("zb-msg");
+  if (msg) msg.textContent = L("saving");
+  fetch("/api/services/zbthread", { method: "POST", headers: { "Content-Type": "application/json" }, body: body })
+    .then(function (r) {
+      return r.text().then(function (t) { return { ok: r.ok, t: t }; });
+    }).then(function (x) {
+      if (!x.ok) {
+        if (msg) msg.textContent = OIH_WEB.tr(x.t);
+        return;
+      }
+      var st = null;
+      try { st = JSON.parse(x.t); } catch (e) {}
+      if (st) {
+        zbState = st;
+        var enEl = document.getElementById("zb-en");
+        if (enEl && typeof st.enabled === "boolean") enEl.checked = st.enabled;
+        renderZbMeta();
+        if (msg) msg.textContent = st.error ? OIH_WEB.tr(st.error) : L("camSaved");
+      } else if (msg) {
+        msg.textContent = L("camSaved");
+      }
+    }).catch(function () {
+      if (msg) msg.textContent = L("scanFail");
+    });
+}
+function resetZb() {
+  var msg = document.getElementById("zb-msg");
+  if (msg) msg.textContent = L("saving");
+  post("/api/services/zbthread/reset", "{}").then(function (x) {
+    if (msg) msg.textContent = OIH_WEB.tr(x.t);
+  }).catch(function () {
+    if (msg) msg.textContent = L("scanFail");
+  });
+}
+function pickZbChan(ch) {
+  var el = document.getElementById("zb-chan");
+  if (el) el.value = ch;
+}
+function scanZbChannels() {
+  var box = document.getElementById("zb-scan-res");
+  if (box) box.innerHTML = "<small>" + esc(L("zbScanning")) + "</small>";
+  fetch("/api/services/zbthread/scan", { cache: "no-store" }).then(function (r) {
+    if (!r.ok) return r.text().then(function (t) { throw new Error(t); });
+    return r.json();
+  }).then(function (d) {
+    if (!box) return;
+    var h = "<small>" + esc(L("zbBestChan")) + ": <b>CH " + d.recommended + "</b> (" + d.best_rssi + " dBm)</small><div style='display:flex;flex-wrap:wrap;gap:4px;margin-top:4px'>";
+    (d.channels || []).forEach(function (c) {
+      var cls = c.channel === d.recommended ? "background:#07c160;color:#fff" : "background:#f2f2f2;color:#222";
+      h += '<button type="button" style="width:auto;padding:3px 7px;font-size:.8em;' + cls + '" onclick="pickZbChan(' + c.channel + ')">CH' + c.channel + ' ' + c.rssi + '</button>';
+    });
+    h += "</div>";
+    box.innerHTML = h;
+  }).catch(function (e) {
+    if (box) box.innerHTML = "<small class='bad'>" + esc(OIH_WEB.tr(e.message || "")) + "</small>";
+  });
+}
 var fwInfo = null;
 var fwBusy = false;
 var fwPhase = null;
@@ -926,6 +1247,7 @@ apply();
 load();
 loadServices();
 loadNasService();
+loadZbService();
 checkFw();
 fwResume();
 window.addEventListener("pageshow", function () { fwResume(); });

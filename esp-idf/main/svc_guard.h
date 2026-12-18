@@ -14,14 +14,15 @@
 extern "C" {
 #endif
 
-#define SVC_GUARD_ESPCAM 0
-#define SVC_GUARD_NAS    1
-#define SVC_GUARD_COUNT  2
+#define SVC_GUARD_ESPCAM   0
+#define SVC_GUARD_NAS      1
+#define SVC_GUARD_ZBTHREAD 2
+#define SVC_GUARD_COUNT    3
 
 #define SVC_GUARD_BIT(id) (1u << (unsigned)(id))
 
 #define SVC_GUARD_RTC_MAGIC   0x4F494847u /* "OIHG" */
-#define SVC_GUARD_RTC_VERSION 1u
+#define SVC_GUARD_RTC_VERSION 2u
 
 /* 默认连续运行多少毫秒后视为稳定（清除预热崩溃计数并标记已验证）。 */
 #define SVC_GUARD_STABLE_MS 20000u

@@ -166,6 +166,25 @@ menu "OpenIoTHub gateway firmware"
         help
             在带 USB OTG 控制器的芯片（ESP32-S2 / ESP32-S3 / ESP32-P4）上支持挂载 FAT32 格式 U 盘。
 
+    config OIH_APP_ZBTHREAD
+        bool "Built-in ZigBee / Thread gateway service (native IEEE 802.15.4 RCP & UART bridge)"
+        depends on !OIH_APP_NET_OPENETH
+        default y
+        help
+            内置可开关、可配置的 ZigBee / Thread 网关服务（默认关闭，不占内存与端口）。
+            在具备片内 IEEE 802.15.4 射频的芯片（ESP32-C6 / ESP32-C5）上支持原生 Spinel/HDLC RCP
+            网络服务（默认 TCP 6638，含 2.4 GHz 信道能量扫描）；在全部 ESP32 芯片上支持外接 UART
+            协调器/RCP 芯片（CC2652 / EFR32 / ESP32-H2 等，SLZB-06 / XZG 规范），并登记
+            _zigbee-coordinator._tcp / _ot-rcp._tcp 供云亿连、ZHA、Zigbee2MQTT 与 OpenThread Border Router 接入。
+
+    config OIH_APP_ZBTHREAD_NATIVE_154
+        bool "Native on-chip IEEE 802.15.4 radio support (ESP32-C6 / ESP32-C5)"
+        depends on OIH_APP_ZBTHREAD && SOC_IEEE802154_SUPPORTED
+        default y
+        help
+            在具备片内 IEEE 802.15.4 射频的芯片（ESP32-C6 / ESP32-C5）上启用原生 802.15.4 Spinel RCP
+            与 2.4 GHz 信道能量扫描，并开启 Wi-Fi / 802.15.4 共存。
+
     config OIH_APP_RESET_GPIO
         int "Factory reset button GPIO (-1 = disabled)"
         range -1 63

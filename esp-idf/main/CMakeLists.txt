@@ -3,6 +3,13 @@
 # bt 始终列在依赖里：MINIMAL_BUILD 只加载被依赖组件的 Kconfig，
 # 否则 sdkconfig.defaults.ble 里的 CONFIG_BT_* 会被当成未知符号丢掉。
 # BT_ENABLED=n 时这个组件几乎是空的。
+idf_build_get_property(_oih_target IDF_TARGET)
+set(_oih_extra_priv_requires "")
+if(_oih_target STREQUAL "esp32c6" OR _oih_target STREQUAL "esp32c5")
+    # 在具备片内 IEEE 802.15.4 射频的芯片上加载 ieee802154 / esp_coex 的 Kconfig
+    list(APPEND _oih_extra_priv_requires ieee802154 esp_coex)
+endif()
+
 idf_component_register(
     SRCS
         "app_main.c"
@@ -29,15 +36,43 @@ idf_component_register(
         "svc_espcam.c"
         "svc_nas_cfg.c"
         "svc_nas.c"
+        "svc_zbthread_cfg.c"
+        "svc_zbthread_spinel.c"
+        "svc_zbthread.c"
     INCLUDE_DIRS "."
-    EMBED_TXTFILES "web_i18n.js" "page_index.html" "page_ota.html" "page_portal.html"
+    EMBED_TXTFILES "page_ota.html" "page_portal.html"
     PRIV_REQUIRES
         oih_gateway
         nvs_flash esp_netif esp_event esp_wifi esp_eth esp_timer esp_system
         esp_hw_support esp_http_server esp_http_client lwip wpa_supplicant bt
-        app_update esp_app_format esp_driver_gpio mbedtls
+        app_update esp_app_format esp_driver_gpio esp_driver_uart mbedtls
         fatfs sdmmc esp_driver_sdspi esp_driver_spi
+        ${_oih_extra_priv_requires}
 )
+
+# 将较大的内置网页脚本与主页在构建期确定性 gzip 压缩后嵌入（可为 4 MB OTA 分区节省约 80 KiB Flash）。
+set(_oih_gz_py "import gzip, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, 'rb') as fi, open(dst, 'wb') as fo:
+    with gzip.GzipFile(filename='', mode='wb', fileobj=fo, compresslevel=9, mtime=0) as gz:
+        gz.write(fi.read())
+")
+set(_oih_i18n_gz "${CMAKE_CURRENT_BINARY_DIR}/web_i18n.js.gz")
+set(_oih_index_gz "${CMAKE_CURRENT_BINARY_DIR}/page_index.html.gz")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_LIST_DIR}/web_i18n.js"
+    "${CMAKE_CURRENT_LIST_DIR}/page_index.html")
+execute_process(
+    COMMAND "${PYTHON}" -c "${_oih_gz_py}" "${CMAKE_CURRENT_LIST_DIR}/web_i18n.js" "${_oih_i18n_gz}"
+    RESULT_VARIABLE _oih_gz_rc1)
+execute_process(
+    COMMAND "${PYTHON}" -c "${_oih_gz_py}" "${CMAKE_CURRENT_LIST_DIR}/page_index.html" "${_oih_index_gz}"
+    RESULT_VARIABLE _oih_gz_rc2)
+if(NOT _oih_gz_rc1 EQUAL 0 OR NOT _oih_gz_rc2 EQUAL 0)
+    message(FATAL_ERROR "压缩内置网页资源失败")
+endif()
+target_add_binary_data(${COMPONENT_LIB} "${_oih_i18n_gz}" BINARY)
+target_add_binary_data(${COMPONENT_LIB} "${_oih_index_gz}" BINARY)
 
 # 只有打开外置 PSRAM 的芯片才有 esp_psram 组件。C3 / C6 没有，不能写进固定依赖。
 if(CONFIG_SPIRAM)

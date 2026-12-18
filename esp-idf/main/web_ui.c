@@ -37,6 +37,7 @@
 #include "prov_env.h"
 #include "svc_espcam.h"
 #include "svc_nas.h"
+#include "svc_zbthread.h"
 #include "oih/oih_net.h"
 #include "oih/oih_pal.h"
 #include "oih/oih_util.h"
@@ -119,7 +120,7 @@ static char *trim(char *s)
 
 static esp_err_t index_get(httpd_req_t *req)
 {
-    return oih_web_send_html(req, oih_page_index_html_start, NULL);
+    return oih_web_send_index_gz(req);
 }
 
 /* ---------------- 二维码 ---------------- */
@@ -879,7 +880,7 @@ static esp_err_t services_get(httpd_req_t *req)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *arr = root ? cJSON_AddArrayToObject(root, "services") : NULL;
-    cJSON *cam, *nas;
+    cJSON *cam, *nas, *zb;
 
     if (!root || !arr) {
         cJSON_Delete(root);
@@ -892,6 +893,10 @@ static esp_err_t services_get(httpd_req_t *req)
     nas = svc_nas_status_cjson(true);
     if (nas) {
         cJSON_AddItemToArray(arr, nas);
+    }
+    zb = svc_zbthread_status_cjson(true);
+    if (zb) {
+        cJSON_AddItemToArray(arr, zb);
     }
     return send_cjson(req, "200 OK", root);
 }
@@ -948,12 +953,78 @@ static esp_err_t service_nas_post(httpd_req_t *req)
     return send_cjson(req, "200 OK", resp);
 }
 
+static esp_err_t service_zbthread_get(httpd_req_t *req)
+{
+    return send_cjson(req, "200 OK", svc_zbthread_status_cjson(true));
+}
+
+static esp_err_t service_zbthread_post(httpd_req_t *req)
+{
+    char body[1024];
+    char err[160];
+    cJSON *resp;
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (read_body(req, body, sizeof(body)) < 0) {
+        return ESP_OK;
+    }
+    err[0] = '\0';
+    if (svc_zbthread_configure_json(body, err, sizeof(err)) != 0) {
+        return send_text(req, svc_zbthread_supported() ? "400 Bad Request" : "501 Not Implemented",
+                         err[0] ? err : "配置无效");
+    }
+    resp = svc_zbthread_status_cjson(false);
+    return send_cjson(req, "200 OK", resp);
+}
+
+static esp_err_t service_zbthread_reset_post(httpd_req_t *req)
+{
+    char body[128] = "";
+    char err[160] = "";
+    bool bootloader = false;
+
+    if (!authorized(req)) {
+        return ESP_OK;
+    }
+    if (req->content_len > 0) {
+        if (read_body(req, body, sizeof(body)) < 0) {
+            return ESP_OK;
+        }
+        cJSON *j = cJSON_Parse(body);
+        if (cJSON_IsObject(j)) {
+            const cJSON *b = cJSON_GetObjectItemCaseSensitive(j, "bootloader");
+            if (cJSON_IsBool(b) && cJSON_IsTrue(b)) {
+                bootloader = true;
+            }
+        }
+        cJSON_Delete(j);
+    }
+    if (svc_zbthread_reset_radio(bootloader, err, sizeof(err)) != 0) {
+        return send_text(req, "400 Bad Request", err[0] ? err : "射频复位失败");
+    }
+    return send_text(req, "200 OK", bootloader ? "已触发 BSL 烧录模式" : "已复位射频模块");
+}
+
+static esp_err_t service_zbthread_scan_get(httpd_req_t *req)
+{
+    char err[160] = "";
+    cJSON *res = svc_zbthread_energy_scan_cjson(err, sizeof(err));
+    if (!res) {
+        return send_text(req, svc_zbthread_native_154_supported() ? "500 Internal Server Error" : "501 Not Implemented",
+                         err[0] ? err : "信道扫描失败");
+    }
+    return send_cjson(req, "200 OK", res);
+}
+
 /* ---------------- 启动 ---------------- */
 
 esp_err_t web_ui_start(int port)
 {
     static const httpd_uri_t routes[] = {
         { .uri = "/", .method = HTTP_GET, .handler = index_get },
+        { .uri = "/web_i18n.js", .method = HTTP_GET, .handler = oih_web_send_i18n_js },
         { .uri = "/DisplayQrHandler", .method = HTTP_GET, .handler = qr_get },
         { .uri = "/status", .method = HTTP_GET, .handler = status_get },
         { .uri = "/api/access-log", .method = HTTP_GET, .handler = access_log_get },
@@ -962,6 +1033,10 @@ esp_err_t web_ui_start(int port)
         { .uri = "/api/services/espcam", .method = HTTP_POST, .handler = service_espcam_post },
         { .uri = "/api/services/nas", .method = HTTP_GET, .handler = service_nas_get },
         { .uri = "/api/services/nas", .method = HTTP_POST, .handler = service_nas_post },
+        { .uri = "/api/services/zbthread", .method = HTTP_GET, .handler = service_zbthread_get },
+        { .uri = "/api/services/zbthread", .method = HTTP_POST, .handler = service_zbthread_post },
+        { .uri = "/api/services/zbthread/reset", .method = HTTP_POST, .handler = service_zbthread_reset_post },
+        { .uri = "/api/services/zbthread/scan", .method = HTTP_GET, .handler = service_zbthread_scan_get },
         { .uri = "/token", .method = HTTP_POST, .handler = token_post },
         { .uri = "/token_delete", .method = HTTP_POST, .handler = token_delete_post },
         { .uri = "/config_use", .method = HTTP_POST, .handler = config_use_post },
@@ -995,7 +1070,7 @@ esp_err_t web_ui_start(int port)
     if (oih_pal_thread_stack_external()) {
         cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     }
-    cfg.max_uri_handlers = 26; /* 含服务配置、固件检查与 OTA 路由 */
+    cfg.max_uri_handlers = 32; /* 含服务配置、ZigBee/Thread 网关、固件检查与 OTA 路由 */
     err = httpd_start(&srv, &cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "内置网页启动失败：%s", esp_err_to_name(err));

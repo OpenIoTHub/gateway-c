@@ -717,6 +717,7 @@ static void drive(void)
 void provisioning_run(int timeout_sec)
 {
     static const httpd_uri_t u_index = { .uri = "/", .method = HTTP_GET, .handler = portal_get };
+    static const httpd_uri_t u_i18n = { .uri = "/web_i18n.js", .method = HTTP_GET, .handler = oih_web_send_i18n_js };
     static const httpd_uri_t u_scan = { .uri = "/scan", .method = HTTP_GET, .handler = scan_get };
     static const httpd_uri_t u_save = { .uri = "/save", .method = HTTP_POST, .handler = save_post };
     static const httpd_uri_t u_info = { .uri = "/info", .method = HTTP_GET, .handler = info_get };
@@ -785,13 +786,14 @@ void provisioning_run(int timeout_sec)
 
     http_cfg.server_port = 80;
     http_cfg.lru_purge_enable = true;
-    http_cfg.max_uri_handlers = 12;
+    http_cfg.max_uri_handlers = 14;
     http_cfg.stack_size = 8192;
     if (oih_pal_thread_stack_external()) {
         http_cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     }
     ESP_ERROR_CHECK(httpd_start(&srv, &http_cfg));
     httpd_register_uri_handler(srv, &u_index);
+    httpd_register_uri_handler(srv, &u_i18n);
     httpd_register_uri_handler(srv, &u_scan);
     httpd_register_uri_handler(srv, &u_save);
     httpd_register_uri_handler(srv, &u_info);

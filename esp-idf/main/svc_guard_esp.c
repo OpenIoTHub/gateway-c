@@ -18,6 +18,7 @@
 #include "oih/oih_pal.h"
 #include "svc_espcam.h"
 #include "svc_nas.h"
+#include "svc_zbthread.h"
 
 static const char *TAG = "svc_guard";
 
@@ -222,6 +223,7 @@ void svc_guard_esp_maintain(void)
     uint64_t now;
     bool notify_cam = false;
     bool notify_nas = false;
+    bool notify_zb = false;
     int i;
 
     if (!s_mx) {
@@ -242,6 +244,8 @@ void svc_guard_esp_maintain(void)
                     notify_cam = true;
                 } else if (i == SVC_GUARD_NAS) {
                     notify_nas = true;
+                } else if (i == SVC_GUARD_ZBTHREAD) {
+                    notify_zb = true;
                 }
             }
             ESP_LOGI(TAG, "内置服务 #%d 已连续稳定运行 %u 秒，解除启动保护观察期", i,
@@ -255,5 +259,8 @@ void svc_guard_esp_maintain(void)
     }
     if (notify_nas) {
         svc_nas_mark_verified();
+    }
+    if (notify_zb) {
+        svc_zbthread_mark_verified();
     }
 }

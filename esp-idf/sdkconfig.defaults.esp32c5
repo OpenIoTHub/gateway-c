@@ -2,3 +2,6 @@
 # 外置 PSRAM 为四线（由 sdkconfig.defaults.psram 打开），蓝牙由 sdkconfig.defaults.ble 打开。
 # 网关线程和内置网页的栈放在 PSRAM（没有颗粒时回退片内）。
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
+# 启用片内 IEEE 802.15.4 射频驱动与 Wi-Fi/802.15.4 软件共存，供 ZigBee/Thread 原生 RCP 服务使用。
+CONFIG_IEEE802154_ENABLED=y
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y

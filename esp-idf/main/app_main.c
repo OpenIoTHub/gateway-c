@@ -46,6 +46,7 @@
 #include "svc_espcam.h"
 #include "svc_guard_esp.h"
 #include "svc_nas.h"
+#include "svc_zbthread.h"
 #include "web_ui.h"
 
 static const char *TAG = "main";
@@ -239,6 +240,7 @@ void app_main(void)
     esp_ota_mark_app_valid_cancel_rollback();
     svc_espcam_init();
     svc_nas_init();
+    svc_zbthread_init();
     log_stats();
     last_stats_ms = oih_pal_now_ms();
 
