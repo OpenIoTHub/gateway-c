@@ -21,7 +21,8 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
 # 直接切换任务，免去每次 cond_wait 在栈上建删二值信号量（每个 TCB 只多占约 5 字节）。
 CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES=2
 # 主会话、工作连接、转发流、内置网页、mDNS、datagram、P2P 会同时占套接字。
-# 32（网关自己能用 28）在并行打开网页和发现设备时不够。48 项里留 4 个给内置网页。
+# 32（网关自己能用 28）在并行打开网页和发现设备时不够。
+# 48 项里留 11 个给内置网页（7 条连接 + 监听与控制口 3 个）和固件更新的 HTTPS 客户端，见 pal_esp.h。
 CONFIG_LWIP_MAX_SOCKETS=48
 CONFIG_LWIP_MAX_ACTIVE_TCP=48
 CONFIG_LWIP_MAX_UDP_PCBS=32
@@ -51,6 +52,15 @@ CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=12
 # 打开 SPIRAM_TRY_ALLOCATE_WIFI_LWIP 时的推荐值；因 SPIRAM_IGNORE_NOTFOUND=y 会被降回 6，这里显式钉住）
 CONFIG_ESP_WIFI_RX_BA_WIN=16
 CONFIG_ESP_WIFI_TX_BA_WIN=12
+# 经网关代理打开内置网页时，网关拨的是本机地址：两端的 TCP 段和 ACK 都走 lwIP 的回环队列。
+# 队列缺省只排 8 个报文，满了直接丢：网页并发取资源时一个窗口的段加上 ACK 就会超过，丢掉的段
+# 要等重传定时器（下面的 RTO，原来 1–1.5 秒）才重发，页面就卡一两秒。队列里的报文都来自本机
+# TCP 连接，总量已经被各自的窗口限住，所以不再另设上限（0 = 不限）。
+CONFIG_LWIP_LOOPBACK_MAX_PBUFS=0
+# TCP 定时器从 250 ms 改成 100 ms：延迟 ACK 最多等 100 ms；重传定时器的粒度（慢定时器 = 2 倍）从
+# 500 ms 降到 200 ms，局域网 / 低时延链路上收敛后的 RTO 从约 1.5 秒降到约 0.6 秒。弱信号 Wi-Fi 丢了
+# 应答的最后一段（凑不够 3 个重复 ACK 触发快速重传）时，少卡一秒左右。RTO 仍按实测往返时间自适应。
+CONFIG_LWIP_TCP_TMR_INTERVAL=100
 
 # ---- 稳定性 ----
 CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y

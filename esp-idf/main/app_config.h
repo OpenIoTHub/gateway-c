@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "oih_esp_store.h"
 
@@ -39,5 +40,9 @@ int app_config_set_str(const char *key, const char *value);
 
 /* 恢复出厂：清空全部配置。调用者随后应重启。 */
 int app_config_factory_reset(void);
+
+/* token 列表或「当前登录」每写一次加一。读配置的模块据此判断自己缓存的副本是否过期，
+ * 不必每次都从 NVS 重读（读 Flash 时要关缓存，PSRAM 里的栈和数据在这期间都访问不了）。 */
+uint32_t app_config_generation(void);
 
 #endif /* OIH_APP_CONFIG_H */

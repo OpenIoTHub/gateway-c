@@ -18,11 +18,13 @@ int fw_update_busy(void);
 esp_err_t fw_update_progress(char *out, size_t cap);
 
 /* 写出一行 JSON：current、latest、update、chip、size、error。
- * 查不到站点时 update 为 false、error 为简体中文说明，仍然返回 ESP_OK。 */
+ * 查不到站点时 update 为 false、error 为简体中文说明，仍然返回 ESP_OK。
+ * 不阻塞：联网检查在后台任务里做，这里只给上一次的结果（还没有就是空结果）。
+ * 后台检查还在进行时多一个 "checking":true，调用方过几秒再问。 */
 esp_err_t fw_update_query(char *out, size_t cap);
 
 /* 开始一次升级（后台任务）。ESP_OK 后用 fw_update_next 逐行取进度，最后 fw_update_join。
- * 已在升级或内存不足时不启动任务，msg 是简体中文原因。 */
+ * 已在升级、正在后台检查更新（ESP_ERR_INVALID_STATE）或内存不足时不启动任务，msg 是简体中文原因。 */
 esp_err_t fw_update_begin(char *msg, size_t cap);
 
 /* 取下一行 UTF-8 文本（一行一个 JSON，自带换行）。*final_out 为 1 时这是最后一行。

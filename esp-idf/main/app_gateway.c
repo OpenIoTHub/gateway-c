@@ -54,6 +54,12 @@ static oih_mutex_t *s_mx; /* 保护 s_servers / s_n / s_gen */
 static app_server_info_t s_servers[APP_MAX_SERVERS];
 static int s_n;
 static uint32_t s_gen;
+/* app_gateway_configs 的缓存（见那里的说明） */
+static oih_mutex_t *s_cfg_mx;
+static app_saved_cfg_t s_cfg_cache[OIH_STORE_MAX_TOKENS];
+static int s_cfg_n;
+static bool s_cfg_valid;
+static uint32_t s_cfg_gen;
 
 oih_gateway_t *app_gateway(void)
 {
@@ -427,6 +433,7 @@ int app_gateway_start(void)
     if (!s_mx) {
         return -1;
     }
+    s_cfg_mx = oih_mutex_new(); /* 建不起来时 app_gateway_configs 每次直接读 NVS */
     /* 缓冲与上限的缺省值已经由 Kconfig 经编译定义写进 oih_config.h 的宏。
      * 栈要先定下来：没有外置内存时，缓冲放大多少要按栈占掉的片内开销来算。 */
     oih_gateway_config_init(&cfg);
@@ -609,22 +616,22 @@ static void logout_except(const char *keep)
     }
 }
 
-int app_gateway_configs(app_saved_cfg_t *out, int max)
+/* 已保存配置的列表（不含 online）。管理页每 5 秒问一次 /status，以前每次都从 NVS 重读全部 token
+ * 并逐个解析 JWT（几十次读 Flash，每次都关缓存、停掉用 PSRAM 栈的任务）。现在只在
+ * app_config_generation() 变了之后重读。 */
+static int configs_load(app_saved_cfg_t *out, int max)
 {
     char active[OIH_STORE_RUNID_CAP];
     char *token;
     int n, i, w = 0;
     int have = app_config_active_get(active);
 
-    if (max <= 0) {
-        return 0;
-    }
     if (have != 1) {
         active[0] = '\0';
     }
     token = (char *)malloc(OIH_STORE_TOKEN_CAP);
     if (!token) {
-        return 0;
+        return -1;
     }
     n = app_config_token_count();
     for (i = 0; i < n && w < max; i++) {
@@ -638,11 +645,41 @@ int app_gateway_configs(app_saved_cfg_t *out, int max)
         oih_strlcpy(out[w].host, sizeof(out[w].host), claims.host);
         out[w].tcp_port = claims.tcp_port;
         out[w].active = active[0] && strcmp(active, claims.run_id) == 0;
-        out[w].online = oih_gateway_is_online(s_gw, claims.run_id);
         w++;
     }
     free(token);
     return w;
+}
+
+int app_gateway_configs(app_saved_cfg_t *out, int max)
+{
+    uint32_t gen;
+    int i, n;
+
+    if (max <= 0) {
+        return 0;
+    }
+    if (!s_cfg_mx) {
+        /* 没有锁（创建失败）就不缓存 */
+        n = configs_load(out, max);
+    } else {
+        oih_mutex_lock(s_cfg_mx);
+        gen = app_config_generation();
+        if (!s_cfg_valid || s_cfg_gen != gen) {
+            n = configs_load(s_cfg_cache, OIH_STORE_MAX_TOKENS);
+            /* 读的过程中又有人写过：这份可以用，但不当作最新的记下 */
+            s_cfg_valid = n >= 0 && app_config_generation() == gen;
+            s_cfg_gen = gen;
+            s_cfg_n = n > 0 ? n : 0;
+        }
+        n = s_cfg_n < max ? s_cfg_n : max;
+        memcpy(out, s_cfg_cache, (size_t)n * sizeof(*out));
+        oih_mutex_unlock(s_cfg_mx);
+    }
+    for (i = 0; i < n; i++) {
+        out[i].online = oih_gateway_is_online(s_gw, out[i].run_id);
+    }
+    return n > 0 ? n : 0;
 }
 
 int app_gateway_use(const char *run_id, char *msg, size_t msgcap)

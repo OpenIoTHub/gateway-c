@@ -279,12 +279,24 @@ function renderNet() {
   if (st && fwPhase && fwPhase.phase === "error") st.textContent = fwStatusText(fwPhase);
   paintMask();
 }
+/* 设备在后台联网检查，接口立即返回上一次的结果；带 checking 时过几秒再问一次拿新结果。
+ * 还没有任何结果时仍显示「正在检查」。 */
+var fwCheckTries = 0;
 function checkFw() {
   if (fwBusy) return;
-  fetch("/api/firmware").then(function (r) { return r.json(); }).then(function (f) {
+  fetch("/api/firmware", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (f) {
     if (fwBusy) return;
-    fwInfo = f || {};
+    f = f || {};
+    var pending = f.checking && fwCheckTries < 20;
+    if (f.checking && !pending && !f.latest && !f.error) f.failed = true;
+    fwInfo = pending && !f.latest && !f.error ? null : f;
     renderNet();
+    if (pending) {
+      fwCheckTries++;
+      setTimeout(checkFw, 3000);
+    } else {
+      fwCheckTries = 0;
+    }
   }).catch(function () {
     if (fwBusy) return;
     fwInfo = { failed: true, update: false };

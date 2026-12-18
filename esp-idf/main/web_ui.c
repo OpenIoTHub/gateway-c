@@ -23,6 +23,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lwip/sockets.h"
 #include "qrcodegen.h"
 
 #include "app_config.h"
@@ -55,9 +56,14 @@ static const char *TAG = "web";
 
 static esp_err_t send_text(httpd_req_t *req, const char *status, const char *text)
 {
-    httpd_resp_set_status(req, status);
-    httpd_resp_set_type(req, "text/plain; charset=utf-8");
-    return httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
+    return oih_web_send_whole(req, status, "text/plain; charset=utf-8", NULL, text, strlen(text));
+}
+
+/* JSON 应答（不缓存）。status 为 NULL 时是 200。 */
+static esp_err_t send_json(httpd_req_t *req, const char *status, const char *json, size_t len)
+{
+    return oih_web_send_whole(req, status, "application/json; charset=utf-8", "Cache-Control: no-store\r\n", json,
+                              len);
 }
 
 /* 写操作的认证：未设置口令时放行。失败时已发送 401 应答。 */
@@ -76,8 +82,11 @@ static bool authorized(httpd_req_t *req)
         strncmp(got, "Basic ", 6) == 0 && strcmp(got + 6, expect) == 0) {
         return true;
     }
-    httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"OpenIoTHub gateway\"");
-    send_text(req, "401 Unauthorized", "需要认证：用户名 admin，密码为固件配置的管理口令");
+    {
+        static const char msg[] = "需要认证：用户名 admin，密码为固件配置的管理口令";
+        oih_web_send_whole(req, "401 Unauthorized", "text/plain; charset=utf-8",
+                           "WWW-Authenticate: Basic realm=\"OpenIoTHub gateway\"\r\n", msg, sizeof(msg) - 1);
+    }
     return false;
 }
 
@@ -137,17 +146,19 @@ static void qr_gateway_url(const char *run_id, const char *host, char *out, size
     }
 }
 
-/* 流式输出 SVG：边生成边用 chunked 编码发送，不为整张图分配一块连续内存 */
+/* 整张 SVG 先拼好再一次写出（通常 7–8 KB，超过 4 KB 的 malloc 落在 PSRAM）。以前每 512 字节一个 chunk，
+ * 每个 chunk 三次小 send，经网关代理时整张图要多等上百毫秒。 */
 static esp_err_t qr_get(httpd_req_t *req)
 {
     static const char tail[] = "\"/></svg>";
     app_server_info_t servers[CONFIG_OIH_MAX_SERVERS + 1];
-    char query[96], want[64] = "", content[384], buf[512];
+    char query[96], want[64] = "", content[384];
     uint8_t *qr, *tmp;
+    char *svg;
     int n = app_gateway_servers(servers, CONFIG_OIH_MAX_SERVERS + 1);
-    int i, pick = -1, size, dim, x, y;
-    size_t off = 0;
-    esp_err_t rc = ESP_OK;
+    int i, pick = -1, size, dim, x, y, dark = 0;
+    size_t off, cap;
+    esp_err_t rc;
 
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         httpd_query_key_value(query, "id", want, sizeof(want));
@@ -176,36 +187,37 @@ static esp_err_t qr_get(httpd_req_t *req)
     free(tmp);
     size = qrcodegen_getSize(qr);
     dim = size + 2 * QR_BORDER;
-
-    httpd_resp_set_type(req, "image/svg+xml");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    off = (size_t)snprintf(buf, sizeof(buf),
+    for (y = 0; y < size; y++) {
+        for (x = 0; x < size; x++) {
+            dark += qrcodegen_getModule(qr, x, y) ? 1 : 0;
+        }
+    }
+    /* 每个深色模块 "M%d,%dh1v1h-1z" 最多 16 字节（坐标不超过两位数） */
+    cap = 256 + (size_t)dark * 16 + sizeof(tail);
+    svg = (char *)malloc(cap);
+    if (!svg) {
+        free(qr);
+        return httpd_resp_send_500(req);
+    }
+    off = (size_t)snprintf(svg, cap,
                            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"300\" height=\"300\" viewBox=\"0 0 %d %d\" "
                            "shape-rendering=\"crispEdges\"><rect width=\"100%%\" height=\"100%%\" fill=\"#fff\"/>"
                            "<path fill=\"#000\" d=\"",
                            dim, dim);
-    for (y = 0; y < size && rc == ESP_OK; y++) {
-        for (x = 0; x < size && rc == ESP_OK; x++) {
-            if (!qrcodegen_getModule(qr, x, y)) {
-                continue;
+    for (y = 0; y < size; y++) {
+        for (x = 0; x < size && off + 17 < cap; x++) {
+            if (qrcodegen_getModule(qr, x, y)) {
+                off += (size_t)snprintf(svg + off, cap - off, "M%d,%dh1v1h-1z", x + QR_BORDER, y + QR_BORDER);
             }
-            if (off + 24 >= sizeof(buf)) {
-                rc = httpd_resp_send_chunk(req, buf, (ssize_t)off);
-                off = 0;
-            }
-            off += (size_t)snprintf(buf + off, sizeof(buf) - off, "M%d,%dh1v1h-1z", x + QR_BORDER, y + QR_BORDER);
         }
     }
     free(qr);
-    if (rc == ESP_OK && off > 0) {
-        rc = httpd_resp_send_chunk(req, buf, (ssize_t)off);
+    if (off + sizeof(tail) <= cap) {
+        memcpy(svg + off, tail, sizeof(tail) - 1);
+        off += sizeof(tail) - 1;
     }
-    if (rc == ESP_OK) {
-        rc = httpd_resp_send_chunk(req, tail, sizeof(tail) - 1);
-    }
-    if (rc == ESP_OK) {
-        rc = httpd_resp_send_chunk(req, NULL, 0); /* 结束 chunked 应答 */
-    }
+    rc = oih_web_send_whole(req, NULL, "image/svg+xml", "Cache-Control: no-store\r\n", svg, off);
+    free(svg);
     return rc;
 }
 
@@ -341,9 +353,7 @@ static esp_err_t status_get(httpd_req_t *req)
     if (!text) {
         return httpd_resp_send_500(req);
     }
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    rc = httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
+    rc = send_json(req, NULL, text, strlen(text));
     free(text);
     return rc;
 }
@@ -595,9 +605,7 @@ static esp_err_t firmware_get(httpd_req_t *req)
     if (fw_update_query(body, sizeof(body)) != ESP_OK) {
         return httpd_resp_send_500(req);
     }
-    httpd_resp_set_type(req, "application/json; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+    return send_json(req, NULL, body, strlen(body));
 }
 
 /* 离开页面再打开时用。不占升级任务的进度队列，只读最近一次阶段。 */
@@ -608,9 +616,7 @@ static esp_err_t ota_progress_get(httpd_req_t *req)
     if (fw_update_progress(body, sizeof(body)) != ESP_OK) {
         return httpd_resp_send_500(req);
     }
-    httpd_resp_set_type(req, "application/json; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_send(req, body, HTTPD_RESP_USE_STRLEN);
+    return send_json(req, NULL, body, strlen(body));
 }
 
 static esp_err_t ota_fetch_post(httpd_req_t *req)
@@ -704,9 +710,7 @@ static esp_err_t admin_scan_get(httpd_req_t *req)
     if (!json) {
         return httpd_resp_send_500(req);
     }
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    rc = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    rc = send_json(req, NULL, json, strlen(json));
     free(json);
     return rc;
 }
@@ -851,9 +855,7 @@ static esp_err_t access_log_get(httpd_req_t *req)
     if (!json) {
         return httpd_resp_send_500(req);
     }
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    rc = httpd_resp_send(req, json, (ssize_t)len);
+    rc = send_json(req, NULL, json, len);
     free(json);
     return rc;
 }
@@ -873,12 +875,7 @@ static esp_err_t send_cjson(httpd_req_t *req, const char *status, cJSON *obj)
     if (!text) {
         return httpd_resp_send_500(req);
     }
-    if (status) {
-        httpd_resp_set_status(req, status);
-    }
-    httpd_resp_set_type(req, "application/json; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    rc = httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
+    rc = send_json(req, status, text, strlen(text));
     free(text);
     return rc;
 }
@@ -1027,6 +1024,18 @@ static esp_err_t service_zbthread_scan_get(httpd_req_t *req)
 
 /* ---------------- 启动 ---------------- */
 
+/* 内置网页的连接关掉 Nagle。经网关代理访问时，对端是网关自己拨向本机的 lwIP 套接字：它的 ACK 要等
+ * TCP 快定时器（CONFIG_LWIP_TCP_TMR_INTERVAL）才发，开着 Nagle 时每条应答的后半段都要白等这么久。
+ * 应答在 oih_web_send_whole 里已经合成大块写出，不会因此变成一串小段。 */
+static esp_err_t web_sock_open(httpd_handle_t hd, int sockfd)
+{
+    int one = 1;
+
+    (void)hd;
+    setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    return ESP_OK;
+}
+
 esp_err_t web_ui_start(int port)
 {
     static const httpd_uri_t routes[] = {
@@ -1071,7 +1080,11 @@ esp_err_t web_ui_start(int port)
     cfg.server_port = (uint16_t)port;
     cfg.ctrl_port = (uint16_t)(ESP_HTTPD_DEF_CTRL_PORT + 1); /* 与配网模式的 httpd 错开（两者不同时运行，仅为清晰） */
     cfg.lru_purge_enable = true;
-    cfg.max_open_sockets = OIH_ESP_WEB_MAX_CONNS; /* 套接字留给转发的流；网关的名额已经扣掉这些 */
+    /* 浏览器对同一个地址最多并发 6 条保活连接，经网关代理时每条都是网关拨向这里的一条连接。
+     * 名额比这少时，每来一条新连接 LRU 就踢掉一条正在保活的，浏览器发到那条上的请求得不到应答、
+     * 要重新建连接重发（经代理就是再走一遍开流、拨号）。 */
+    cfg.max_open_sockets = OIH_ESP_WEB_MAX_CONNS; /* 网关自己的套接字名额已经扣掉这些 */
+    cfg.open_fn = web_sock_open;
     cfg.stack_size = 12288; /* 从服务器申请配置时，gRPC 客户端在这个任务里跑 */
     /* 这 12 KB 一直占着。芯片允许时放进 PSRAM；写 Flash 已改到片内线程，不会在关缓存时碰到这条栈。 */
     if (oih_pal_thread_stack_external()) {

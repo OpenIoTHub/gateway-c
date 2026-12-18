@@ -9,6 +9,17 @@
 static oih_store_t s_store;
 static oih_mutex_t *s_mx;
 static char s_uuid[OIH_STORE_UUID_LEN];
+static uint32_t s_gen; /* token 列表 / 当前登录的写入次数（原子访问） */
+
+static void bump_gen(void)
+{
+    __atomic_add_fetch(&s_gen, 1, __ATOMIC_RELEASE);
+}
+
+uint32_t app_config_generation(void)
+{
+    return __atomic_load_n(&s_gen, __ATOMIC_ACQUIRE);
+}
 
 int app_config_init(void)
 {
@@ -83,6 +94,7 @@ int app_config_token_put(const char *token, char run_id_out[OIH_STORE_RUNID_CAP]
     int rc;
     oih_mutex_lock(s_mx);
     rc = oih_store_token_put(&s_store, token, run_id_out, replaced);
+    bump_gen();
     oih_mutex_unlock(s_mx);
     return rc;
 }
@@ -92,6 +104,7 @@ int app_config_token_del(const char *run_id)
     int rc;
     oih_mutex_lock(s_mx);
     rc = oih_store_token_del(&s_store, run_id);
+    bump_gen();
     oih_mutex_unlock(s_mx);
     return rc;
 }
@@ -110,6 +123,7 @@ int app_config_active_set(const char *run_id)
     int rc;
     oih_mutex_lock(s_mx);
     rc = oih_store_active_set(&s_store, run_id);
+    bump_gen();
     oih_mutex_unlock(s_mx);
     return rc;
 }
@@ -137,6 +151,7 @@ int app_config_factory_reset(void)
     int rc;
     oih_mutex_lock(s_mx);
     rc = oih_store_factory_reset(&s_store);
+    bump_gen();
     oih_mutex_unlock(s_mx);
     return rc;
 }

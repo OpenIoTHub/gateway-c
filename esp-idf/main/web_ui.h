@@ -13,7 +13,8 @@
  *   POST /config_use         改用已保存的配置登录（旧的退出登录但仍保留）
  *   POST /cloud_login        向管理后端申请一份新配置并登录
  *   GET  /ota  POST /ota     固件升级（CONFIG_OIH_APP_OTA）：上传，或由设备从发布站点下载
- *   GET  /api/firmware       对照发布站点，JSON：current / latest / update
+ *   GET  /api/firmware       对照发布站点，JSON：current / latest / update。联网检查在后台做，立即返回
+ *                            上一次的结果；检查还在进行时带 checking: true，稍后再问
  *   GET  /ota/progress       正在进行的下载或写入。没有进行中的任务时 busy 为 false
  *   POST /ota/fetch          下载发布固件并写入。应答是一行一个 JSON 的进度
  *                            （check / download / downloaded / write / done / error）

@@ -56,7 +56,14 @@ static const char *TAG = "fw";
 
 #define INDEX_MAX (16 * 1024)
 #define READ_CHUNK 2048
-#define QUERY_CACHE_US (60LL * 1000000LL)
+/* 管理页的「检查更新」在后台任务里做（DNS + TLS 握手 + 下载清单，好网络下也要 1.5–4 秒）：
+ * httpd 只有一个任务，以前在它里面同步检查时，这几秒里状态轮询、页面资源和经网关代理来的请求全都排队，
+ * 页面每打开一次（缓存过期后）就卡一下。成功的结果留 10 分钟，失败的 1 分钟后才再试。 */
+#define QUERY_CACHE_US (10LL * 60LL * 1000000LL)
+#define QUERY_RETRY_US (60LL * 1000000LL)
+/* 后台检查的优先级低于 httpd 与网关线程（CONFIG_OIH_TASK_PRIORITY，缺省 5）：单核芯片上握手的
+ * 几秒计算只用空闲的 CPU，不拖慢正在转发的流和网页。 */
+#define QUERY_TASK_PRIO 2
 /* 信号差的 Wi-Fi 上 TCP 会因为重传退避停几十秒，先在同一条连接上等。停太久或断开才重新连接，
  * 用 Range 从已写入处续传；发布站（Cloudflare Pages）不认 Range，重连等于从头再下一遍，所以宁可多等。
  * 连着这么多次连接都没带来新数据才算失败。 */
@@ -65,9 +72,13 @@ static const char *TAG = "fw";
 #define RESUME_MAX 8
 
 static int s_busy;
-static int s_cache_ok;
+/* 最近一次检查的结果（成功或失败都留着），由 s_cache_lock 保护 */
+static portMUX_TYPE s_cache_lock = portMUX_INITIALIZER_UNLOCKED;
+static int s_cache_ok;   /* s_cache 里有结果 */
+static int s_cache_good; /* 那次检查成功（决定留多久） */
 static int64_t s_cache_us;
 static char s_cache[384];
+static int s_query_running; /* 后台检查任务在跑（受 s_cache_lock 保护） */
 
 /* 升级进度。网页在 httpd 任务里把这些行分块写回浏览器，下载本身在另一任务。 */
 #define FW_NOTE_LEN 192
@@ -345,7 +356,7 @@ static int resolve_index_url(const char *base_url, const char *flash_key, char *
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
-/* 页面查询只试一次（期间 httpd 在等）；真要升级时多试几次，免得一次卡住的请求就让升级失败。 */
+/* 后台检查只试一次（页面会再问）；真要升级时多试几次，免得一次卡住的请求就让升级失败。 */
 static esp_err_t load_offer(oih_fw_offer_t *offer, char *err, size_t errcap, int tries)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
@@ -390,27 +401,31 @@ static esp_err_t load_offer(oih_fw_offer_t *offer, char *err, size_t errcap, int
     return ESP_OK;
 }
 
-static esp_err_t do_query(char *out, size_t cap)
+/* 检查一次并把结果（成功或失败）记进 s_cache。只在后台检查任务里调用。 */
+static void do_query(void)
 {
     const esp_app_desc_t *desc = esp_app_get_description();
     oih_fw_offer_t offer;
     char err[64];
+    char out[sizeof(s_cache)];
     esp_err_t rc;
+    int good;
 
     err[0] = '\0';
     rc = load_offer(&offer, err, sizeof(err), 1);
-    if (rc != ESP_OK) {
-        offer_json(desc->version, NULL, err[0] ? err : "暂时无法检查更新", out, cap);
-        return ESP_OK;
+    good = rc == ESP_OK;
+    if (good) {
+        offer_json(desc->version, &offer, "", out, sizeof(out));
+        ESP_LOGI(TAG, "发布版本 %s，%s", offer.version, offer.update ? "可更新" : "已是最新");
+    } else {
+        offer_json(desc->version, NULL, err[0] ? err : "暂时无法检查更新", out, sizeof(out));
     }
-    offer_json(desc->version, &offer, "", out, cap);
-    if (strlen(out) + 1 <= sizeof(s_cache)) {
-        memcpy(s_cache, out, strlen(out) + 1);
-        s_cache_us = esp_timer_get_time();
-        s_cache_ok = 1;
-    }
-    ESP_LOGI(TAG, "发布版本 %s，%s", offer.version, offer.update ? "可更新" : "已是最新");
-    return ESP_OK;
+    portENTER_CRITICAL(&s_cache_lock);
+    memcpy(s_cache, out, sizeof(s_cache));
+    s_cache_us = esp_timer_get_time();
+    s_cache_good = good;
+    s_cache_ok = 1;
+    portEXIT_CRITICAL(&s_cache_lock);
 }
 
 /* 写 Flash 关缓存。参数先抄进片内栈再调用，缓冲本身也必须在片内。 */
@@ -698,7 +713,9 @@ static esp_err_t do_apply(char *msg, size_t cap)
 #endif
     esp_err_t rc;
 
+    portENTER_CRITICAL(&s_cache_lock);
     s_cache_ok = 0;
+    portEXIT_CRITICAL(&s_cache_lock);
     err[0] = '\0';
     publish_phase("check", -1, NULL, 0, ESP_OK);
     rc = load_offer(&offer, err, sizeof(err), 3);
@@ -746,24 +763,15 @@ static esp_err_t do_apply(char *msg, size_t cap)
     return rc;
 }
 
-typedef struct {
-    int op; /* 0 查询，1 下载写入 */
-    char *buf;
-    size_t cap;
-    esp_err_t err;
-    SemaphoreHandle_t done;
-} fw_job_t;
-
-static void fw_worker(void *arg)
+/* 后台检查更新。栈在片内（xTaskCreate 的缺省），TLS 握手的栈和云端登录同一量级；跑完自己删掉。 */
+static void query_worker(void *arg)
 {
-    fw_job_t *job = (fw_job_t *)arg;
-
-    job->err = do_query(job->buf, job->cap);
-    xSemaphoreGive(job->done);
-    /* 停在这里，等创建者用 vTaskDeleteWithCaps 回收片内栈。 */
-    for (;;) {
-        vTaskSuspend(NULL);
-    }
+    (void)arg;
+    do_query();
+    portENTER_CRITICAL(&s_cache_lock);
+    s_query_running = 0;
+    portEXIT_CRITICAL(&s_cache_lock);
+    vTaskDelete(NULL);
 }
 
 static char s_apply_msg[160];
@@ -793,66 +801,83 @@ static void notes_stop(void)
     s_worker = NULL;
 }
 
-static esp_err_t run_job(int op, char *buf, size_t cap)
+/* 在 JSON 对象末尾加上 "checking":true：页面过一会儿再问。放不下就原样返回。 */
+static void mark_checking(char *out, size_t cap)
 {
-    fw_job_t job;
-    TaskHandle_t task = NULL;
-    const esp_app_desc_t *desc = esp_app_get_description();
+    static const char flag[] = ",\"checking\":true}";
+    size_t len = strlen(out);
 
-    memset(&job, 0, sizeof(job));
-    job.op = op;
-    job.buf = buf;
-    job.cap = cap;
-    job.err = ESP_FAIL;
-    job.done = xSemaphoreCreateBinary();
-    if (!job.done) {
-        if (op == 0) {
-            offer_json(desc->version, NULL, "内存不足，无法下载固件", buf, cap);
-            return ESP_OK;
-        }
-        set_msg(buf, cap, "内存不足，无法下载固件");
-        return ESP_ERR_NO_MEM;
+    if (len > 0 && out[len - 1] == '}' && len - 1 + sizeof(flag) <= cap) {
+        memcpy(out + len - 1, flag, sizeof(flag));
     }
-    /* TLS 握手的栈和云端登录同一量级。只在这一次检查或升级里占用，放在片内，写 Flash 时碰不到 PSRAM。 */
-    if (xTaskCreateWithCaps(fw_worker, "fw_upd", 12288, &job, 5, &task, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
-        vSemaphoreDelete(job.done);
-        ESP_LOGW(TAG, "升级任务创建失败");
-        if (op == 0) {
-            offer_json(desc->version, NULL, "内存不足，无法下载固件", buf, cap);
-            return ESP_OK;
-        }
-        set_msg(buf, cap, "内存不足，无法下载固件");
-        return ESP_ERR_NO_MEM;
-    }
-    xSemaphoreTake(job.done, portMAX_DELAY);
-    vTaskDelay(pdMS_TO_TICKS(10)); /* 等工作任务进入 vTaskSuspend，再删掉它的片内栈 */
-    vTaskDeleteWithCaps(task);
-    vSemaphoreDelete(job.done);
-    return job.err;
 }
 
 esp_err_t fw_update_query(char *out, size_t cap)
 {
-    int64_t now;
+    const esp_app_desc_t *desc = esp_app_get_description();
+    char cached[sizeof(s_cache)];
+    int have, good, start = 0, running;
+    int64_t now, age = 0;
 
     if (!out || cap < 80) {
         return ESP_ERR_INVALID_ARG;
     }
     now = esp_timer_get_time();
-    if (s_cache_ok && now >= s_cache_us && now - s_cache_us < QUERY_CACHE_US && strlen(s_cache) + 1 <= cap) {
-        memcpy(out, s_cache, strlen(s_cache) + 1);
-        return ESP_OK;
+    portENTER_CRITICAL(&s_cache_lock);
+    have = s_cache_ok;
+    good = s_cache_good;
+    if (have) {
+        age = now >= s_cache_us ? now - s_cache_us : 0;
+        memcpy(cached, s_cache, sizeof(cached));
     }
-    return run_job(0, out, cap);
+    /* 没有结果或结果过了期：在后台再查一次。正在升级时不查（两次 TLS 同时跑太吃片内内存）。 */
+    if ((!have || age >= (good ? QUERY_CACHE_US : QUERY_RETRY_US)) && !s_query_running && !s_busy) {
+        s_query_running = 1;
+        start = 1;
+    }
+    running = s_query_running;
+    portEXIT_CRITICAL(&s_cache_lock);
+
+    if (start && xTaskCreatePinnedToCore(query_worker, "fw_chk", 12288, NULL, QUERY_TASK_PRIO, NULL, tskNO_AFFINITY) !=
+                     pdPASS) {
+        portENTER_CRITICAL(&s_cache_lock);
+        s_query_running = 0;
+        portEXIT_CRITICAL(&s_cache_lock);
+        running = 0;
+        ESP_LOGW(TAG, "检查更新的任务创建失败");
+        if (!have) {
+            offer_json(desc->version, NULL, "内存不足，无法检查更新", out, cap);
+            return ESP_OK;
+        }
+    }
+    /* 不等检查结束：先给上一次的结果（没有就给空结果），检查还在进行时标上 checking */
+    if (have && strlen(cached) < cap) {
+        memcpy(out, cached, strlen(cached) + 1);
+    } else {
+        offer_json(desc->version, NULL, "", out, cap);
+    }
+    if (running) {
+        mark_checking(out, cap);
+    }
+    return ESP_OK;
 }
 
 esp_err_t fw_update_begin(char *msg, size_t cap)
 {
+    int checking;
+
     if (!msg || cap < 16) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s_busy) {
         set_msg(msg, cap, "正在升级，请稍候");
+        return ESP_ERR_INVALID_STATE;
+    }
+    portENTER_CRITICAL(&s_cache_lock);
+    checking = s_query_running;
+    portEXIT_CRITICAL(&s_cache_lock);
+    if (checking) {
+        set_msg(msg, cap, "正在检查更新，请稍候再试");
         return ESP_ERR_INVALID_STATE;
     }
     s_notes = xQueueCreate(8, sizeof(fw_note_t));

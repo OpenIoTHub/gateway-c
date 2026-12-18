@@ -84,8 +84,10 @@ int oih_esp_igmp_leave(int fd, const uint8_t group[4], const uint8_t ifaddr[4]);
 
 /* ---- 不经网关名额的套接字 ----
  * 内置网页（esp_http_server）同时保持的连接数。它另外固定占 3 个：监听、控制口的收和发。
- * 检查、下载固件的 HTTPS 客户端再占 1 个。oih_pal_socket_budget 从 lwIP 的套接字表里扣掉这些。 */
-#define OIH_ESP_WEB_MAX_CONNS   3
+ * 检查、下载固件的 HTTPS 客户端再占 1 个。oih_pal_socket_budget 从 lwIP 的套接字表里扣掉这些。
+ * 网页连接数要盖住浏览器对同一地址的 6 条并发连接再留一条余量：以前只有 3 条时，页面一并发
+ * LRU 就不停踢掉保活连接，实测一半的请求要重建连接重发。 */
+#define OIH_ESP_WEB_MAX_CONNS   7
 #define OIH_ESP_WEB_FIXED_SOCKS 3
 #define OIH_ESP_FW_CLIENT_SOCKS 1
 
