@@ -37,6 +37,7 @@
 #include "factory_reset.h"
 #include "mdns_svc.h"
 #include "net.h"
+#include "ota_verify.h"
 #include "oih/oih_config.h"
 #include "oih/oih_log.h"
 #include "oih/oih_net.h"
@@ -52,6 +53,137 @@
 #include "web_ui.h"
 
 static const char *TAG = "main";
+
+static oih_ota_verify_t s_ota_verify;
+static char s_ota_state_str[20] = "undefined";
+static char s_ota_last_invalid[20];
+static bool s_web_ui_ok;
+static bool s_hw_services_started;
+
+const char *app_ota_state_str(void)
+{
+    return s_ota_state_str;
+}
+
+const char *app_ota_last_invalid_label(void)
+{
+    return s_ota_last_invalid;
+}
+
+static void ota_boot_init(void)
+{
+    bool pending = false;
+
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *invalid = esp_ota_get_last_invalid_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+
+    if (invalid && invalid->label[0] != '\0') {
+        strlcpy(s_ota_last_invalid, invalid->label, sizeof(s_ota_last_invalid));
+        ESP_LOGW(TAG, "检测到分区 %s 的上次 OTA 固件启动或自检异常，已自动回滚到分区 %s 运行",
+                 invalid->label, running ? running->label : "?");
+    }
+    if (running && esp_ota_get_state_partition(running, &state) == ESP_OK) {
+        switch (state) {
+        case ESP_OTA_IMG_PENDING_VERIFY:
+            pending = true;
+            strlcpy(s_ota_state_str, "pending_verify", sizeof(s_ota_state_str));
+            ESP_LOGW(TAG, "OTA 新固件首次启动（分区 %s，待自检确认；启动或观察期内异常将自动回滚到旧固件，可回滚：%s）",
+                     running->label, esp_ota_check_rollback_is_possible() ? "是" : "否");
+            break;
+        case ESP_OTA_IMG_VALID:
+            strlcpy(s_ota_state_str, "valid", sizeof(s_ota_state_str));
+            break;
+        case ESP_OTA_IMG_NEW:
+            strlcpy(s_ota_state_str, "new", sizeof(s_ota_state_str));
+            break;
+        default:
+            strlcpy(s_ota_state_str, "undefined", sizeof(s_ota_state_str));
+            break;
+        }
+    }
+#endif
+    oih_ota_verify_init(&s_ota_verify, pending, 0);
+}
+
+/* 新固件处于待验证状态且启动或自检报错时，主动标记当前分区无效并立刻切回旧固件分区运行。
+ * 仅在没有可回滚的旧分区时才会返回，交由调用方走常规重启/兜底流程。 */
+static void ota_rollback_if_pending(const char *reason)
+{
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    if (s_ota_verify.pending && !s_ota_verify.confirmed) {
+        esp_err_t err;
+        ESP_LOGE(TAG, "OTA 新固件运行报错（%s），自动切回旧固件并重启…", reason ? reason : "unknown");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        err = esp_ota_mark_app_invalid_rollback_and_reboot();
+        ESP_LOGE(TAG, "无法回滚到旧固件（%s），将走常规重启流程", esp_err_to_name(err));
+    }
+#else
+    (void)reason;
+#endif
+}
+
+static void start_optional_hw_services(void)
+{
+    if (s_hw_services_started) {
+        return;
+    }
+    s_hw_services_started = true;
+    svc_espcam_init();
+    svc_nas_init();
+    svc_zbthread_init();
+}
+
+static void ota_verify_maintain(void)
+{
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    app_server_info_t servers[CONFIG_OIH_MAX_SERVERS + 1];
+    oih_ota_health_t h;
+    oih_ota_verdict_t verdict;
+    uint32_t alive = 0, peak = 0, failed = 0;
+    int i, n;
+
+    if (!s_ota_verify.pending || s_ota_verify.confirmed) {
+        return;
+    }
+    memset(&h, 0, sizeof(h));
+    h.now_ms = oih_pal_now_ms();
+    h.net_up = net_has_ip();
+    h.gateway_running = app_gateway() != NULL;
+    h.web_ui_running = s_web_ui_ok;
+    oih_esp_thread_counts(&alive, &peak, &failed);
+    h.thread_failures = failed;
+    h.internal_free = oih_esp_mem_free(0);
+
+    n = app_gateway_servers(servers, CONFIG_OIH_MAX_SERVERS + 1);
+    h.has_servers = n > 0;
+    for (i = 0; i < n; i++) {
+        if (servers[i].online) {
+            h.any_server_online = true;
+            break;
+        }
+    }
+
+    verdict = oih_ota_verify_step(&s_ota_verify, &h);
+    if (verdict == OIH_OTA_VERDICT_ROLLBACK) {
+        ota_rollback_if_pending(s_ota_verify.fail_reason);
+    } else if (verdict == OIH_OTA_VERDICT_CONFIRM) {
+        esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+        if (err == ESP_OK) {
+            strlcpy(s_ota_state_str, "valid", sizeof(s_ota_state_str));
+            ESP_LOGI(TAG, "OTA 新固件自检通过（稳定运行 %u 秒%s），已确认有效并取消回滚",
+                     (unsigned)((h.now_ms - s_ota_verify.start_ms) / 1000u),
+                     h.any_server_online ? "，服务器已在线" : "");
+        } else {
+            ESP_LOGW(TAG, "确认 OTA 有效失败：%s", esp_err_to_name(err));
+        }
+        /* 先确认核心网关、管理网页与本次 OTA 有效，再启动可选的外设硬件服务（ESPCAM / 迷你 NAS / ZigBee），
+         * 避免外设引脚配置错误或硬件异常误触发 OTA 回滚。 */
+        start_optional_hw_services();
+    }
+#endif
+}
 
 #if CONFIG_OIH_APP_SNTP
 static void on_time_sync(struct timeval *tv)
@@ -164,16 +296,29 @@ static void bring_up_network(void)
         provisioning_run(have ? CONFIG_OIH_APP_PROV_TIMEOUT_SEC : 0);
     }
     if (!have) {
+        if (s_ota_verify.pending && why == 0) {
+            ota_rollback_if_pending("未读取到已保存的 Wi-Fi 凭据");
+        }
         ESP_LOGI(TAG, "没有 Wi-Fi 凭据，进入配网模式");
         provisioning_run(0);
     }
     /* 正常路径把本次开机用不到的蓝牙内存还给网关（打开 ble 能力时 BLE 控制器留给它），必须在 esp_wifi_init 之前。 */
     prov_ble_release_unused();
-    ESP_ERROR_CHECK(net_wifi_start(ssid, pass));
-    if (CONFIG_OIH_APP_WIFI_FALLBACK_SEC > 0 && stored) {
-        if (!net_wait_ip_persistent(CONFIG_OIH_APP_WIFI_FALLBACK_SEC * 1000)) {
+    {
+        esp_err_t err = net_wifi_start(ssid, pass);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Wi-Fi 初始化失败：%s", esp_err_to_name(err));
+            ota_rollback_if_pending("Wi-Fi 初始化失败");
+            ESP_ERROR_CHECK(err);
+        }
+    }
+    if ((CONFIG_OIH_APP_WIFI_FALLBACK_SEC > 0 && stored) || s_ota_verify.pending) {
+        int wait_sec = CONFIG_OIH_APP_WIFI_FALLBACK_SEC > 0 ? CONFIG_OIH_APP_WIFI_FALLBACK_SEC : 60;
+        if (!net_wait_ip_persistent(wait_sec * 1000)) {
+            /* OTA 待验证期联网超时：直接回滚旧固件，不写 PROV_BOOT_FALLBACK 以免污染旧固件启动。 */
+            ota_rollback_if_pending("Wi-Fi 联网超时");
             prov_boot_request_fallback();
-            ESP_LOGW(TAG, "%d 秒内没有连上 Wi-Fi，重启进入配网模式", CONFIG_OIH_APP_WIFI_FALLBACK_SEC);
+            ESP_LOGW(TAG, "%d 秒内没有连上 Wi-Fi，重启进入配网模式", wait_sec);
             esp_restart();
         }
     } else {
@@ -194,9 +339,23 @@ static void bring_up_network(void)
 
 static void bring_up_network(void)
 {
+    esp_err_t err;
+
     prov_ble_release_unused();
-    ESP_ERROR_CHECK(net_eth_start());
-    net_wait_ip(-1);
+    err = net_eth_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "以太网初始化失败：%s", esp_err_to_name(err));
+        ota_rollback_if_pending("以太网初始化失败");
+        ESP_ERROR_CHECK(err);
+    }
+    if (s_ota_verify.pending) {
+        if (!net_wait_ip(30000)) {
+            ota_rollback_if_pending("以太网联网超时");
+            esp_restart();
+        }
+    } else {
+        net_wait_ip(-1);
+    }
 }
 
 #endif
@@ -215,9 +374,11 @@ void app_main(void)
 #if CONFIG_LOG_DEFAULT_LEVEL >= 4
     oih_log_set_level(OIH_LOG_DEBUG);
 #endif
+    ota_boot_init();
 
     if (app_config_init() != 0) {
         ESP_LOGE(TAG, "NVS 初始化失败，5 秒后重启");
+        ota_rollback_if_pending("NVS 初始化失败");
         vTaskDelay(pdMS_TO_TICKS(5000));
         esp_restart();
     }
@@ -230,21 +391,26 @@ void app_main(void)
 
     if (app_gateway_start() != 0) {
         ESP_LOGE(TAG, "网关核心启动失败（内存不足），5 秒后重启");
+        ota_rollback_if_pending("网关核心启动失败");
         vTaskDelay(pdMS_TO_TICKS(5000));
         esp_restart();
     }
-    web_ui_start(app_config_http_port());
+    if (web_ui_start(app_config_http_port()) != ESP_OK) {
+        ESP_LOGE(TAG, "内置管理网页启动失败，5 秒后重启");
+        ota_rollback_if_pending("内置管理网页启动失败");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        esp_restart();
+    }
+    s_web_ui_ok = true;
     mdns_gen = app_gateway_generation();
     mdns_svc_refresh();
 
-    /* 先确认核心网关、管理网页与本次 OTA 有效，再启动可选的内置硬件服务（ESPCAM / 迷你 NAS），
-     * 避免外设配置错误或硬件异常阻断核心系统运行或误触发 OTA 回滚。 */
-#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
-    esp_ota_mark_app_valid_cancel_rollback();
-#endif
-    svc_espcam_init();
-    svc_nas_init();
-    svc_zbthread_init();
+    if (s_ota_verify.pending) {
+        /* OTA 首次启动：进入自检观察期，待联网、网关核心、管理网页和片内内存均稳定后再确认有效并启动外设服务。 */
+        s_ota_verify.start_ms = oih_pal_now_ms();
+    } else {
+        start_optional_hw_services();
+    }
     log_stats();
     last_stats_ms = oih_pal_now_ms();
 
@@ -256,6 +422,7 @@ void app_main(void)
         net_maintain();
         svc_guard_esp_maintain();
         app_gateway_maintain_low_mem();
+        ota_verify_maintain();
         gen = app_gateway_generation();
         if (gen != mdns_gen) {
             mdns_gen = gen;

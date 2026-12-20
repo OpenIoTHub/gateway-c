@@ -37,6 +37,7 @@
 #include "autosetup.h"
 #endif
 #include "net.h"
+#include "ota_verify.h"
 #include "prov_boot.h"
 #include "prov_env.h"
 #include "svc_espcam.h"
@@ -303,6 +304,15 @@ static esp_err_t status_get(httpd_req_t *req)
 #else
     cJSON_AddBoolToObject(root, "ota", 0);
 #endif
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    cJSON_AddBoolToObject(root, "ota_rollback", 1);
+#else
+    cJSON_AddBoolToObject(root, "ota_rollback", 0);
+#endif
+    cJSON_AddStringToObject(root, "ota_state", app_ota_state_str());
+    if (app_ota_last_invalid_label()[0] != '\0') {
+        cJSON_AddStringToObject(root, "ota_last_invalid", app_ota_last_invalid_label());
+    }
     add_supported_services_array(root, "supported_services");
 
     arr = cJSON_AddArrayToObject(root, "servers");
@@ -1020,6 +1030,15 @@ static esp_err_t services_supported_get(httpd_req_t *req)
 #else
     cJSON_AddBoolToObject(root, "ota", 0);
 #endif
+#if CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    cJSON_AddBoolToObject(root, "ota_rollback", 1);
+#else
+    cJSON_AddBoolToObject(root, "ota_rollback", 0);
+#endif
+    cJSON_AddStringToObject(root, "ota_state", app_ota_state_str());
+    if (app_ota_last_invalid_label()[0] != '\0') {
+        cJSON_AddStringToObject(root, "ota_last_invalid", app_ota_last_invalid_label());
+    }
     add_supported_services_array(root, "services");
     return send_cjson(req, "200 OK", root);
 }

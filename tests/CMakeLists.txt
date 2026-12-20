@@ -71,6 +71,11 @@ oih_add_test(test_zbthread_cfg
     ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_guard.c)
 target_include_directories(test_zbthread_cfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
 
+# ESP32 OTA 新固件自检与自动回滚判定状态机：纯 C99，不依赖 ESP-IDF
+oih_add_test(test_ota_verify
+    ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/ota_verify.c)
+target_include_directories(test_ota_verify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main)
+
 # ESP32 内置 IEEE 802.15.4 Spinel/HDLC-Lite RCP 协议引擎：纯 C99，不依赖 ESP-IDF
 oih_add_test(test_zbthread_spinel
     ${CMAKE_CURRENT_SOURCE_DIR}/../esp-idf/main/svc_zbthread_spinel.c)
