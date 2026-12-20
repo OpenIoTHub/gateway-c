@@ -140,6 +140,26 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
         OIH_LOGW(TAG, "P2P 已被禁用");
         goto fail;
     }
+    /* 无外置 PSRAM 时，一条 P2P 会话（FEC 编码缓冲 ~19.5 KiB + KCP 状态与线程 ~15 KiB + yamux 两个线程与缓冲
+     * ~10 KiB + 保底 KCP 队列 ~11.5 KiB）远大于普通转发流的 stream_need。访问端往往同时并发发起 dial 与
+     * listener 两条 P2P 竞速：把预留原子升到实际开销，避免两条同时落地把片内堆打穿。 */
+    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+        size_t fec_enc = (gw->cfg.kcp.data_shards > 0 && gw->cfg.kcp.parity_shards > 0)
+                             ? (size_t)(gw->cfg.kcp.data_shards + gw->cfg.kcp.parity_shards) * OIH_FEC_MTU_LIMIT
+                             : 0u;
+        size_t fec_dec = gw->cfg.kcp.fec_recover ? 3u * fec_enc : 0u;
+        size_t kcp_stack = gw->cfg.kcp.thread_stack ? gw->cfg.kcp.thread_stack : 4096u;
+        size_t ymx_stack = gw->cfg.mux.thread_stack ? gw->cfg.mux.thread_stack : 4096u;
+        size_t p2p_need = fec_enc + fec_dec + 10240u + (kcp_stack + 512u) + 2u * (ymx_stack + 512u) + 2048u +
+                          oih_kcp_tight_mem(&gw->cfg.kcp);
+        /* 建起 P2P 后至少还要放得下它上面的一条流，否则访问端切到 P2P 反而每条流都卡超时。 */
+        if (!oih_gw_mem_upgrade(gw, resv, p2p_need, gw->cfg.mem.stream_need)) {
+            OIH_LOGW(TAG, "片内内存不足，跳过 P2P 会话（空闲 %lu，需要 %lu + 单流 %lu + 余量 %lu）",
+                     (unsigned long)gw->cfg.mem.available(gw->cfg.mem.user), (unsigned long)p2p_need,
+                     (unsigned long)gw->cfg.mem.stream_need, (unsigned long)gw->cfg.mem.reserve);
+            goto fail;
+        }
+    }
     OIH_LOGI(TAG, "%s", as_server ? "作为listener方式从洞中获取kcp连接" : "作为dial方式从洞中创建kcp连接");
     if (peer_port <= 0 || peer_port > 65535 || oih_addr_parse(peer_ip, (uint16_t)peer_port, &peer) != OIH_OK) {
         OIH_LOGW(TAG, "对端外网地址非法: %s:%d", peer_ip, peer_port);

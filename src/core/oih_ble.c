@@ -1553,7 +1553,13 @@ bool oih_ble_serve(oih_gateway_t *gw, oih_ble_hub_t *hub, oih_stream_t *io, cons
         return false;
     }
     why_buf[0] = '\0';
+    if (oih_ble_acquire(why_buf, sizeof(why_buf)) != OIH_OK) {
+        fail_reply(gw, io, why_buf[0] ? why_buf : "bluetooth is not available right now");
+        return false;
+    }
+    why_buf[0] = '\0';
     if (!oih_ble_ready(why_buf, sizeof(why_buf))) {
+        oih_ble_release();
         fail_reply(gw, io, why_buf[0] ? why_buf : "bluetooth is not available right now");
         return false;
     }
@@ -1565,6 +1571,7 @@ bool oih_ble_serve(oih_gateway_t *gw, oih_ble_hub_t *hub, oih_stream_t *io, cons
         if (c) {
             free(c);
         }
+        oih_ble_release();
         fail_reply(gw, io, "out of memory");
         return false;
     }
@@ -1575,14 +1582,16 @@ bool oih_ble_serve(oih_gateway_t *gw, oih_ble_hub_t *hub, oih_stream_t *io, cons
     if (oih_msg_write_json_response(io, 0, "Success", "{}") != OIH_OK) {
         oih_cond_free(c->cond);
         free(c);
+        oih_ble_release();
         oih_stream_destroy(io);
         return true;
     }
-    writer = oih_thread_create(writer_thread, c, gw->cfg.handler_stack);
+    writer = oih_thread_create(writer_thread, c, 0);
     if (!writer) {
         OIH_LOGW(TAG, "写线程起不来，关闭 ble 流");
         oih_cond_free(c->cond);
         free(c);
+        oih_ble_release();
         oih_stream_destroy(io);
         return true;
     }
@@ -1647,6 +1656,7 @@ bool oih_ble_serve(oih_gateway_t *gw, oih_ble_hub_t *hub, oih_stream_t *io, cons
         free(o);
     }
     oih_mutex_unlock(hub->mx);
+    oih_ble_release();
     if (c->dropped > 0) {
         OIH_LOGI(TAG, "ble 流结束（读不动时丢掉了 %lu 条广播）", (unsigned long)c->dropped);
     } else {

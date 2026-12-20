@@ -684,8 +684,21 @@ static cJSON *addr_array(const uint8_t *addrs, int n, size_t width, uint8_t fami
 
 int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array)
 {
-    char name[MDNS_MAX_WIRE * 4 + 8], host[MDNS_MAX_WIRE * 4 + 8];
+    struct {
+        char name[MDNS_MAX_WIRE * 4 + 8];
+        char host[MDNS_MAX_WIRE * 4 + 8];
+        char esc[1280]; /* 一条 TXT 最长 255 字节，转义后不超过 255×4 */
+    } *scratch;
     int added = 0, i, k;
+
+    if (m->n_insts <= 0) {
+        return 0;
+    }
+    /* 三块转义缓冲合计约 3.3 KiB，放堆上避免在嵌入式处理线程栈上打穿栈保护。 */
+    scratch = malloc(sizeof(*scratch));
+    if (!scratch) {
+        return 0;
+    }
 
     for (i = 0; i < m->n_insts; i++) {
         const mdns_inst_t *inst = &m->insts[i];
@@ -697,7 +710,7 @@ int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array)
 
         if (m->enumerate) {
             /* 只有 PTR：名字是服务类型的全名（去掉末尾的点） */
-            dname_to_text(inst->name.wire, inst->name.len, name, sizeof(name));
+            dname_to_text(inst->name.wire, inst->name.len, scratch->name, sizeof(scratch->name));
         } else {
             srv = find_srv(m, &inst->name);
             if (srv) {
@@ -710,32 +723,31 @@ int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array)
             txt = find_txt(m, &inst->name);
             /* 实例名 = 全名去掉 ".<service>.<domain>." */
             if (dname_has_suffix(&inst->name, &m->qname, &prefix) && prefix > 0) {
-                dname_to_text(inst->name.wire, prefix, name, sizeof(name));
+                dname_to_text(inst->name.wire, prefix, scratch->name, sizeof(scratch->name));
             } else {
-                dname_to_text(inst->name.wire, inst->name.len, name, sizeof(name));
+                dname_to_text(inst->name.wire, inst->name.len, scratch->name, sizeof(scratch->name));
             }
-            dname_to_text(srv->target.wire, srv->target.len, host, sizeof(host));
+            dname_to_text(srv->target.wire, srv->target.len, scratch->host, sizeof(scratch->host));
         }
-        nlen = strlen(name);
-        if (nlen > 0 && name[nlen - 1] == '.') {
-            name[nlen - 1] = '\0';
+        nlen = strlen(scratch->name);
+        if (nlen > 0 && scratch->name[nlen - 1] == '.') {
+            scratch->name[nlen - 1] = '\0';
         }
 
         o = cJSON_CreateObject();
         if (!o) {
             break;
         }
-        cJSON_AddStringToObject(o, "name", name);
+        cJSON_AddStringToObject(o, "name", scratch->name);
         cJSON_AddStringToObject(o, "type", m->service);
         cJSON_AddStringToObject(o, "domain", m->domain);
-        cJSON_AddStringToObject(o, "hostname", srv ? host : "");
+        cJSON_AddStringToObject(o, "hostname", srv ? scratch->host : "");
         cJSON_AddNumberToObject(o, "port", srv ? srv->port : 0);
         if (txt && txt->n > 0) {
             text = cJSON_CreateArray();
             for (k = 0; k < txt->n; k++) {
-                char esc[1280]; /* 一条 TXT 最长 255 字节，转义后不超过 255×4 */
-                escape_text(txt->strs[k], esc, sizeof(esc), false);
-                cJSON_AddItemToArray(text, cJSON_CreateString(esc));
+                escape_text(txt->strs[k], scratch->esc, sizeof(scratch->esc), false);
+                cJSON_AddItemToArray(text, cJSON_CreateString(scratch->esc));
             }
         } else {
             text = cJSON_CreateNull();
@@ -748,6 +760,7 @@ int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array)
         cJSON_AddItemToArray(array, o);
         added++;
     }
+    free(scratch);
     return added;
 }
 

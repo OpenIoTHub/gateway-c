@@ -2103,6 +2103,50 @@ static void test_mem_gate_external(void)
     free(back);
 }
 
+/* oih_gw_mem_upgrade：已过闸门的流（如片内 P2P）按实际需要原子升级预留，放不下第二条时拒绝 */
+static void test_mem_gate_upgrade(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_mem_resv_t r1, r2;
+
+    g_mem_mx = oih_mutex_new();
+    REQUIRE(g_mem_mx != NULL);
+    oih_gateway_config_init(&cfg);
+    cfg.mem.available = test_mem_available;
+    cfg.mem.stream_need = 30000;
+    cfg.mem.reserve = 16000;
+    cfg.mem.wait_ms = 0;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+
+    /* 空闲 100 KiB：两条流各过闸门（各占 30 KiB），第一条升级到 56 KiB 时受 r2 限制失败，归还 r2 后成功 */
+    set_mem_avail(100000);
+    CHECK(oih_gw_mem_admit(gw, NULL, &r1));
+    CHECK(oih_gw_mem_admit(gw, NULL, &r2));
+    CHECK(!oih_gw_mem_upgrade(gw, &r1, 56000, 0)); /* 30k + 56k + 16k = 102k > 100k */
+    CHECK(r1.bytes == 30000);
+    oih_gw_mem_settle(gw, &r2); /* 归还 r2 后仅剩 r1：56k + 16k = 72k <= 100k */
+    /* 若再要求留出 30k 子流空间（56k + 30k + 16k = 102k > 100k）则拒绝，避免建起跑不动流的空壳 P2P */
+    CHECK(!oih_gw_mem_upgrade(gw, &r1, 56000, 30000));
+    CHECK(r1.bytes == 30000);
+    set_mem_avail(105000);
+    CHECK(oih_gw_mem_upgrade(gw, &r1, 56000, 30000));
+    CHECK(r1.bytes == 56000);
+    /* 此时空闲 105k，已记 56k，剩 49k >= 30k + 16k = 46k，可以放行 1 条子流，但放不下第 2 条 */
+    CHECK(oih_gw_mem_admit(gw, NULL, &r2));
+    oih_gw_mem_settle(gw, &r2);
+    set_mem_avail(100000);
+    CHECK(!oih_gw_mem_admit(gw, NULL, &r2));
+    oih_gw_mem_settle(gw, &r1);
+    /* 归还后恢复正常 */
+    CHECK(oih_gw_mem_admit(gw, NULL, &r2));
+    oih_gw_mem_settle(gw, &r2);
+
+    oih_gateway_free(gw);
+    oih_mutex_free(g_mem_mx);
+}
+
 static int open_fd_count(void)
 {
     int n = 0, fd;
@@ -2388,6 +2432,8 @@ int main(void)
     test_mem_gate_flow();
     fprintf(stderr, "[ RUN ] mem_gate_external\n");
     test_mem_gate_external();
+    fprintf(stderr, "[ RUN ] mem_gate_upgrade\n");
+    test_mem_gate_upgrade();
 
     tcp_echo_stop(&echo);
     udp_srv_stop(&udp_echo);

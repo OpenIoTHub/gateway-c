@@ -712,7 +712,7 @@ static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char
     OIH_LOGI(TAG, "ListenMulticastUDP %s", config);
     /* 流式服务没有应答消息：监听建立即成功，在开始转发之前记访问日志 */
     oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "ListenMulticastUDP", true, "");
-    pump = oih_pump_start(io, &ms->base, 2048, gw->cfg.udp_max_datagram, gw->cfg.handler_stack);
+    pump = oih_pump_start(io, &ms->base, 2048, gw->cfg.udp_max_datagram, 0);
     oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need); /* 转发要的内存已经分配完：预留降到在途数据的那一份 */
     if (pump) {
         oih_pump_run(pump);
@@ -785,7 +785,7 @@ static bool svc_tuntap(oih_gateway_t *gw, oih_stream_t *io, const char *type, oi
     ts->dev = dev;
     OIH_LOGI(TAG, "%s: 虚拟网卡已创建，开始转发", type);
     /* 网卡→流方向的缓冲要装得下一个完整的帧 */
-    pump = oih_pump_start(io, &ts->base, gw->cfg.pump_buf, gw->cfg.udp_max_datagram, gw->cfg.handler_stack);
+    pump = oih_pump_start(io, &ts->base, gw->cfg.pump_buf, gw->cfg.udp_max_datagram, 0);
     oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
     if (pump) {
         oih_pump_run(pump);
@@ -993,7 +993,7 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
     }
     task->gw = gw;
     task->addr = addr;
-    if (oih_gw_spawn(gw, ipv6_connect_thread, task, gw->cfg.handler_stack) != OIH_OK) {
+    if (oih_gw_spawn(gw, ipv6_connect_thread, task, 0) != OIH_OK) {
         free(task);
         ipv6_back_end(gw);
     }
@@ -1052,16 +1052,24 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_m
         oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, OIH_ACCESS_ERR_DISABLED);
         oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
     } else if (strcmp(type, "GetGatewayInfo") == 0) {
+        oih_gw_mem_hold(gw, resv, 0);
         svc_gateway_info(gw, io); /* Config 忽略 */
     } else if (strcmp(type, "GetSystemStatus") == 0) {
+        oih_gw_mem_hold(gw, resv, 0);
         svc_system_status(gw, io);
     } else if (strcmp(type, "serialList") == 0) {
+        oih_gw_mem_hold(gw, resv, 0);
         svc_serial_list(gw, io);
     } else if (strcmp(type, "scanPort") == 0) {
         svc_scan_port(gw, io, config);
     } else if (strcmp(type, "mDNSFind") == 0) {
+        /* 处理线程栈已分配，mDNS 查询本身不开反方向泵线程与 TCP 目标连接；
+         * 从 mem_pending 降到 mem_held（约 10 KiB 留给查询结果缓冲），避免 2 秒等待期间
+         * mem_pending 重复记账导致 gw_mem_ok 误拒同会话的新流。 */
+        oih_gw_mem_hold(gw, resv, 10240u);
         svc_mdns_find(gw, io, config);
     } else if (strcmp(type, "GetIPv6Addr") == 0) {
+        oih_gw_mem_hold(gw, resv, 0);
         svc_get_ipv6_addr(gw, io, config);
     } else if (strcmp(type, "ListenMulticastUDP") == 0) {
         if (svc_listen_multicast(gw, io, config, &why, resv)) {
@@ -1076,6 +1084,7 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_m
         }
 #if !defined(OIH_DISABLE_MATTER)
     } else if (strcmp(type, "matter") == 0) {
+        oih_gw_mem_hold(gw, resv, 10240u);
         oih_matter_serve(gw, io, config);
 #endif
 #if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE

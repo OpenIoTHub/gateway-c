@@ -229,7 +229,7 @@ static size_t runtime_internal_cost(const oih_gateway_config_t *cfg)
     size_t session = 2u * ((size_t)CONFIG_OIH_YAMUX_STACK + 512u) + cfg->mux.read_buf + (size_t)CONFIG_OIH_MSG_MAX_FRAME +
                      1024u + (size_t)CONFIG_LWIP_TCP_SND_BUF_DEFAULT + (size_t)CONFIG_LWIP_TCP_WND_DEFAULT;
 
-    return 2u * session + cfg->handler_stack + 512u + APP_SERVICES_RAM;
+    return 2u * session + (size_t)CONFIG_OIH_DEFAULT_STACK + 512u + APP_SERVICES_RAM;
 }
 
 /* 按当前这颗芯片的内存定转发缓冲。外置 PSRAM 够大时，接收上限和数据泵随颗粒大小增长
@@ -248,16 +248,7 @@ static void apply_ram_buffers(oih_gateway_config_t *cfg)
 #ifdef CONFIG_OIH_MEM_RESERVE
     reserve = (size_t)CONFIG_OIH_MEM_RESERVE;
 #endif
-    /* 蓝牙控制器在网关对象创建时才占片内内存，这里先把那一块从可分配的空闲里拿掉。 */
-#if CONFIG_OIH_BLE
-    if (external == 0) {
-        if (free_i > 48u * 1024u) {
-            free_i -= 48u * 1024u;
-        } else {
-            free_i = 0;
-        }
-    }
-#endif
+    /* 蓝牙按需在第一条 ble 流到来时才启动，空闲时不占片内堆；这里只扣除登录后常驻会话和服务开销。 */
     if (external == 0) {
         size_t runtime = runtime_internal_cost(cfg);
         free_i = free_i > runtime ? free_i - runtime : 0;
@@ -268,7 +259,8 @@ static void apply_ram_buffers(oih_gateway_config_t *cfg)
     floor.read_buf = cfg->mux.read_buf;
     floor.pump = cfg->pump_buf;
 
-    fixed = 2u * ((oih_pal_thread_stack_external() ? 0u : cfg->handler_stack) + 512u) + 1024u;
+    fixed = (oih_pal_thread_stack_external() ? 0u : cfg->handler_stack + (size_t)CONFIG_OIH_DEFAULT_STACK) +
+            2u * 512u + 1024u;
     if (external == 0) {
         fixed += (size_t)CONFIG_LWIP_TCP_SND_BUF_DEFAULT + (size_t)CONFIG_LWIP_TCP_WND_DEFAULT;
     }
@@ -346,9 +338,10 @@ static size_t conn_flow_need(bool psram)
  * lwIP 的收发数据也优先放那边。 */
 static size_t stream_internal_need(const oih_gateway_config_t *cfg, bool psram)
 {
-    /* 处理线程 + 反方向的泵线程。栈在片外时片内只剩控制块。 */
-    size_t stack = oih_pal_thread_stack_external() ? 0u : cfg->handler_stack;
-    size_t need = 2u * (stack + MEM_PER_THREAD);
+    /* 处理线程（handler_stack）+ 反方向的泵线程（默认栈）。栈在片外时片内只剩控制块。 */
+    size_t handler_stack = oih_pal_thread_stack_external() ? 0u : cfg->handler_stack;
+    size_t pump_stack = oih_pal_thread_stack_external() ? 0u : (size_t)CONFIG_OIH_DEFAULT_STACK;
+    size_t need = (handler_stack + MEM_PER_THREAD) + (pump_stack + MEM_PER_THREAD);
 
     need += 2u * internal_part(cfg->pump_buf, psram) + internal_part(cfg->mux.stream_buf_max, psram);
     need += MEM_PER_SOCKET;

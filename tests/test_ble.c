@@ -22,7 +22,11 @@ static struct {
     oih_ble_handlers_t h;
     bool open;
     bool fail_open;
+    bool fail_acquire;
     bool not_ready;
+    int acquire_refs;
+    int acquire_calls;
+    int release_calls;
     bool scanning;
     bool active;
     int scan_calls;
@@ -91,6 +95,31 @@ void oih_ble_close(void)
     g_fake.open = false;
     g_fake.scanning = false;
     g_fake.n_conns = 0;
+    g_fake.acquire_refs = 0;
+}
+
+int oih_ble_acquire(char *err, size_t errcap)
+{
+    oih_mutex_lock(g_fake.mx);
+    if (g_fake.fail_acquire) {
+        oih_mutex_unlock(g_fake.mx);
+        snprintf(err, errcap, "acquire failed");
+        return OIH_ERR;
+    }
+    g_fake.acquire_refs++;
+    g_fake.acquire_calls++;
+    oih_mutex_unlock(g_fake.mx);
+    return OIH_OK;
+}
+
+void oih_ble_release(void)
+{
+    oih_mutex_lock(g_fake.mx);
+    if (g_fake.acquire_refs > 0) {
+        g_fake.acquire_refs--;
+    }
+    g_fake.release_calls++;
+    oih_mutex_unlock(g_fake.mx);
 }
 
 bool oih_ble_ready(char *err, size_t errcap)
@@ -717,6 +746,19 @@ static void test_refused(void)
     oih_msg_free(&resp);
     oih_stream_destroy(client);
     g_fake.not_ready = false;
+    CHECK(g_fake.acquire_refs == 0);
+
+    g_fake.fail_acquire = true;
+    test_tcp_pair(&client, &server);
+    CHECK(!oih_ble_serve(gw, hub, server, "", &resv));
+    oih_stream_destroy(server);
+    REQUIRE(oih_msg_read(client, &resp, 5000) == OIH_OK);
+    CHECK(oih_msg_int(&resp, "Code", 0) == 1);
+    CHECK(strcmp(oih_msg_str(&resp, "Result", ""), "acquire failed") == 0);
+    oih_msg_free(&resp);
+    oih_stream_destroy(client);
+    g_fake.fail_acquire = false;
+    CHECK(g_fake.acquire_refs == 0);
 
     test_tcp_pair(&client, &server);
     CHECK(!oih_ble_serve(gw, hub, server, "[]", &resv));
@@ -774,6 +816,8 @@ static void test_two_streams(void)
     CHECK(!g_fake.scanning);
     oih_stream_destroy(b);
     oih_thread_join(tb);
+    CHECK(g_fake.acquire_refs == 0);
+    CHECK(g_fake.acquire_calls == g_fake.release_calls);
     oih_ble_hub_free(hub);
     oih_gateway_free(gw);
 }

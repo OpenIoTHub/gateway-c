@@ -65,11 +65,17 @@ typedef struct {
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static oih_ble_handlers_t s_h;
+static bool s_registered;
 static bool s_open;
+static int s_users;
 static volatile bool s_synced;
 static uint8_t s_own_addr_type;
+static SemaphoreHandle_t s_lifecycle_mx; /* 保护按需启停（open/acquire/release/close） */
+static StaticSemaphore_t s_lifecycle_mx_buf;
 static SemaphoreHandle_t s_sync_sem;
 static StaticSemaphore_t s_sync_sem_buf;
+static SemaphoreHandle_t s_host_done_sem;
+static StaticSemaphore_t s_host_done_sem_buf;
 static SemaphoreHandle_t s_gap_mx; /* 扫描状态 */
 static StaticSemaphore_t s_gap_mx_buf;
 static SemaphoreHandle_t s_conn_mx; /* 一次一条连接 */
@@ -835,25 +841,90 @@ static void host_task(void *arg)
 {
     (void)arg;
     nimble_port_run();
+    xSemaphoreGive(s_host_done_sem);
     nimble_port_freertos_deinit();
+}
+
+static void init_sync_primitives(void)
+{
+    if (!s_lifecycle_mx) {
+        s_lifecycle_mx = xSemaphoreCreateMutexStatic(&s_lifecycle_mx_buf);
+        s_sync_sem = xSemaphoreCreateBinaryStatic(&s_sync_sem_buf);
+        s_host_done_sem = xSemaphoreCreateBinaryStatic(&s_host_done_sem_buf);
+        s_gap_mx = xSemaphoreCreateMutexStatic(&s_gap_mx_buf);
+        s_conn_mx = xSemaphoreCreateMutexStatic(&s_conn_mx_buf);
+    }
+}
+
+/* 调用者持 s_lifecycle_mx。停止 NimBLE 主机任务并反初始化蓝牙控制器，将片内堆归还系统。 */
+static void stop_nimble_locked(void)
+{
+    if (!s_open) {
+        return;
+    }
+    xSemaphoreTake(s_gap_mx, portMAX_DELAY);
+    s_scan_want = false;
+    apply_scan_locked(NULL);
+    xSemaphoreGive(s_gap_mx);
+    s_open = false;
+    s_synced = false;
+    if (nimble_port_stop() == 0) {
+        xSemaphoreTake(s_host_done_sem, pdMS_TO_TICKS(2000));
+        vTaskDelay(pdMS_TO_TICKS(20));
+        nimble_port_deinit();
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_scanning = false;
+    s_scanning_active = false;
+    s_connecting = false;
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGI(TAG, "NimBLE 已停止，释放蓝牙控制器与协议栈内存");
 }
 
 int oih_ble_open(const oih_ble_handlers_t *h, oih_ble_info_t *info, char *err, size_t errcap)
 {
-    esp_err_t rc;
-
-    if (s_open) {
+    init_sync_primitives();
+    xSemaphoreTake(s_lifecycle_mx, portMAX_DELAY);
+    if (s_registered) {
+        xSemaphoreGive(s_lifecycle_mx);
         snprintf(err, errcap, "bluetooth is already open");
         return OIH_ERR;
     }
-    if (!s_sync_sem) {
-        s_sync_sem = xSemaphoreCreateBinaryStatic(&s_sync_sem_buf);
-        s_gap_mx = xSemaphoreCreateMutexStatic(&s_gap_mx_buf);
-        s_conn_mx = xSemaphoreCreateMutexStatic(&s_conn_mx_buf);
-    }
     s_h = *h;
+    s_registered = true;
+    s_users = 0;
+    xSemaphoreGive(s_lifecycle_mx);
+
+    info->max_connections = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
+    info->active_scan = true;
+    info->raw = true; /* NimBLE 报上来的就是 HCI 广播报告里的原始字节 */
+    ESP_LOGI(TAG, "NimBLE 按需启用：最多 %d 个连接，扫描间隔 %d ms、窗口 %d ms（无 ble 流时不占蓝牙内存）",
+             CONFIG_BT_NIMBLE_MAX_CONNECTIONS, CONFIG_OIH_BLE_SCAN_INTERVAL_MS, CONFIG_OIH_BLE_SCAN_WINDOW_MS);
+    return OIH_OK;
+}
+
+int oih_ble_acquire(char *err, size_t errcap)
+{
+    esp_err_t rc;
+
+    init_sync_primitives();
+    xSemaphoreTake(s_lifecycle_mx, portMAX_DELAY);
+    if (!s_registered) {
+        xSemaphoreGive(s_lifecycle_mx);
+        snprintf(err, errcap, "bluetooth is not open");
+        return OIH_ERR;
+    }
+    if (s_users > 0 && s_open) {
+        s_users++;
+        xSemaphoreGive(s_lifecycle_mx);
+        return OIH_OK;
+    }
+    xSemaphoreTake(s_sync_sem, 0);
+    xSemaphoreTake(s_host_done_sem, 0);
+    s_synced = false;
     rc = nimble_port_init();
     if (rc != ESP_OK) {
+        xSemaphoreGive(s_lifecycle_mx);
         snprintf(err, errcap, "NimBLE init failed: %s", esp_err_to_name(rc));
         return OIH_ERR;
     }
@@ -867,34 +938,44 @@ int oih_ble_open(const oih_ble_handlers_t *h, oih_ble_info_t *info, char *err, s
     s_open = true;
     nimble_port_freertos_init(host_task);
     if (xSemaphoreTake(s_sync_sem, pdMS_TO_TICKS(SYNC_WAIT_MS)) != pdTRUE) {
-        /* 主机任务已经起来了，不在这里拆：之后同步上了 oih_ble_ready 也会变成 true，但核心已经不列这项能力 */
         snprintf(err, errcap, "the controller did not sync within %d ms", SYNC_WAIT_MS);
-        s_open = false;
+        stop_nimble_locked();
+        xSemaphoreGive(s_lifecycle_mx);
         return OIH_ERR;
     }
-    info->max_connections = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
-    info->active_scan = true;
-    info->raw = true; /* NimBLE 报上来的就是 HCI 广播报告里的原始字节 */
-    ESP_LOGI(TAG, "NimBLE 就绪：最多 %d 个连接，扫描间隔 %d ms、窗口 %d ms", CONFIG_BT_NIMBLE_MAX_CONNECTIONS,
-             CONFIG_OIH_BLE_SCAN_INTERVAL_MS, CONFIG_OIH_BLE_SCAN_WINDOW_MS);
+    s_users = 1;
+    xSemaphoreGive(s_lifecycle_mx);
+    ESP_LOGI(TAG, "NimBLE 就绪（按需启动）：最多 %d 个连接，扫描间隔 %d ms、窗口 %d ms",
+             CONFIG_BT_NIMBLE_MAX_CONNECTIONS, CONFIG_OIH_BLE_SCAN_INTERVAL_MS, CONFIG_OIH_BLE_SCAN_WINDOW_MS);
     return OIH_OK;
+}
+
+void oih_ble_release(void)
+{
+    if (!s_lifecycle_mx) {
+        return;
+    }
+    xSemaphoreTake(s_lifecycle_mx, portMAX_DELAY);
+    if (s_users > 0) {
+        s_users--;
+        if (s_users == 0) {
+            stop_nimble_locked();
+        }
+    }
+    xSemaphoreGive(s_lifecycle_mx);
 }
 
 void oih_ble_close(void)
 {
-    if (!s_open) {
+    if (!s_lifecycle_mx) {
         return;
     }
-    xSemaphoreTake(s_gap_mx, portMAX_DELAY);
-    s_scan_want = false;
-    apply_scan_locked(NULL);
-    xSemaphoreGive(s_gap_mx);
-    s_open = false;
+    xSemaphoreTake(s_lifecycle_mx, portMAX_DELAY);
+    stop_nimble_locked();
+    s_users = 0;
+    s_registered = false;
     memset(&s_h, 0, sizeof(s_h));
-    if (nimble_port_stop() == 0) {
-        nimble_port_deinit();
-    }
-    s_synced = false;
+    xSemaphoreGive(s_lifecycle_mx);
 }
 
 bool oih_ble_ready(char *err, size_t errcap)

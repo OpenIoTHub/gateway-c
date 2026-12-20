@@ -22,6 +22,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
 #include "qrcodegen.h"
@@ -792,6 +793,23 @@ static esp_err_t config_use_post(httpd_req_t *req)
     return send_text(req, "200 OK", msg);
 }
 
+#if CONFIG_OIH_APP_CLOUD_LOGIN
+typedef struct {
+    autosetup_result_t got;
+    char err[160];
+    int rc;
+    SemaphoreHandle_t done;
+} cloud_login_job_t;
+
+static void cloud_login_task(void *arg)
+{
+    cloud_login_job_t *job = (cloud_login_job_t *)arg;
+    job->rc = autosetup_request(&job->got, job->err, sizeof(job->err));
+    xSemaphoreGive(job->done);
+    vTaskDelete(NULL);
+}
+#endif
+
 static esp_err_t cloud_login_post(httpd_req_t *req)
 {
     char msg[200];
@@ -804,21 +822,44 @@ static esp_err_t cloud_login_post(httpd_req_t *req)
     }
 #if CONFIG_OIH_APP_CLOUD_LOGIN
     {
-        autosetup_result_t got;
-        char err[160];
-        int rc = autosetup_request(&got, err, sizeof(err));
+        cloud_login_job_t *job = (cloud_login_job_t *)calloc(1, sizeof(*job));
+        int rc;
+
+        if (!job) {
+            return send_text(req, "500 Internal Server Error", "内存不足");
+        }
+        if (oih_pal_thread_stack_external()) {
+            rc = autosetup_request(&job->got, job->err, sizeof(job->err));
+        } else {
+            /* 无 PSRAM 时 httpd 常驻栈较小，gRPC 申请配置临时开 12 KiB 任务执行，用完立即释放 */
+            job->done = xSemaphoreCreateBinary();
+            if (!job->done || xTaskCreate(cloud_login_task, "oih_cl", 12288, job, 5, NULL) != pdPASS) {
+                if (job->done) {
+                    vSemaphoreDelete(job->done);
+                }
+                free(job);
+                return send_text(req, "503 Service Unavailable", "内存不足，请稍后重试");
+            }
+            xSemaphoreTake(job->done, portMAX_DELAY);
+            vSemaphoreDelete(job->done);
+            rc = job->rc;
+        }
 
         if (rc == AUTOSETUP_DISABLED) {
+            free(job);
             return send_text(req, "501 Not Implemented", "本固件不能向管理后端申请配置");
         }
         if (rc != AUTOSETUP_OK) {
-            snprintf(msg, sizeof(msg), "申请失败：%s", err[0] ? err : "未知错误");
+            snprintf(msg, sizeof(msg), "申请失败：%s", job->err[0] ? job->err : "未知错误");
+            free(job);
             return send_text(req, "502 Bad Gateway", msg);
         }
-        ESP_LOGI(TAG, "已从管理后端取得配置 %s", got.run_id[0] ? got.run_id : "(run id 在 token 里)");
-        if (app_gateway_add_token(got.token, msg, sizeof(msg)) != 0) {
+        ESP_LOGI(TAG, "已从管理后端取得配置 %s", job->got.run_id[0] ? job->got.run_id : "(run id 在 token 里)");
+        if (app_gateway_add_token(job->got.token, msg, sizeof(msg)) != 0) {
+            free(job);
             return send_text(req, "400 Bad Request", msg);
         }
+        free(job);
         return send_text(req, "200 OK", msg);
     }
 #else
@@ -1085,10 +1126,13 @@ esp_err_t web_ui_start(int port)
      * 要重新建连接重发（经代理就是再走一遍开流、拨号）。 */
     cfg.max_open_sockets = OIH_ESP_WEB_MAX_CONNS; /* 网关自己的套接字名额已经扣掉这些 */
     cfg.open_fn = web_sock_open;
-    cfg.stack_size = 12288; /* 从服务器申请配置时，gRPC 客户端在这个任务里跑 */
-    /* 这 12 KB 一直占着。芯片允许时放进 PSRAM；写 Flash 已改到片内线程，不会在关缓存时碰到这条栈。 */
+    /* 栈在 PSRAM 时不占片内直接给 12 KiB；无 PSRAM 时常驻栈收紧到 7 KiB，
+     * 耗栈的 /cloud_login（gRPC）改为按需起临时任务，省下 5 KiB 常驻片内堆。 */
     if (oih_pal_thread_stack_external()) {
+        cfg.stack_size = 12288;
         cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    } else {
+        cfg.stack_size = 7168;
     }
     cfg.max_uri_handlers = 32; /* 含服务配置、ZigBee/Thread 网关、固件检查与 OTA 路由 */
     err = httpd_start(&srv, &cfg);

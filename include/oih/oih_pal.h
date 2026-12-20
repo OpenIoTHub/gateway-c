@@ -351,10 +351,17 @@ typedef struct {
 } oih_ble_dsc_t;
 
 /* 打开控制器并登记事件回调（h 被复制；回调一直有效到 oih_ble_close）。成功时填好 info 返回 OIH_OK；
- * 没有可用的控制器返回 OIH_ERR，原因写入 err。 */
+ * 没有可用的控制器返回 OIH_ERR，原因写入 err。
+ * 内存紧张的平台（ESP32）可在此时仅登记能力信息，推迟到第一条 ble 流调用 oih_ble_acquire 时再启动蓝牙协议栈，
+ * 并在最后一条 ble 流调用 oih_ble_release 后停止释放，以节省空闲时的片内内存。 */
 int oih_ble_open(const oih_ble_handlers_t *h, oih_ble_info_t *info, char *err, size_t errcap);
 /* 停止扫描、断开全部连接、释放控制器；返回之后不再调用回调。 */
 void oih_ble_close(void);
+/* 进入一条 ble 流前调用（与 oih_ble_release 配对，可并发嵌套调用）。按需启停协议栈的平台在引用计数
+ * 0→1 时初始化并等待控制器就绪；失败返回 OIH_ERR 并写入 err。常驻平台直接返回 OIH_OK。 */
+int oih_ble_acquire(char *err, size_t errcap);
+/* 一条 ble 流结束（已停扫并断开该流的连接）后调用；引用计数归零时按需停止并释放蓝牙协议栈内存。 */
+void oih_ble_release(void);
 /* 此刻能不能用（控制器被关掉、协议栈正在复位时为 false，原因写入 err）。 */
 bool oih_ble_ready(char *err, size_t errcap);
 /* enable 为 true 时开始扫描（已经在扫描就改成新的方式），为 false 时停止。广播经 adv 回调报上来，

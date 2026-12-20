@@ -551,7 +551,7 @@ bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config,
     if (oih_pal_socket_budget() > 0 && io->write_timeout_ms <= 0) {
         io->write_timeout_ms = (int)DG_IDLE_MS;
     }
-    th = oih_thread_create(dg_recv_thread, d, gw->cfg.handler_stack);
+    th = oih_thread_create(dg_recv_thread, d, 0);
     if (!th) {
         dg_free(d);
         return dg_fail(gw, io, "out of memory", false);

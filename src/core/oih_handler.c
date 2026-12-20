@@ -91,7 +91,8 @@ static void log_disabled(oih_gateway_t *gw, const oih_msg_t *m)
 static void join_and_destroy(oih_gateway_t *gw, oih_stream_t *io, oih_stream_t *target, size_t buf_to_target,
                              size_t buf_from_target, oih_mem_resv_t *resv)
 {
-    oih_pump_t *pump = oih_pump_start(io, target, buf_to_target, buf_from_target, gw->cfg.handler_stack);
+    /* 反方向数据泵只做读写循环（不走 mDNS / JSON / 握手），用平台默认栈，省下片内内存。 */
+    oih_pump_t *pump = oih_pump_start(io, target, buf_to_target, buf_from_target, 0);
 
     oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
     if (pump) {

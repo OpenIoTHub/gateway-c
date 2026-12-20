@@ -137,6 +137,10 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
 /* 转发或会话建起来之后调用：这条流的预留改成存活期间一直要留的 keep 字节（在途的数据，
  * 见 oih_mem_gate_t；可增可减，不检查内存够不够），*resv 随之更新。没设闸门时什么也不做。 */
 void oih_gw_mem_hold(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep);
+/* 已过闸门的流在发现实际开销高于普通转发（如片内 P2P KCP+FEC+yamux 会话）时，
+ * 原子地把 *resv 的预留提高到 need 字节，并额外确认仍留得出 headroom 字节（例如承载至少一条子流）。
+ * 余量不足时保持 *resv 不变并返回 false。没设闸门时返回 true。 */
+bool oih_gw_mem_upgrade(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t need, size_t headroom);
 /* 归还全部预留并把 *resv 清零：这条流结束了。*resv 为 0 时什么也不做，所以可以在每条出口上都调用。 */
 void oih_gw_mem_settle(oih_gateway_t *gw, oih_mem_resv_t *resv);
 

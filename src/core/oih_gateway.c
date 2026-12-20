@@ -484,10 +484,14 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
 /* 把 *resv 从它所在的那一项里拿掉，再按 keep 记进 mem_held（keep 为 0 就是全部归还） */
 static void mem_resv_set(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep)
 {
-    size_t old = resv->bytes;
+    size_t old;
     size_t *sum;
 
-    if (!gw->cfg.mem.available || (old == 0 && keep == 0)) {
+    if (!resv || !gw->cfg.mem.available) {
+        return;
+    }
+    old = resv->bytes;
+    if (old == 0 && keep == 0) {
         return;
     }
     oih_mutex_lock(gw->mx);
@@ -507,6 +511,37 @@ static void mem_resv_set(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep)
 void oih_gw_mem_hold(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep)
 {
     mem_resv_set(gw, resv, keep);
+}
+
+bool oih_gw_mem_upgrade(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t need, size_t headroom)
+{
+    const oih_mem_gate_t *g = &gw->cfg.mem;
+    size_t avail, pending, cur, extra;
+    bool ok = false;
+
+    if (!g->available || !resv) {
+        return true;
+    }
+    cur = resv->bytes;
+    extra = need > cur ? need - cur : 0u;
+    oih_mutex_lock(gw->mx);
+    avail = g->available(g->user);
+    oih_mutex_lock(gw->mem_mx);
+    pending = gw->mem_pending + gw->mem_held;
+    if (avail >= pending && avail - pending >= extra + headroom + g->reserve) {
+        if (extra > 0) {
+            if (resv->held) {
+                gw->mem_held += extra;
+            } else {
+                gw->mem_pending += extra;
+            }
+            resv->bytes = need;
+        }
+        ok = true;
+    }
+    oih_mutex_unlock(gw->mem_mx);
+    oih_mutex_unlock(gw->mx);
+    return ok;
 }
 
 void oih_gw_mem_settle(oih_gateway_t *gw, oih_mem_resv_t *resv)
@@ -1098,7 +1133,8 @@ int oih_gateway_add_server(oih_gateway_t *gw, const char *token, char *run_id_ou
     *tail = srv;
     oih_mutex_unlock(gw->mx);
 
-    if (oih_gw_spawn(gw, server_main, srv, gw->cfg.handler_stack) != OIH_OK) {
+    /* server_main 只做登录建链和 accept 循环（TLS 握手另有独立线程），用平台默认栈即可。 */
+    if (oih_gw_spawn(gw, server_main, srv, 0) != OIH_OK) {
         /* 线程没起来：标记为已移除（对象留在链表里，随网关一起释放） */
         oih_mutex_lock(gw->mx);
         srv->removed = true;
