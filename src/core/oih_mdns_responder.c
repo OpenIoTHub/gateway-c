@@ -36,11 +36,21 @@ static const char *TAG = "mdns";
 #define TTL_OTHER  4500u
 #define TTL_LEGACY 10u /* 传统单播应答的 TTL 上限（§6.7） */
 
-#define MDNS_RX_BUF       9000 /* RFC 6762 §17 */
+#ifndef OIH_MDNS_RESPONDER_RX_BUF
+#define OIH_MDNS_RESPONDER_RX_BUF 9000 /* RFC 6762 §17 */
+#endif
+#ifndef OIH_MDNS_MAX_IFADDRS
+#define OIH_MDNS_MAX_IFADDRS 48
+#endif
+#ifndef OIH_MDNS_MAX_IFS
+#define OIH_MDNS_MAX_IFS 16
+#endif
+
+#define MDNS_RX_BUF       OIH_MDNS_RESPONDER_RX_BUF
 #define MDNS_TX_BUF       1500
 #define MDNS_MAX_TXT      1300 /* TXT 记录数据上限：保证整个应答能放进一个以太网帧 */
-#define MDNS_MAX_IFADDRS  48
-#define MDNS_MAX_IFS      16
+#define MDNS_MAX_IFADDRS  OIH_MDNS_MAX_IFADDRS
+#define MDNS_MAX_IFS      OIH_MDNS_MAX_IFS
 #define MDNS_MAX_RR_ADDRS 8 /* 一个报文里每族地址记录的上限 */
 
 #define MDNS_REFRESH_MS   10000 /* 重新枚举接口的周期 */

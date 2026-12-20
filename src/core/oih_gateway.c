@@ -213,7 +213,8 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
     gw->mx = oih_mutex_new();
     gw->cond = oih_cond_new();
     gw->mem_mx = oih_mutex_new();
-    if (!gw->version || !gw->os || !gw->arch || !gw->mx || !gw->cond || !gw->mem_mx) {
+    gw->tls_mx = oih_mutex_new();
+    if (!gw->version || !gw->os || !gw->arch || !gw->mx || !gw->cond || !gw->mem_mx || !gw->tls_mx) {
         oih_gateway_free(gw);
         return NULL;
     }
@@ -364,6 +365,62 @@ static void probe_idle_sessions_locked(oih_gateway_t *gw)
     }
 }
 
+/* 立即关闭无活跃流的辅助会话（保留登录主会话），并对其他辅助会话发起探活。调用者持 gw->mx。 */
+static int reclaim_idle_sessions_locked(oih_gateway_t *gw)
+{
+    int i, reclaimed = 0;
+
+    for (i = 0; i < gw->n_sessions; i++) {
+        oih_server_t *srv;
+        oih_yamux_t *sess = gw->sessions[i].sess;
+        for (srv = gw->servers; srv && srv->session != sess; srv = srv->next) {
+        }
+        if (srv) {
+            continue;
+        }
+        if (oih_yamux_num_streams(sess) == 0) {
+            oih_yamux_shutdown(sess);
+            reclaimed++;
+        } else {
+            oih_yamux_probe(sess, MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
+        }
+    }
+    return reclaimed;
+}
+
+int oih_gateway_reclaim_idle(oih_gateway_t *gw)
+{
+    int reclaimed;
+
+    if (!gw || !gw->mx) {
+        return 0;
+    }
+    oih_mutex_lock(gw->mx);
+    reclaimed = reclaim_idle_sessions_locked(gw);
+    if (reclaimed > 0) {
+        oih_cond_broadcast(gw->cond);
+    }
+    oih_mutex_unlock(gw->mx);
+    if (reclaimed > 0) {
+        OIH_LOGI(TAG, "主动回收了 %d 条空闲辅助会话以腾出内存", reclaimed);
+    }
+    return reclaimed;
+}
+
+void oih_gw_tls_dial_lock(oih_gateway_t *gw)
+{
+    if (gw && gw->tls_mx && gw->cfg.mem.available && !oih_pal_queue_external()) {
+        oih_mutex_lock(gw->tls_mx);
+    }
+}
+
+void oih_gw_tls_dial_unlock(oih_gateway_t *gw)
+{
+    if (gw && gw->tls_mx && gw->cfg.mem.available && !oih_pal_queue_external()) {
+        oih_mutex_unlock(gw->tls_mx);
+    }
+}
+
 /* 停止或网络切换时立即打断尚未升级成 yamux 的 IPv6 直连/回连套接字。调用者持 gw->mx。 */
 static void close_pending_ipv6_locked(oih_gateway_t *gw)
 {
@@ -439,7 +496,13 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
             why = g->wait_ms > 0 ? "waited long enough" : "waiting is disabled";
             break;
         }
-        probe_idle_sessions_locked(gw);
+        if (!oih_pal_queue_external()) {
+            /* 无外置内存且新流被挡在闸门外时，立即回收已经没有流的空闲辅助会话（工作连接/IPv6/P2P），
+             * 并对其余辅助会话发起探活，避免白等几分钟或十几秒。 */
+            (void)reclaim_idle_sessions_locked(gw);
+        } else {
+            probe_idle_sessions_locked(gw);
+        }
         if (!waited) {
             waited = true;
             oih_mutex_lock(gw->mem_mx);
@@ -695,9 +758,11 @@ static void session_unregister(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_
 
 /* 工作连接只在访问端登录时由服务器现要（PROTOCOL §5.2），服务器不要求提前留着。
  * 访问端自己的保活大约 120s 开一条 Ping 流。超过这个间隔还一条流都没有，就自己关掉。
- * 套接字紧缺时（在用接近上限或有请求在等名额），无流的辅助会话更快回收。 */
+ * 套接字紧缺或无 PSRAM 片内紧张时，无流的辅助会话更快回收，减少多条空闲会话同时占内存。 */
 #define WORK_CONN_IDLE_MS        180000u
 #define WORK_CONN_SCARCE_IDLE_MS 15000u
+#define WORK_CONN_MEM_IDLE_MS    10000u
+#define WORK_CONN_WAIT_IDLE_MS   2000u
 
 void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, int depth, oih_server_t *main_of)
 {
@@ -705,24 +770,34 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
 
     if (session_register(gw, sess, srv, main_of)) {
         for (;;) {
-            int wait = depth > 0 ? (oih_pal_socket_budget() > 0 ? 2000 : 5000) : -1;
+            int wait = depth > 0 ? ((oih_pal_socket_budget() > 0 || gw->cfg.mem.available) ? 2000 : 5000) : -1;
             oih_yamux_stream_t *st = oih_yamux_accept(sess, wait);
             oih_mem_resv_t resv;
             if (!st) {
                 if (oih_yamux_is_closed(sess)) {
                     break;
                 }
-                /* 登录用的主会话要一直留着。工作连接、IPv6 直连、P2P 等辅助会话空了就收回底层套接字。 */
+                /* 登录用的主会话要一直留着。工作连接、IPv6 直连、P2P 等辅助会话空了就收回底层套接字与内存。 */
                 if (depth > 0 && oih_yamux_num_streams(sess) == 0) {
                     uint64_t now = oih_pal_now_ms();
-                    bool scarce = oih_pal_socket_budget() > 0 && oih_pal_socket_scarce();
-                    uint64_t idle_limit = scarce ? WORK_CONN_SCARCE_IDLE_MS : WORK_CONN_IDLE_MS;
+                    bool mem_tight = gw->cfg.mem.available && !oih_pal_queue_external() && gw_mem_tight(gw);
+                    bool mem_waiting = false;
+                    bool scarce;
+                    uint64_t idle_limit;
+                    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+                        oih_mutex_lock(gw->mem_mx);
+                        mem_waiting = gw->mem_stats.waiting > 0;
+                        oih_mutex_unlock(gw->mem_mx);
+                    }
+                    scarce = (oih_pal_socket_budget() > 0 && oih_pal_socket_scarce()) || mem_tight;
+                    idle_limit = mem_waiting ? WORK_CONN_WAIT_IDLE_MS
+                                 : (mem_tight ? WORK_CONN_MEM_IDLE_MS
+                                              : (scarce ? WORK_CONN_SCARCE_IDLE_MS : WORK_CONN_IDLE_MS));
                     if (empty_since == 0) {
                         empty_since = now;
                     }
-                    if (scarce) {
-                        /* 套接字紧缺时主动探活：对端已静默断开的 IPv6/P2P/工作连接在 ~1 秒内回收，
-                         * 即使片内或外置内存仍充裕（未触发内存闸门等待）也能及时腾出名额。 */
+                    if (scarce || mem_waiting) {
+                        /* 套接字紧缺或片内内存紧张时主动探活：对端已静默断开的 IPv6/P2P/工作连接在 ~1 秒内回收。 */
                         oih_yamux_probe(sess, MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
                     }
                     if (now - empty_since >= idle_limit) {
@@ -738,7 +813,13 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
             empty_since = 0;
             if (oih_pal_socket_budget() > 0 && oih_pal_socket_scarce()) {
                 oih_mutex_lock(gw->mx);
-                probe_idle_sessions_locked(gw);
+                if (!oih_pal_queue_external()) {
+            /* 无外置内存且新流被挡在闸门外时，立即回收已经没有流的空闲辅助会话（工作连接/IPv6/P2P），
+             * 并对其余辅助会话发起探活，避免白等几分钟或十几秒。 */
+            (void)reclaim_idle_sessions_locked(gw);
+        } else {
+            probe_idle_sessions_locked(gw);
+        }
                 oih_mutex_unlock(gw->mx);
             }
             /* 内存闸门：不够开工就在这里等。等的时候本会话后面的新流留在 accept 队列里，按先后顺序来 */
@@ -1558,6 +1639,9 @@ void oih_gateway_free(oih_gateway_t *gw)
     }
     if (gw->mem_mx) {
         oih_mutex_free(gw->mem_mx);
+    }
+    if (gw->tls_mx) {
+        oih_mutex_free(gw->tls_mx);
     }
     free(gw);
 }

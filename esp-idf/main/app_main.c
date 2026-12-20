@@ -255,6 +255,7 @@ void app_main(void)
         net_wait_event(2000);
         net_maintain();
         svc_guard_esp_maintain();
+        app_gateway_maintain_low_mem();
         gen = app_gateway_generation();
         if (gen != mdns_gen) {
             mdns_gen = gen;

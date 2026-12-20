@@ -44,7 +44,9 @@ void oih_check_status_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
         t = oih_stream_udp_dial(host, port, OIH_AF_UNSPEC);
         message = "dial udp failed";
     } else {
+        oih_gw_tls_dial_lock(gw);
         t = oih_tls_dial(host, port, 10000, err, sizeof(err));
+        oih_gw_tls_dial_unlock(gw);
         message = err;
     }
     if (t) {
@@ -427,6 +429,10 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
     ctx.end = end;
     ctx.timeout_ms = gw->cfg.scan_timeout_ms > 0 ? gw->cfg.scan_timeout_ms : OIH_SCAN_TIMEOUT_MS;
     workers = gw->cfg.scan_workers > 0 ? gw->cfg.scan_workers : 1;
+    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+        /* 无外置内存时在当前处理线程内顺序扫描，避免再起多个扫描线程叠加栈与并发 TCP 套接字。 */
+        workers = 1;
+    }
     if (workers > end - start + 1) {
         workers = end - start + 1;
     }
@@ -454,18 +460,20 @@ static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *confi
         svc_reply(gw, io, "scanPort", 1, "Failed", "out of memory");
         return;
     }
-    /* 并发受限：workers 个线程从共享计数器取端口 */
-    for (i = 0; i < workers; i++) {
-        oih_mutex_lock(ctx.mx);
-        ctx.running++;
-        oih_mutex_unlock(ctx.mx);
-        threads[n_threads] = oih_thread_create(scan_worker, &ctx, gw->cfg.handler_stack);
-        if (threads[n_threads]) {
-            n_threads++;
-        } else {
+    /* 并发受限：仅 1 个 worker 时直接在当前线程顺序扫描，不再另起线程；否则由工作线程用默认栈并发扫。 */
+    if (workers > 1) {
+        for (i = 0; i < workers; i++) {
             oih_mutex_lock(ctx.mx);
-            ctx.running--;
+            ctx.running++;
             oih_mutex_unlock(ctx.mx);
+            threads[n_threads] = oih_thread_create(scan_worker, &ctx, 0);
+            if (threads[n_threads]) {
+                n_threads++;
+            } else {
+                oih_mutex_lock(ctx.mx);
+                ctx.running--;
+                oih_mutex_unlock(ctx.mx);
+            }
         }
     }
     if (n_threads == 0) {
@@ -979,7 +987,24 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
         addr.family != OIH_AF_INET6) {
         return; /* 访问端没有可用的 IPv6 地址 */
     }
-    /* 先占回连名额再起线程：已有回连存活时不再分配任务对象与 8 KiB 线程栈 */
+    /* 无外置内存时，IPv6 直连只是锦上添花（中继会话仍在工作）：先确认片内能放下一条 yamux 会话
+     * （约 24 KiB）外加至少一条流和余量，不够就跳过，避免多开一条常驻会话把片内堆挤紧。 */
+    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+        size_t avail = gw->cfg.mem.available(gw->cfg.mem.user);
+        size_t pending;
+        size_t sess_need = 2u * ((gw->cfg.mux.thread_stack ? gw->cfg.mux.thread_stack : 4096u) + 512u) +
+                           4608u + gw->cfg.mem.flow_need + 2048u;
+        oih_mutex_lock(gw->mem_mx);
+        pending = gw->mem_pending + gw->mem_held;
+        oih_mutex_unlock(gw->mem_mx);
+        if (avail < pending || avail - pending < sess_need + gw->cfg.mem.stream_need + gw->cfg.mem.reserve) {
+            OIH_LOGI(TAG, "片内内存偏紧，跳过可选 IPv6 直连回连（空闲 %lu，已预留 %lu，需要 %lu）",
+                     (unsigned long)avail, (unsigned long)pending,
+                     (unsigned long)(sess_need + gw->cfg.mem.stream_need + gw->cfg.mem.reserve));
+            return;
+        }
+    }
+    /* 先占回连名额再起线程：已有回连存活时不再分配任务对象与线程栈 */
     if (!ipv6_back_begin(gw)) {
         char text[80];
         oih_addr_str(&addr, text, sizeof(text));
@@ -1063,10 +1088,10 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_m
     } else if (strcmp(type, "scanPort") == 0) {
         svc_scan_port(gw, io, config);
     } else if (strcmp(type, "mDNSFind") == 0) {
-        /* 处理线程栈已分配，mDNS 查询本身不开反方向泵线程与 TCP 目标连接；
-         * 从 mem_pending 降到 mem_held（约 10 KiB 留给查询结果缓冲），避免 2 秒等待期间
+        /* 处理线程栈已分配，mDNS 浏览结果表按需增长且共享单对 UDP 套接字；
+         * 从 mem_pending 降到 mem_held（4 KiB 留给查询结果与 JSON 缓冲），避免 2 秒等待期间
          * mem_pending 重复记账导致 gw_mem_ok 误拒同会话的新流。 */
-        oih_gw_mem_hold(gw, resv, 10240u);
+        oih_gw_mem_hold(gw, resv, 4096u);
         svc_mdns_find(gw, io, config);
     } else if (strcmp(type, "GetIPv6Addr") == 0) {
         oih_gw_mem_hold(gw, resv, 0);

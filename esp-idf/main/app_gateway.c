@@ -12,9 +12,13 @@
 #if CONFIG_SPIRAM
 #include "esp_psram.h"
 #endif
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "app_config.h"
 #include "fwd_cache.h"
+#include "mdns_svc.h"
 #include "net.h"
 #include "svc_espcam.h"
 #include "svc_nas.h"
@@ -219,8 +223,8 @@ void app_gateway_refresh_http_service(void)
     svc_zbthread_refresh_mdns();
 }
 
-/* 网关线程、内置网页和 mDNS 在规划之后才启动，esp32c3 上实测共占约 44 KiB 片内内存 */
-#define APP_SERVICES_RAM (40u * 1024u)
+/* 网关线程、内置网页和精简后的 mDNS 通告在规划之后才启动，实测共占约 28–32 KiB 片内内存 */
+#define APP_SERVICES_RAM (32u * 1024u)
 
 /* 规划缓冲的时候还没登录：一条服务器会话加一条子会话（各两个 yamux 线程、消息帧、在途的 TCP，
  * 子会话另有处理线程）登录后长期占着片内内存，不扣掉的话放大的缓冲会让登录后一条流都放不进闸门。 */
@@ -237,10 +241,104 @@ static size_t runtime_internal_cost(const oih_gateway_config_t *cfg)
  * 两条流加余量之外还有富余才放大，否则保持 Kconfig 的底线。
  * 调用前 cfg->handler_stack 要已经是最终值，片内这条路径按它算一条流的固定开销。 */
 /* 无外置 PSRAM 且启动后片内空闲低于此阈值（约 200 KiB，如 ESP32 / S2 / C3 / 无 PSRAM 的 C5 与 C61）时，
- * 自动收紧处理线程栈与内存闸门余量；片内宽裕（如 C6 / 无 PSRAM 的 S3）或有外置 PSRAM 时不收紧。 */
-#define INTERNAL_TIGHT_THRESHOLD (200u * 1024u)
-#define INTERNAL_TIGHT_HANDLER_STACK 7168u
+ * 自动收紧处理线程栈与内存闸门余量；片内宽裕（如 C6 / 无 PSRAM 的 S3）或有外置 PSRAM 时不收紧。
+ * mDNS 结果缓冲与 WS 拨号缓冲均已移堆，6144 栈实测仍有约 1.7 KiB 以上余量。 */
+#define INTERNAL_TIGHT_THRESHOLD     (200u * 1024u)
+#define INTERNAL_TIGHT_HANDLER_STACK 6144u
 #define INTERNAL_TIGHT_MEM_RESERVE   16384u
+
+/* 无 PSRAM 时的低内存滞回水位：低于 LOW 自动暂停非关键 mDNS 通告并回收空闲辅助会话，高于 HIGH 恢复。 */
+#define LOW_MEM_SHED_BYTES   (44u * 1024u)
+#define LOW_MEM_RESUME_BYTES (68u * 1024u)
+
+/* 二值信号量（非互斥锁，允许跨任务 begin/end，例如 httpd 启动 fw_chk 后由 fw_chk 退出时释放） */
+static SemaphoreHandle_t s_heavy_sem;
+static StaticSemaphore_t s_heavy_sem_buf;
+
+static void heavy_sem_init(void)
+{
+    if (!s_heavy_sem) {
+        s_heavy_sem = xSemaphoreCreateBinaryStatic(&s_heavy_sem_buf);
+        xSemaphoreGive(s_heavy_sem);
+    }
+}
+
+bool app_gateway_heavy_begin(const char *tag, int wait_ms, size_t min_free_bytes)
+{
+    TickType_t ticks;
+    int reclaimed;
+    size_t avail;
+
+    if (ext_ram() > 0) {
+        return true; /* 有外置 PSRAM 时不串行、不暂停服务，充分利用内存保持最高并发 */
+    }
+    heavy_sem_init();
+    ticks = wait_ms < 0 ? portMAX_DELAY : (wait_ms == 0 ? 0 : pdMS_TO_TICKS((uint32_t)wait_ms));
+    if (xSemaphoreTake(s_heavy_sem, ticks) != pdTRUE) {
+        ESP_LOGI(TAG, "已有高内存操作在进行，暂缓 %s", tag ? tag : "heavy");
+        return false;
+    }
+    mdns_svc_suspend(tag ? tag : "heavy");
+    reclaimed = s_gw ? oih_gateway_reclaim_idle(s_gw) : 0;
+    if (reclaimed > 0) {
+        /* 给 FreeRTOS 空闲任务一点时间回收刚退出的 yamux / 会话线程栈 */
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
+    if (min_free_bytes > 0) {
+        avail = oih_esp_mem_free(0);
+        if (avail < min_free_bytes) {
+            ESP_LOGW(TAG, "片内空闲 %u 字节低于 %s 所需门槛 %u 字节，暂缓执行", (unsigned)avail,
+                     tag ? tag : "heavy", (unsigned)min_free_bytes);
+            mdns_svc_resume();
+            xSemaphoreGive(s_heavy_sem);
+            return false;
+        }
+    }
+    return true;
+}
+
+void app_gateway_heavy_end(const char *tag)
+{
+    (void)tag;
+    if (ext_ram() > 0) {
+        return;
+    }
+    mdns_svc_resume();
+    if (s_heavy_sem) {
+        xSemaphoreGive(s_heavy_sem);
+    }
+}
+
+void app_gateway_maintain_low_mem(void)
+{
+    size_t free_i;
+
+    if (ext_ram() > 0) {
+        return;
+    }
+    free_i = oih_esp_mem_free(0);
+    if (free_i < LOW_MEM_SHED_BYTES) {
+        mdns_svc_set_low_mem(true);
+        if (s_gw) {
+            (void)oih_gateway_reclaim_idle(s_gw);
+        }
+    } else if (free_i > LOW_MEM_RESUME_BYTES) {
+        mdns_svc_set_low_mem(false);
+    }
+}
+
+#if CONFIG_OIH_BLE
+static bool ble_mem_prepare(void)
+{
+    /* 无 PSRAM 时启动 NimBLE + 控制器约占 65-80 KiB：先暂停 mDNS 并回收空闲辅助会话，再确认余量。 */
+    return app_gateway_heavy_begin("ble", 3000, 80u * 1024u);
+}
+
+static void ble_mem_done(void)
+{
+    app_gateway_heavy_end("ble");
+}
+#endif
 
 static size_t effective_mem_reserve(bool psram, size_t free_internal)
 {
@@ -454,8 +552,8 @@ int app_gateway_start(void)
     cfg.reconnect_min_ms = 1000;
     cfg.reconnect_max_ms = 3000;
     cfg.handler_stack = CONFIG_OIH_HANDLER_STACK;
-    /* newlib 的 snprintf 在这个调用链上要两千多字节栈；mDNS 结果缓冲已挪到堆上，7168 仍有约 2.7 KiB 余量。
-     * 有外置内存时抬到 8 KiB（栈在 PSRAM 不占片内）；无外置内存且片内偏紧时自动收紧到 7168 省片内内存。 */
+    /* newlib 的 snprintf 在这个调用链上要两千多字节栈；mDNS 与 WS 缓冲均已移堆，6144 仍有约 1.7 KiB 余量。
+     * 有外置内存时抬到 8 KiB（栈在 PSRAM 不占片内）；无外置内存且片内偏紧时自动收紧到 6144 省片内内存。 */
     if (ext_ram() > 0) {
         if (cfg.handler_stack < 8192) {
             cfg.handler_stack = 8192;
@@ -495,6 +593,10 @@ int app_gateway_start(void)
     cfg.on_delete_token = on_delete_token;
 #if CONFIG_OIH_MEM_GATE
     apply_mem_gate(&cfg); /* 放在最后：用量按上面定下来的栈与缓冲算 */
+#endif
+    heavy_sem_init();
+#if CONFIG_OIH_BLE
+    oih_esp_ble_set_mem_hooks(ble_mem_prepare, ble_mem_done);
 #endif
     s_gw = oih_gateway_new(&cfg);
     if (!s_gw) {

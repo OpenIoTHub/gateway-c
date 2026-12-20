@@ -2147,6 +2147,88 @@ static void test_mem_gate_upgrade(void)
     oih_mutex_free(g_mem_mx);
 }
 
+/* oih_gateway_reclaim_idle：立即关闭空闲辅助会话（如子会话），同时保留主登录会话。 */
+static void test_reclaim_idle(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_yamux_t *mux, *sub;
+    oih_yamux_stream_t *st;
+    oih_stream_t *io;
+    oih_yamux_config_t mc;
+    int i, reclaimed;
+
+    oih_gateway_config_init(&cfg);
+    cfg.version = "9.9.9-test";
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 200;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+    REQUIRE(oih_gateway_add_server(gw, g_token, NULL) == OIH_OK);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+
+    /* 只有主会话时不会误关主会话 */
+    CHECK(oih_gateway_reclaim_idle(gw) == 0);
+    CHECK(oih_gateway_any_online(gw));
+
+    /* 在主会话上开一条空闲子会话（NewSubSession） */
+    st = oih_yamux_open(mux);
+    REQUIRE(st != NULL);
+    io = oih_yamux_stream_io(st);
+    REQUIRE(oih_msg_write(io, OIH_MT_NEW_SUB_SESSION, NULL) == OIH_OK);
+    oih_yamux_config_init(&mc);
+    mc.client = true;
+    sub = oih_yamux_create(io, &mc);
+    REQUIRE(sub != NULL);
+    /* 发一次 Ping/Pong 流并关掉，确认子会话已在网关侧注册且进入空闲态 */
+    {
+        oih_yamux_stream_t *ps = oih_yamux_open(sub);
+        oih_stream_t *pio;
+        oih_msg_t resp;
+        REQUIRE(ps != NULL);
+        pio = oih_yamux_stream_io(ps);
+        REQUIRE(oih_msg_write(pio, OIH_MT_PING, NULL) == OIH_OK);
+        REQUIRE(oih_msg_read(pio, &resp, 3000) == OIH_OK);
+        CHECK(oih_msg_is(&resp, OIH_MT_PONG));
+        oih_msg_free(&resp);
+        oih_stream_destroy(pio);
+    }
+    /* 等网关侧处理线程关掉该 Ping 流（子会话流数归零） */
+    reclaimed = 0;
+    for (i = 0; i < 50; i++) {
+        reclaimed = oih_gateway_reclaim_idle(gw);
+        if (reclaimed >= 1) {
+            break;
+        }
+        oih_pal_sleep_ms(20);
+    }
+    CHECK(reclaimed >= 1);
+    for (i = 0; i < 100 && !oih_yamux_is_closed(sub); i++) {
+        oih_pal_sleep_ms(20);
+    }
+    CHECK(oih_yamux_is_closed(sub));
+    CHECK(oih_gateway_any_online(gw));
+    /* 主会话仍然可以正常应答 Ping */
+    {
+        oih_yamux_stream_t *ps = oih_yamux_open(mux);
+        oih_stream_t *pio;
+        oih_msg_t resp;
+        REQUIRE(ps != NULL);
+        pio = oih_yamux_stream_io(ps);
+        REQUIRE(oih_msg_write(pio, OIH_MT_PING, NULL) == OIH_OK);
+        REQUIRE(oih_msg_read(pio, &resp, 3000) == OIH_OK);
+        CHECK(oih_msg_is(&resp, OIH_MT_PONG));
+        oih_msg_free(&resp);
+        oih_stream_destroy(pio);
+    }
+
+    oih_yamux_destroy(sub);
+    oih_yamux_destroy(mux);
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_gateway_free(gw);
+}
+
 static int open_fd_count(void)
 {
     int n = 0, fd;
@@ -2434,6 +2516,8 @@ int main(void)
     test_mem_gate_external();
     fprintf(stderr, "[ RUN ] mem_gate_upgrade\n");
     test_mem_gate_upgrade();
+    fprintf(stderr, "[ RUN ] reclaim_idle\n");
+    test_reclaim_idle();
 
     tcp_echo_stop(&echo);
     udp_srv_stop(&udp_echo);

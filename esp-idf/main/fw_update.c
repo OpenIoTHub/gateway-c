@@ -30,6 +30,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 
+#include "app_gateway.h"
 #include "oih/oih_pal.h"
 #include "pal_esp.h"
 
@@ -235,19 +236,44 @@ static esp_err_t https_open(const char *url, size_t from, esp_http_client_handle
     return ESP_OK;
 }
 
-/* 读到 EOF。cap 含结尾的 NUL 之外的正文上限；超出返回 ESP_ERR_INVALID_SIZE。 */
+/* 读到 EOF。cap 含结尾的 NUL 之外的正文上限；超出返回 ESP_ERR_INVALID_SIZE。
+ * 按 Content-Length 或 2 KiB 起步按需增长，避免拉取几 KiB 的清单时一次预占 16 KiB 片内堆。 */
 static esp_err_t https_read_body(esp_http_client_handle_t client, char **out, size_t cap)
 {
-    char *buf = (char *)malloc(cap + 1);
+    int64_t clen = esp_http_client_get_content_length(client);
+    size_t alloc_cap = cap < 2048u ? cap : 2048u;
+    char *buf;
     size_t got = 0;
     int again = 0;
 
     *out = NULL;
+    if (clen > 0) {
+        if ((size_t)clen > cap) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        alloc_cap = (size_t)clen;
+    }
+    buf = (char *)malloc(alloc_cap + 1);
     if (!buf) {
         return ESP_ERR_NO_MEM;
     }
     while (got < cap) {
-        int n = esp_http_client_read(client, buf + got, (int)(cap - got));
+        int n;
+        if (got == alloc_cap) {
+            size_t next_cap = alloc_cap * 2u;
+            char *nb;
+            if (next_cap > cap) {
+                next_cap = cap;
+            }
+            nb = (char *)realloc(buf, next_cap + 1);
+            if (!nb) {
+                free(buf);
+                return ESP_ERR_NO_MEM;
+            }
+            buf = nb;
+            alloc_cap = next_cap;
+        }
+        n = esp_http_client_read(client, buf + got, (int)(alloc_cap - got));
         if (n == -ESP_ERR_HTTP_EAGAIN) {
             if (++again > 3) {
                 free(buf);
@@ -777,6 +803,7 @@ static void query_worker(void *arg)
     portENTER_CRITICAL(&s_cache_lock);
     s_query_running = 0;
     portEXIT_CRITICAL(&s_cache_lock);
+    app_gateway_heavy_end("fw_check");
 #if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
     if (ext) {
         vTaskDeleteWithCaps(NULL);
@@ -853,24 +880,38 @@ esp_err_t fw_update_query(char *out, size_t cap)
 
     if (start) {
         BaseType_t ok = pdFAIL;
-#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
-        if (oih_pal_thread_stack_external()) {
-            ok = xTaskCreatePinnedToCoreWithCaps(query_worker, "fw_chk", 12288, (void *)(uintptr_t)1, QUERY_TASK_PRIO,
-                                                 NULL, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        }
-#endif
-        if (ok != pdPASS) {
-            ok = xTaskCreatePinnedToCore(query_worker, "fw_chk", 12288, NULL, QUERY_TASK_PRIO, NULL, tskNO_AFFINITY);
-        }
-        if (ok != pdPASS) {
+        if (!app_gateway_heavy_begin("fw_check", 0, 68u * 1024u)) {
             portENTER_CRITICAL(&s_cache_lock);
             s_query_running = 0;
             portEXIT_CRITICAL(&s_cache_lock);
             running = 0;
-            ESP_LOGW(TAG, "检查更新的任务创建失败");
             if (!have) {
-                offer_json(desc->version, NULL, "内存不足，无法检查更新", out, cap);
+                offer_json(desc->version, NULL, "片内内存偏紧，暂缓检查更新", out, cap);
                 return ESP_OK;
+            }
+        } else {
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+            if (oih_pal_thread_stack_external()) {
+                ok = xTaskCreatePinnedToCoreWithCaps(query_worker, "fw_chk", 12288, (void *)(uintptr_t)1,
+                                                     QUERY_TASK_PRIO, NULL, tskNO_AFFINITY,
+                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            }
+#endif
+            if (ok != pdPASS) {
+                ok = xTaskCreatePinnedToCore(query_worker, "fw_chk", 12288, NULL, QUERY_TASK_PRIO, NULL,
+                                             tskNO_AFFINITY);
+            }
+            if (ok != pdPASS) {
+                app_gateway_heavy_end("fw_check");
+                portENTER_CRITICAL(&s_cache_lock);
+                s_query_running = 0;
+                portEXIT_CRITICAL(&s_cache_lock);
+                running = 0;
+                ESP_LOGW(TAG, "检查更新的任务创建失败");
+                if (!have) {
+                    offer_json(desc->version, NULL, "内存不足，无法检查更新", out, cap);
+                    return ESP_OK;
+                }
             }
         }
     }
@@ -904,10 +945,15 @@ esp_err_t fw_update_begin(char *msg, size_t cap)
         set_msg(msg, cap, "正在检查更新，请稍候再试");
         return ESP_ERR_INVALID_STATE;
     }
+    if (!app_gateway_heavy_begin("ota", 5000, 56u * 1024u)) {
+        set_msg(msg, cap, "片内内存偏紧或有其他高内存任务在运行，请稍后重试");
+        return ESP_ERR_NO_MEM;
+    }
     s_notes = xQueueCreate(8, sizeof(fw_note_t));
     s_worker_done = xSemaphoreCreateBinary();
     if (!s_notes || !s_worker_done) {
         notes_stop();
+        app_gateway_heavy_end("ota");
         set_msg(msg, cap, "内存不足，无法下载固件");
         return ESP_ERR_NO_MEM;
     }
@@ -933,6 +979,7 @@ esp_err_t fw_update_begin(char *msg, size_t cap)
         if (ok != pdPASS) {
             snap_set_busy(0);
             notes_stop();
+            app_gateway_heavy_end("ota");
             ESP_LOGW(TAG, "升级任务创建失败");
             set_msg(msg, cap, "内存不足，无法下载固件");
             return ESP_ERR_NO_MEM;
@@ -974,6 +1021,7 @@ esp_err_t fw_update_join(void)
     }
     err = s_worker_err;
     notes_stop();
+    app_gateway_heavy_end("ota");
     if (err != ESP_OK) {
         snap_set_busy(0); /* 失败后不再对外显示这次任务 */
     }

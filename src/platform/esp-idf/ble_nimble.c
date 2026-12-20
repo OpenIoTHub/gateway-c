@@ -36,6 +36,7 @@
 #include "os/os_mbuf.h"
 
 #include "oih/oih_pal.h"
+#include "pal_esp.h"
 
 static const char *TAG = "ble";
 
@@ -903,6 +904,26 @@ int oih_ble_open(const oih_ble_handlers_t *h, oih_ble_info_t *info, char *err, s
     return OIH_OK;
 }
 
+static oih_esp_ble_prepare_fn s_mem_prepare;
+static oih_esp_ble_done_fn s_mem_done;
+static bool s_mem_held;
+
+void oih_esp_ble_set_mem_hooks(oih_esp_ble_prepare_fn prepare, oih_esp_ble_done_fn done)
+{
+    s_mem_prepare = prepare;
+    s_mem_done = done;
+}
+
+static void release_mem_hook_locked(void)
+{
+    if (s_mem_held) {
+        s_mem_held = false;
+        if (s_mem_done) {
+            s_mem_done();
+        }
+    }
+}
+
 int oih_ble_acquire(char *err, size_t errcap)
 {
     esp_err_t rc;
@@ -919,11 +940,20 @@ int oih_ble_acquire(char *err, size_t errcap)
         xSemaphoreGive(s_lifecycle_mx);
         return OIH_OK;
     }
+    if (s_mem_prepare) {
+        if (!s_mem_prepare()) {
+            xSemaphoreGive(s_lifecycle_mx);
+            snprintf(err, errcap, "insufficient internal memory to start bluetooth");
+            return OIH_ERR;
+        }
+        s_mem_held = true;
+    }
     xSemaphoreTake(s_sync_sem, 0);
     xSemaphoreTake(s_host_done_sem, 0);
     s_synced = false;
     rc = nimble_port_init();
     if (rc != ESP_OK) {
+        release_mem_hook_locked();
         xSemaphoreGive(s_lifecycle_mx);
         snprintf(err, errcap, "NimBLE init failed: %s", esp_err_to_name(rc));
         return OIH_ERR;
@@ -940,6 +970,7 @@ int oih_ble_acquire(char *err, size_t errcap)
     if (xSemaphoreTake(s_sync_sem, pdMS_TO_TICKS(SYNC_WAIT_MS)) != pdTRUE) {
         snprintf(err, errcap, "the controller did not sync within %d ms", SYNC_WAIT_MS);
         stop_nimble_locked();
+        release_mem_hook_locked();
         xSemaphoreGive(s_lifecycle_mx);
         return OIH_ERR;
     }
@@ -960,6 +991,7 @@ void oih_ble_release(void)
         s_users--;
         if (s_users == 0) {
             stop_nimble_locked();
+            release_mem_hook_locked();
         }
     }
     xSemaphoreGive(s_lifecycle_mx);
@@ -972,6 +1004,7 @@ void oih_ble_close(void)
     }
     xSemaphoreTake(s_lifecycle_mx, portMAX_DELAY);
     stop_nimble_locked();
+    release_mem_hook_locked();
     s_users = 0;
     s_registered = false;
     memset(&s_h, 0, sizeof(s_h));

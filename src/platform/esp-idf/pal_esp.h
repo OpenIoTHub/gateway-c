@@ -82,6 +82,12 @@ void oih_esp_log_socket_holders(void);
 int oih_esp_igmp_join(int fd, const uint8_t group[4], const uint8_t ifaddr[4]);
 int oih_esp_igmp_leave(int fd, const uint8_t group[4], const uint8_t ifaddr[4]);
 
+/* 按需 BLE 启停前的内存协调钩子（ble_nimble.c）：无 PSRAM 时用于在启动 NimBLE 前暂停非关键服务、
+ * 回收空闲辅助会话并确认片内余量，BLE 停止后恢复。有 PSRAM 或未注册时直接放行。 */
+typedef bool (*oih_esp_ble_prepare_fn)(void);
+typedef void (*oih_esp_ble_done_fn)(void);
+void oih_esp_ble_set_mem_hooks(oih_esp_ble_prepare_fn prepare, oih_esp_ble_done_fn done);
+
 /* ---- 不经网关名额的套接字 ----
  * 内置网页（esp_http_server）同时保持的连接数。它另外固定占 3 个：监听、控制口的收和发。
  * 检查、下载固件的 HTTPS 客户端再占 1 个。oih_pal_socket_budget 从 lwIP 的套接字表里扣掉这些。

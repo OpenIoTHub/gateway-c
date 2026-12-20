@@ -218,6 +218,9 @@ void oih_gateway_access_record(oih_gateway_t *gw, const char *type, const char *
 
 /* 内存闸门的计数（没设闸门时全为 0）。可以在任意线程调用。 */
 void oih_gateway_mem_stats(oih_gateway_t *gw, oih_mem_stats_t *out);
+/* 主动回收当前无活跃流的辅助会话（工作连接、IPv6 直连、P2P；保留主登录会话），
+ * 并对其他辅助会话发起探活以便静默断开的会话尽快释放。返回立即关闭的空闲辅助会话数。 */
+int oih_gateway_reclaim_idle(oih_gateway_t *gw);
 
 /* 停止全部会话并等待处理线程退出（最多 wait_ms 毫秒）。返回仍在运行的线程数。 */
 int oih_gateway_stop(oih_gateway_t *gw, int wait_ms);

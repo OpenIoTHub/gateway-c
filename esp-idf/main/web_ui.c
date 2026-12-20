@@ -831,18 +831,24 @@ static esp_err_t cloud_login_post(httpd_req_t *req)
         if (oih_pal_thread_stack_external()) {
             rc = autosetup_request(&job->got, job->err, sizeof(job->err));
         } else {
-            /* 无 PSRAM 时 httpd 常驻栈较小，gRPC 申请配置临时开 12 KiB 任务执行，用完立即释放 */
+            /* 无 PSRAM 时先排队释放非关键服务（mDNS）与空闲辅助会话，再临时起 12 KiB 任务执行 gRPC，用完即还 */
+            if (!app_gateway_heavy_begin("cloud_login", 10000, 56u * 1024u)) {
+                free(job);
+                return send_text(req, "503 Service Unavailable", "片内内存偏紧或有其他高内存任务在运行，请稍后重试");
+            }
             job->done = xSemaphoreCreateBinary();
             if (!job->done || xTaskCreate(cloud_login_task, "oih_cl", 12288, job, 5, NULL) != pdPASS) {
                 if (job->done) {
                     vSemaphoreDelete(job->done);
                 }
+                app_gateway_heavy_end("cloud_login");
                 free(job);
                 return send_text(req, "503 Service Unavailable", "内存不足，请稍后重试");
             }
             xSemaphoreTake(job->done, portMAX_DELAY);
             vSemaphoreDelete(job->done);
             rc = job->rc;
+            app_gateway_heavy_end("cloud_login");
         }
 
         if (rc == AUTOSETUP_DISABLED) {

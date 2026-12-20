@@ -132,7 +132,9 @@ static void do_connect_stcp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, o
     oih_msg_free(m);
     OIH_LOGI(TAG, "处理STCP连接: %s:%d", host, port);
     err[0] = '\0';
+    oih_gw_tls_dial_lock(gw);
     t = oih_tls_dial(host, port, gw->cfg.dial_timeout_ms, err, sizeof(err));
+    oih_gw_tls_dial_unlock(gw);
     log_host_port(gw, OIH_ACCESS_STCP, host, port, t != NULL, err[0] ? err : "dial failed");
     if (!t) {
         OIH_LOGW(TAG, "STCP连接失败: %s:%d: %s", host, port, err);
@@ -164,22 +166,40 @@ static void do_connect_udp(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oi
 
 static void do_connect_ws(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, bool secure, oih_mem_resv_t *resv)
 {
-    char url[1024], proto[128], origin[512], err[200];
+    struct {
+        char url[1024];
+        char proto[128];
+        char origin[512];
+        char err[200];
+    } *buf = malloc(sizeof(*buf));
     oih_stream_t *t;
 
-    snprintf(url, sizeof(url), "%s", oih_msg_str(m, "TargetUrl", ""));
-    snprintf(proto, sizeof(proto), "%s", oih_msg_str(m, "Protocol", ""));
-    snprintf(origin, sizeof(origin), "%s", oih_msg_str(m, "Origin", ""));
-    oih_msg_free(m);
-    OIH_LOGI(TAG, "处理WebSocket%s连接: %s", secure ? " Secure" : "", url);
-    err[0] = '\0';
-    t = oih_ws_dial(url, proto, origin, gw->cfg.dial_timeout_ms, err, sizeof(err));
-    log_url(gw, secure ? OIH_ACCESS_WSS : OIH_ACCESS_WS, url, t != NULL, err[0] ? err : "dial failed");
-    if (!t) {
-        OIH_LOGW(TAG, "WebSocket连接失败: %s: %s", url, err);
+    if (!buf) {
+        oih_msg_free(m);
         oih_stream_destroy(io);
         return;
     }
+    snprintf(buf->url, sizeof(buf->url), "%s", oih_msg_str(m, "TargetUrl", ""));
+    snprintf(buf->proto, sizeof(buf->proto), "%s", oih_msg_str(m, "Protocol", ""));
+    snprintf(buf->origin, sizeof(buf->origin), "%s", oih_msg_str(m, "Origin", ""));
+    oih_msg_free(m);
+    OIH_LOGI(TAG, "处理WebSocket%s连接: %s", secure ? " Secure" : "", buf->url);
+    buf->err[0] = '\0';
+    if (secure) {
+        oih_gw_tls_dial_lock(gw);
+    }
+    t = oih_ws_dial(buf->url, buf->proto, buf->origin, gw->cfg.dial_timeout_ms, buf->err, sizeof(buf->err));
+    if (secure) {
+        oih_gw_tls_dial_unlock(gw);
+    }
+    log_url(gw, secure ? OIH_ACCESS_WSS : OIH_ACCESS_WS, buf->url, t != NULL, buf->err[0] ? buf->err : "dial failed");
+    if (!t) {
+        OIH_LOGW(TAG, "WebSocket连接失败: %s: %s", buf->url, buf->err);
+        free(buf);
+        oih_stream_destroy(io);
+        return;
+    }
+    free(buf);
     join_and_destroy(gw, io, t, gw->cfg.pump_buf, gw->cfg.pump_buf, resv);
 }
 

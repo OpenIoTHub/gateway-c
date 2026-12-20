@@ -16,7 +16,10 @@ static const char *TAG = "mdns";
 #define MDNS_PORT      5353
 #define MDNS_GROUP     "224.0.0.251"
 #define MDNS_MAX_WIRE  255  /* 线格式域名的最大长度 */
-#define MDNS_MAX_PKT   9000 /* RFC 6762 §17 */
+#ifndef OIH_MDNS_MAX_PKT
+#define OIH_MDNS_MAX_PKT 9000 /* RFC 6762 §17 */
+#endif
+#define MDNS_MAX_PKT   OIH_MDNS_MAX_PKT
 #define MDNS_MAX_ADDRS 8
 #define MDNS_MAX_TXT   64
 #define MDNS_FOLLOWUP_TRIES 3
@@ -68,13 +71,41 @@ struct oih_mdns {
     int max;
     mdns_inst_t *insts;
     int n_insts;
+    int cap_insts;
     mdns_srv_t *srvs;
     int n_srvs;
+    int cap_srvs;
     mdns_txt_t *txts;
     int n_txts;
+    int cap_txts;
     mdns_host_t *hosts;
     int n_hosts;
+    int cap_hosts;
 };
+
+static bool mdns_grow(void **arr, int *cap, int count, int max, size_t elem_size)
+{
+    int ncap;
+    void *n;
+
+    if (count < *cap) {
+        return true;
+    }
+    if (count >= max) {
+        return false;
+    }
+    ncap = *cap ? (*cap * 2) : 2;
+    if (ncap > max) {
+        ncap = max;
+    }
+    n = realloc(*arr, (size_t)ncap * elem_size);
+    if (!n) {
+        return false;
+    }
+    *arr = n;
+    *cap = ncap;
+    return true;
+}
 
 /* ---------------- 域名：线格式 ↔ 文本 ---------------- */
 
@@ -314,11 +345,8 @@ oih_mdns_t *oih_mdns_new(const char *service, const char *domain)
     snprintf(full, sizeof(full), "%s.%s", m->service, m->domain);
     m->enumerate = strcmp(m->service, "_services._dns-sd._udp") == 0;
     m->max = OIH_MDNS_MAX_RESULTS;
-    m->insts = (mdns_inst_t *)calloc((size_t)m->max, sizeof(*m->insts));
-    m->srvs = (mdns_srv_t *)calloc((size_t)m->max, sizeof(*m->srvs));
-    m->txts = (mdns_txt_t *)calloc((size_t)m->max, sizeof(*m->txts));
-    m->hosts = (mdns_host_t *)calloc((size_t)m->max, sizeof(*m->hosts));
-    if (dname_from_text(full, &m->qname) != 0 || !m->insts || !m->srvs || !m->txts || !m->hosts) {
+    /* 结果表按需增长（0→2→4→…→max），避免并发多条空 mDNSFind 预占大量堆内存。 */
+    if (dname_from_text(full, &m->qname) != 0) {
         oih_mdns_free(m);
         return NULL;
     }
@@ -439,7 +467,7 @@ size_t oih_mdns_build_followup(oih_mdns_t *m, bool unicast_response, uint8_t *ou
     for (i = 0; i < m->n_srvs; i++) {
         mdns_host_t *h = find_host(m, &m->srvs[i].target);
         if (!h) {
-            if (m->n_hosts >= m->max) {
+            if (!mdns_grow((void **)&m->hosts, &m->cap_hosts, m->n_hosts, m->max, sizeof(*m->hosts))) {
                 continue;
             }
             h = &m->hosts[m->n_hosts++];
@@ -467,7 +495,7 @@ static void on_ptr(oih_mdns_t *m, const dname_t *target, uint32_t ttl)
             return;
         }
     }
-    if (m->n_insts < m->max) {
+    if (mdns_grow((void **)&m->insts, &m->cap_insts, m->n_insts, m->max, sizeof(*m->insts))) {
         m->insts[m->n_insts].name = *target;
         m->insts[m->n_insts].ttl = ttl;
         m->insts[m->n_insts].tries = 0;
@@ -479,7 +507,7 @@ static void on_srv(oih_mdns_t *m, const dname_t *owner, const dname_t *target, i
 {
     mdns_srv_t *s = find_srv(m, owner);
     if (!s) {
-        if (m->n_srvs >= m->max) {
+        if (!mdns_grow((void **)&m->srvs, &m->cap_srvs, m->n_srvs, m->max, sizeof(*m->srvs))) {
             return;
         }
         s = &m->srvs[m->n_srvs++];
@@ -493,9 +521,10 @@ static void on_txt(oih_mdns_t *m, const dname_t *owner, const uint8_t *rdata, si
 {
     mdns_txt_t *t = find_txt(m, owner);
     size_t off = 0;
+    int want = 0;
 
     if (!t) {
-        if (m->n_txts >= m->max) {
+        if (!mdns_grow((void **)&m->txts, &m->cap_txts, m->n_txts, m->max, sizeof(*m->txts))) {
             return;
         }
         t = &m->txts[m->n_txts++];
@@ -503,11 +532,23 @@ static void on_txt(oih_mdns_t *m, const dname_t *owner, const uint8_t *rdata, si
         t->owner = *owner;
     }
     txt_clear(t);
-    t->strs = (char **)calloc(MDNS_MAX_TXT, sizeof(*t->strs));
+    while (off < rdlen && want < MDNS_MAX_TXT) {
+        size_t slen = rdata[off];
+        if (off + 1 + slen > rdlen) {
+            break;
+        }
+        want++;
+        off += slen + 1;
+    }
+    if (want == 0) {
+        return;
+    }
+    t->strs = (char **)calloc((size_t)want, sizeof(*t->strs));
     if (!t->strs) {
         return;
     }
-    while (off < rdlen && t->n < MDNS_MAX_TXT) {
+    off = 0;
+    while (off < rdlen && t->n < want) {
         size_t slen = rdata[off];
         char *s;
         if (off + 1 + slen > rdlen) {
@@ -536,6 +577,9 @@ static mdns_host_t *host_slot(oih_mdns_t *m, const dname_t *name)
         return h;
     }
     if (m->n_hosts < m->max) {
+        if (!mdns_grow((void **)&m->hosts, &m->cap_hosts, m->n_hosts, m->max, sizeof(*m->hosts))) {
+            return NULL;
+        }
         h = &m->hosts[m->n_hosts++];
     } else {
         for (i = 0; i < m->n_hosts && !h; i++) {

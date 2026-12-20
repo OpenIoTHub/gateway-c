@@ -99,6 +99,9 @@ struct oih_gateway {
     size_t mem_pending;        /* 已放行、还没把内存分配完的流的预留之和 */
     size_t mem_held;           /* 流、会话存活期间一直留着的那一份（在途的数据）之和 */
     oih_mem_stats_t mem_stats;
+    /* 无外置 PSRAM 且启用内存闸门时串行化 TLS 握手（只包拨号握手，不包数据转发），
+     * 避免多条 STCP/WSS/CheckStatus(tls) 同时申请多份 mbedTLS 握手缓冲打穿片内堆。 */
+    oih_mutex_t *tls_mx;
 
     /* 扩展能力 ble：控制器打开成功时非 NULL（只在定义了 OIH_ENABLE_BLE 的构建里），创建后不变 */
     oih_ble_hub_t *ble;
@@ -143,6 +146,9 @@ void oih_gw_mem_hold(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep);
 bool oih_gw_mem_upgrade(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t need, size_t headroom);
 /* 归还全部预留并把 *resv 清零：这条流结束了。*resv 为 0 时什么也不做，所以可以在每条出口上都调用。 */
 void oih_gw_mem_settle(oih_gateway_t *gw, oih_mem_resv_t *resv);
+/* 无外置内存且启用内存闸门时串行化 TLS 握手；有外置内存或未启用闸门时为空操作。 */
+void oih_gw_tls_dial_lock(oih_gateway_t *gw);
+void oih_gw_tls_dial_unlock(oih_gateway_t *gw);
 
 /* ---- 流分发（oih_handler.c） ----
  * resv 是这条流过内存闸门时记下的预留（oih_gw_mem_admit）：转发或会话建起来之后降到在途数据的那一份
