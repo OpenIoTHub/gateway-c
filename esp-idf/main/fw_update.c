@@ -793,17 +793,32 @@ static esp_err_t do_apply(char *msg, size_t cap)
     return rc;
 }
 
-/* 后台检查更新。有 PSRAM 且芯片允许片外栈时放片外，避免在片内较紧的芯片（如 ESP32-C5）上与
- * 转发连接争抢片内内存；检查不写 Flash，不触发关缓存。跑完自己删掉。 */
+/* 后台检查更新。有 PSRAM 且芯片允许片外栈时放片外；无 PSRAM 时在后台工作线程内部参与
+ * 高内存串行协调，绝不阻塞持续运行的 httpd 线程。检查不写 Flash，不触发关缓存。跑完自己删掉。 */
 static void query_worker(void *arg)
 {
     int ext = arg != NULL;
 
-    do_query();
-    portENTER_CRITICAL(&s_cache_lock);
-    s_query_running = 0;
-    portEXIT_CRITICAL(&s_cache_lock);
-    app_gateway_heavy_end("fw_check");
+    if (!app_gateway_heavy_begin("fw_check", 0, 56u * 1024u)) {
+        const esp_app_desc_t *desc = esp_app_get_description();
+        char out[sizeof(s_cache)];
+        offer_json(desc->version, NULL, "片内内存偏紧，暂缓检查更新", out, sizeof(out));
+        portENTER_CRITICAL(&s_cache_lock);
+        if (!s_cache_ok) {
+            memcpy(s_cache, out, sizeof(s_cache));
+            s_cache_ok = 1;
+            s_cache_good = 0;
+            s_cache_us = esp_timer_get_time();
+        }
+        s_query_running = 0;
+        portEXIT_CRITICAL(&s_cache_lock);
+    } else {
+        do_query();
+        app_gateway_heavy_end("fw_check");
+        portENTER_CRITICAL(&s_cache_lock);
+        s_query_running = 0;
+        portEXIT_CRITICAL(&s_cache_lock);
+    }
 #if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
     if (ext) {
         vTaskDeleteWithCaps(NULL);
@@ -819,7 +834,15 @@ static char s_apply_msg[160];
 static void apply_worker(void *arg)
 {
     (void)arg;
-    s_worker_err = do_apply(s_apply_msg, sizeof(s_apply_msg));
+    /* 高内存串行协调与非关键服务让路在独立 OTA 后台任务中完成，不阻塞 httpd 线程。 */
+    if (!app_gateway_heavy_begin("ota", 5000, 48u * 1024u)) {
+        set_msg(s_apply_msg, sizeof(s_apply_msg), "片内内存偏紧或有其他高内存任务在运行，请稍后重试");
+        publish_phase("error", -1, s_apply_msg, 1, ESP_ERR_NO_MEM);
+        s_worker_err = ESP_ERR_NO_MEM;
+    } else {
+        s_worker_err = do_apply(s_apply_msg, sizeof(s_apply_msg));
+        app_gateway_heavy_end("ota");
+    }
     if (s_worker_done) {
         xSemaphoreGive(s_worker_done);
     }
@@ -880,38 +903,25 @@ esp_err_t fw_update_query(char *out, size_t cap)
 
     if (start) {
         BaseType_t ok = pdFAIL;
-        if (!app_gateway_heavy_begin("fw_check", 0, 68u * 1024u)) {
+        /* 不在 httpd 线程里调用串行调度或等待 mDNS 停止：立即起后台任务，由 query_worker 自行协调内存。 */
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+        if (oih_pal_thread_stack_external()) {
+            ok = xTaskCreatePinnedToCoreWithCaps(query_worker, "fw_chk", 12288, (void *)(uintptr_t)1, QUERY_TASK_PRIO,
+                                                 NULL, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
+#endif
+        if (ok != pdPASS) {
+            ok = xTaskCreatePinnedToCore(query_worker, "fw_chk", 12288, NULL, QUERY_TASK_PRIO, NULL, tskNO_AFFINITY);
+        }
+        if (ok != pdPASS) {
             portENTER_CRITICAL(&s_cache_lock);
             s_query_running = 0;
             portEXIT_CRITICAL(&s_cache_lock);
             running = 0;
+            ESP_LOGW(TAG, "检查更新的任务创建失败");
             if (!have) {
-                offer_json(desc->version, NULL, "片内内存偏紧，暂缓检查更新", out, cap);
+                offer_json(desc->version, NULL, "内存不足，无法检查更新", out, cap);
                 return ESP_OK;
-            }
-        } else {
-#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
-            if (oih_pal_thread_stack_external()) {
-                ok = xTaskCreatePinnedToCoreWithCaps(query_worker, "fw_chk", 12288, (void *)(uintptr_t)1,
-                                                     QUERY_TASK_PRIO, NULL, tskNO_AFFINITY,
-                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            }
-#endif
-            if (ok != pdPASS) {
-                ok = xTaskCreatePinnedToCore(query_worker, "fw_chk", 12288, NULL, QUERY_TASK_PRIO, NULL,
-                                             tskNO_AFFINITY);
-            }
-            if (ok != pdPASS) {
-                app_gateway_heavy_end("fw_check");
-                portENTER_CRITICAL(&s_cache_lock);
-                s_query_running = 0;
-                portEXIT_CRITICAL(&s_cache_lock);
-                running = 0;
-                ESP_LOGW(TAG, "检查更新的任务创建失败");
-                if (!have) {
-                    offer_json(desc->version, NULL, "内存不足，无法检查更新", out, cap);
-                    return ESP_OK;
-                }
             }
         }
     }
@@ -945,15 +955,10 @@ esp_err_t fw_update_begin(char *msg, size_t cap)
         set_msg(msg, cap, "正在检查更新，请稍候再试");
         return ESP_ERR_INVALID_STATE;
     }
-    if (!app_gateway_heavy_begin("ota", 5000, 56u * 1024u)) {
-        set_msg(msg, cap, "片内内存偏紧或有其他高内存任务在运行，请稍后重试");
-        return ESP_ERR_NO_MEM;
-    }
     s_notes = xQueueCreate(8, sizeof(fw_note_t));
     s_worker_done = xSemaphoreCreateBinary();
     if (!s_notes || !s_worker_done) {
         notes_stop();
-        app_gateway_heavy_end("ota");
         set_msg(msg, cap, "内存不足，无法下载固件");
         return ESP_ERR_NO_MEM;
     }
@@ -979,7 +984,6 @@ esp_err_t fw_update_begin(char *msg, size_t cap)
         if (ok != pdPASS) {
             snap_set_busy(0);
             notes_stop();
-            app_gateway_heavy_end("ota");
             ESP_LOGW(TAG, "升级任务创建失败");
             set_msg(msg, cap, "内存不足，无法下载固件");
             return ESP_ERR_NO_MEM;
@@ -1021,7 +1025,6 @@ esp_err_t fw_update_join(void)
     }
     err = s_worker_err;
     notes_stop();
-    app_gateway_heavy_end("ota");
     if (err != ESP_OK) {
         snap_set_busy(0); /* 失败后不再对外显示这次任务 */
     }

@@ -147,18 +147,37 @@ static void qr_gateway_url(const char *run_id, const char *host, char *out, size
     }
 }
 
-/* 整张 SVG 先拼好再一次写出（通常 7–8 KB，超过 4 KB 的 malloc 落在 PSRAM）。以前每 512 字节一个 chunk，
- * 每个 chunk 三次小 send，经网关代理时整张图要多等上百毫秒。 */
+static void qr_emit_svg(oih_web_stream_t *st, const uint8_t *qr, int size, int dim)
+{
+    int x, y;
+
+    oih_web_stream_printf(
+        st,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"300\" height=\"300\" viewBox=\"0 0 %d %d\" "
+        "shape-rendering=\"crispEdges\"><rect width=\"100%%\" height=\"100%%\" fill=\"#fff\"/>"
+        "<path fill=\"#000\" d=\"",
+        dim, dim);
+    for (y = 0; y < size && st->err == ESP_OK; y++) {
+        for (x = 0; x < size && st->err == ESP_OK; x++) {
+            if (qrcodegen_getModule(qr, x, y)) {
+                oih_web_stream_printf(st, "M%d,%dh1v1h-1z", x + QR_BORDER, y + QR_BORDER);
+            }
+        }
+    }
+    oih_web_stream_puts(st, "\"/></svg>");
+}
+
+/* 两遍式流式输出 SVG：第一遍算出精确 Content-Length，第二遍经 1 KiB 栈缓冲直接发往网络，
+ * 不再一次 malloc 9–14 KiB 整图缓冲，同时保持精确 Content-Length（无 chunked 帧开销）。 */
 static esp_err_t qr_get(httpd_req_t *req)
 {
-    static const char tail[] = "\"/></svg>";
     app_server_info_t servers[CONFIG_OIH_MAX_SERVERS + 1];
     char query[96], want[64] = "", content[384];
     uint8_t *qr, *tmp;
-    char *svg;
+    oih_web_stream_t st;
     int n = app_gateway_servers(servers, CONFIG_OIH_MAX_SERVERS + 1);
-    int i, pick = -1, size, dim, x, y, dark = 0;
-    size_t off, cap;
+    int i, pick = -1, size, dim;
+    size_t total;
     esp_err_t rc;
 
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
@@ -188,37 +207,20 @@ static esp_err_t qr_get(httpd_req_t *req)
     free(tmp);
     size = qrcodegen_getSize(qr);
     dim = size + 2 * QR_BORDER;
-    for (y = 0; y < size; y++) {
-        for (x = 0; x < size; x++) {
-            dark += qrcodegen_getModule(qr, x, y) ? 1 : 0;
-        }
-    }
-    /* 每个深色模块 "M%d,%dh1v1h-1z" 最多 16 字节（坐标不超过两位数） */
-    cap = 256 + (size_t)dark * 16 + sizeof(tail);
-    svg = (char *)malloc(cap);
-    if (!svg) {
+
+    oih_web_stream_init_count(&st);
+    qr_emit_svg(&st, qr, size, dim);
+    total = st.total;
+    if (st.err != ESP_OK) {
         free(qr);
         return httpd_resp_send_500(req);
     }
-    off = (size_t)snprintf(svg, cap,
-                           "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"300\" height=\"300\" viewBox=\"0 0 %d %d\" "
-                           "shape-rendering=\"crispEdges\"><rect width=\"100%%\" height=\"100%%\" fill=\"#fff\"/>"
-                           "<path fill=\"#000\" d=\"",
-                           dim, dim);
-    for (y = 0; y < size; y++) {
-        for (x = 0; x < size && off + 17 < cap; x++) {
-            if (qrcodegen_getModule(qr, x, y)) {
-                off += (size_t)snprintf(svg + off, cap - off, "M%d,%dh1v1h-1z", x + QR_BORDER, y + QR_BORDER);
-            }
-        }
+    rc = oih_web_stream_begin(&st, req, NULL, "image/svg+xml", "Cache-Control: no-store\r\n", total);
+    if (rc == ESP_OK) {
+        qr_emit_svg(&st, qr, size, dim);
+        rc = oih_web_stream_finish(&st);
     }
     free(qr);
-    if (off + sizeof(tail) <= cap) {
-        memcpy(svg + off, tail, sizeof(tail) - 1);
-        off += sizeof(tail) - 1;
-    }
-    rc = oih_web_send_whole(req, NULL, "image/svg+xml", "Cache-Control: no-store\r\n", svg, off);
-    free(svg);
     return rc;
 }
 
@@ -822,13 +824,24 @@ typedef struct {
     autosetup_result_t got;
     char err[160];
     int rc;
+    bool busy;
     SemaphoreHandle_t done;
 } cloud_login_job_t;
 
 static void cloud_login_task(void *arg)
 {
     cloud_login_job_t *job = (cloud_login_job_t *)arg;
+    /* 高内存串行协调在后台任务内执行（非阻塞探查），避免阻塞持续运行的 httpd 线程。 */
+    if (!app_gateway_heavy_begin("cloud_login", 0, 48u * 1024u)) {
+        job->busy = true;
+        job->rc = AUTOSETUP_FAILED;
+        snprintf(job->err, sizeof(job->err), "片内内存偏紧或有其他高内存任务在运行，请稍后重试");
+        xSemaphoreGive(job->done);
+        vTaskDelete(NULL);
+        return;
+    }
     job->rc = autosetup_request(&job->got, job->err, sizeof(job->err));
+    app_gateway_heavy_end("cloud_login");
     xSemaphoreGive(job->done);
     vTaskDelete(NULL);
 }
@@ -855,24 +868,23 @@ static esp_err_t cloud_login_post(httpd_req_t *req)
         if (oih_pal_thread_stack_external()) {
             rc = autosetup_request(&job->got, job->err, sizeof(job->err));
         } else {
-            /* 无 PSRAM 时先排队释放非关键服务（mDNS）与空闲辅助会话，再临时起 12 KiB 任务执行 gRPC，用完即还 */
-            if (!app_gateway_heavy_begin("cloud_login", 10000, 56u * 1024u)) {
-                free(job);
-                return send_text(req, "503 Service Unavailable", "片内内存偏紧或有其他高内存任务在运行，请稍后重试");
-            }
+            /* 无 PSRAM 时 httpd 本身作为持续运行线程不参与串行调度，把耗栈的 gRPC 卸载到临时任务。 */
             job->done = xSemaphoreCreateBinary();
             if (!job->done || xTaskCreate(cloud_login_task, "oih_cl", 12288, job, 5, NULL) != pdPASS) {
                 if (job->done) {
                     vSemaphoreDelete(job->done);
                 }
-                app_gateway_heavy_end("cloud_login");
                 free(job);
                 return send_text(req, "503 Service Unavailable", "内存不足，请稍后重试");
             }
             xSemaphoreTake(job->done, portMAX_DELAY);
             vSemaphoreDelete(job->done);
             rc = job->rc;
-            app_gateway_heavy_end("cloud_login");
+            if (job->busy) {
+                snprintf(msg, sizeof(msg), "%s", job->err);
+                free(job);
+                return send_text(req, "503 Service Unavailable", msg);
+            }
         }
 
         if (rc == AUTOSETUP_DISABLED) {
@@ -899,15 +911,33 @@ static esp_err_t cloud_login_post(httpd_req_t *req)
 
 /* ---------------- /api/access-log（PROTOCOL §12.1） ---------------- */
 
+static void access_log_emit_json(oih_web_stream_t *st, const oih_access_entry_t *entries, int n, int capacity)
+{
+    int i;
+
+    oih_web_stream_printf(st, "{\"capacity\":%d,\"entries\":[", capacity > 0 ? capacity : 0);
+    for (i = 0; entries && i < n && st->err == ESP_OK; i++) {
+        const oih_access_entry_t *e = &entries[i];
+        oih_web_stream_printf(st, i ? ",{\"time\":%lld,\"type\":" : "{\"time\":%lld,\"type\":", (long long)e->time);
+        oih_web_stream_json_str(st, e->type);
+        oih_web_stream_puts(st, ",\"target\":");
+        oih_web_stream_json_str(st, e->target);
+        oih_web_stream_puts(st, e->ok ? ",\"ok\":true,\"error\":" : ",\"ok\":false,\"error\":");
+        oih_web_stream_json_str(st, e->error);
+        oih_web_stream_printf(st, ",\"count\":%u}", (unsigned)e->count);
+    }
+    oih_web_stream_puts(st, "]}");
+}
+
 /* 访问日志：{"capacity":N,"entries":[...]}，从新到旧；?limit=N 限制条数，缺省或不合法时是全部。
- * 日志在核心的网关对象里（定长数组，条数见 Kconfig 的 OIH_ACCESS_LOG_CAPACITY）。
- * 只读、不含凭据，与 /status 一样不要求口令。 */
+ * 两遍式流式输出 JSON，不再额外 malloc 整段 JSON 字符串缓冲。 */
 static esp_err_t access_log_get(httpd_req_t *req)
 {
     char query[48], val[12];
-    size_t len = 0, i;
-    int limit = 0;
-    char *json;
+    size_t i;
+    int limit = 0, cap, want, n = 0;
+    oih_access_entry_t *snap = NULL;
+    oih_web_stream_t st;
     esp_err_t rc;
 
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
@@ -922,12 +952,31 @@ static esp_err_t access_log_get(httpd_req_t *req)
             }
         }
     }
-    json = oih_gateway_access_log_json(app_gateway(), limit, &len);
-    if (!json) {
+    cap = oih_gateway_access_log_capacity(app_gateway());
+    want = cap;
+    if (limit > 0 && limit < want) {
+        want = limit;
+    }
+    if (want > 0) {
+        snap = (oih_access_entry_t *)malloc((size_t)want * sizeof(*snap));
+        if (!snap) {
+            return httpd_resp_send_500(req);
+        }
+        n = oih_gateway_access_log(app_gateway(), snap, want);
+    }
+    oih_web_stream_init_count(&st);
+    access_log_emit_json(&st, snap, n, cap);
+    if (st.err != ESP_OK) {
+        free(snap);
         return httpd_resp_send_500(req);
     }
-    rc = send_json(req, NULL, json, len);
-    free(json);
+    rc = oih_web_stream_begin(&st, req, NULL, "application/json; charset=utf-8", "Cache-Control: no-store\r\n",
+                              st.total);
+    if (rc == ESP_OK) {
+        access_log_emit_json(&st, snap, n, cap);
+        rc = oih_web_stream_finish(&st);
+    }
+    free(snap);
     return rc;
 }
 
@@ -975,35 +1024,62 @@ static esp_err_t services_supported_get(httpd_req_t *req)
     return send_cjson(req, "200 OK", root);
 }
 
+static void stream_one_service(oih_web_stream_t *st, cJSON *obj, bool *first)
+{
+    char *text;
+
+    if (!obj) {
+        return;
+    }
+    text = cJSON_PrintUnformatted(obj);
+    cJSON_Delete(obj); /* 立刻释放 cJSON 树，避免与下一个服务同时占堆 */
+    if (!text) {
+        st->err = ESP_ERR_NO_MEM;
+        return;
+    }
+    if (!*first) {
+        oih_web_stream_write(st, ",", 1);
+    }
+    *first = false;
+    oih_web_stream_write(st, text, strlen(text));
+    free(text);
+}
+
+/* 逐项生成并流式发送每个内置服务 JSON，每项写完立即释放 cJSON 与文本缓冲，降低瞬时堆峰值。 */
 static esp_err_t services_get(httpd_req_t *req)
 {
-    cJSON *root = cJSON_CreateObject();
-    cJSON *arr = root ? cJSON_AddArrayToObject(root, "services") : NULL;
-    cJSON *cam, *nas, *zb;
+    oih_web_stream_t st;
+    bool first = true;
+    bool first_type = true;
+    esp_err_t rc;
 
-    if (!root || !arr) {
-        cJSON_Delete(root);
-        return httpd_resp_send_500(req);
+    rc = oih_web_stream_begin_chunked(&st, req, "200 OK", "application/json; charset=utf-8",
+                                      "Cache-Control: no-store\r\n");
+    if (rc != ESP_OK) {
+        return rc;
     }
-    add_supported_services_array(root, "supported_types");
+    oih_web_stream_puts(&st, "{\"supported_types\":[");
+    if (svc_espcam_supported()) {
+        oih_web_stream_puts(&st, "\"espcam\"");
+        first_type = false;
+    }
+    if (svc_nas_supported()) {
+        oih_web_stream_puts(&st, first_type ? "\"nas\"" : ",\"nas\"");
+        first_type = false;
+    }
+    if (svc_zbthread_supported()) {
+        oih_web_stream_puts(&st, first_type ? "\"zbthread\"" : ",\"zbthread\"");
+    }
 #if CONFIG_OIH_APP_OTA
-    cJSON_AddBoolToObject(root, "ota", 1);
+    oih_web_stream_puts(&st, "],\"ota\":true,\"services\":[");
 #else
-    cJSON_AddBoolToObject(root, "ota", 0);
+    oih_web_stream_puts(&st, "],\"ota\":false,\"services\":[");
 #endif
-    cam = svc_espcam_status_cjson(true);
-    if (cam) {
-        cJSON_AddItemToArray(arr, cam);
-    }
-    nas = svc_nas_status_cjson(true);
-    if (nas) {
-        cJSON_AddItemToArray(arr, nas);
-    }
-    zb = svc_zbthread_status_cjson(true);
-    if (zb) {
-        cJSON_AddItemToArray(arr, zb);
-    }
-    return send_cjson(req, "200 OK", root);
+    stream_one_service(&st, svc_espcam_status_cjson(true), &first);
+    stream_one_service(&st, svc_nas_status_cjson(true), &first);
+    stream_one_service(&st, svc_zbthread_status_cjson(true), &first);
+    oih_web_stream_puts(&st, "]}");
+    return oih_web_stream_finish(&st);
 }
 
 static esp_err_t service_espcam_get(httpd_req_t *req)

@@ -50,7 +50,8 @@ int app_gateway_remove(const char *run_id);
 /* 服务器列表每变化一次加一（mDNS 的 TXT 记录据此刷新）。 */
 uint32_t app_gateway_generation(void);
 
-/* 无外置 PSRAM 时的高内存操作有序调度（OTA 下载、固件检查、云端申请配置、按需 BLE）：
+/* 无外置 PSRAM 时的高内存后台任务有序调度（OTA 下载、固件检查、云端申请配置、按需 BLE）：
+ *   - 仅在各独立后台工作任务内部调用，内置 HTTP 管理服务（httpd）作为持续运行线程不参与串行调度且永不暂停；
  *   - 串行化高内存任务，避免多个几十 KiB 的瞬时峰值叠加；
  *   - 开工前暂时关闭非关键服务（mDNS 通告）并回收空闲辅助会话；
  *   - min_free_bytes > 0 时检查腾出后的片内空闲内存，不够则立即恢复并返回 false。
