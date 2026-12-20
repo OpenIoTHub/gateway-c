@@ -76,7 +76,7 @@ static void ipv6_conn_thread(void *p)
     }
     OIH_LOGI(TAG, "IPv6 直连会话建立: %s", c.peer);
     /* 与 Go 版一致：直连会话不绑定 token（其上不能再建工作连接 / P2P） */
-    oih_serve_session(gw, NULL, sess, 1, NULL);
+    oih_serve_session(gw, NULL, sess, 1, NULL, OIH_SESS_IPV6);
     OIH_LOGI(TAG, "IPv6 直连会话结束: %s", c.peer);
 }
 

@@ -587,6 +587,12 @@ int app_gateway_start(void)
 #else
     cfg.enable_p2p = false;
 #endif
+    /* 无外置 PSRAM 时：始终保持登录主连接，但工作连接/P2P 仅保留一条（连上 P2P 后立即关闭多余工作连接与 P2P）。
+     * 有外置 PSRAM 时保持 false，允许多条直连与工作连接并行以获得更高吞吐。 */
+    cfg.single_work_session = (ext_ram() == 0);
+    if (cfg.single_work_session) {
+        ESP_LOGI(TAG, "无外置 PSRAM：启用单辅助会话模式（已连 P2P 时关闭工作连接，仅保留主登录连接 + 1 条 P2P）");
+    }
 #ifdef CONFIG_OIH_DISABLED_CAPABILITIES
     cfg.disabled_caps = CONFIG_OIH_DISABLED_CAPABILITIES; /* 固件没有 yaml 配置：编译期裁剪能力清单 */
 #endif

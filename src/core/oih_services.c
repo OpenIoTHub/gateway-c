@@ -900,6 +900,12 @@ static void ipv6_connect_thread(void *p)
         return;
     }
 
+    if (gw->cfg.single_work_session && oih_gw_has_live_p2p(gw, NULL, false)) {
+        OIH_LOGI(TAG, "已有正常工作的 P2P 连接，跳过 IPv6 回连");
+        oih_stream_destroy(io);
+        ipv6_back_end(gw);
+        return;
+    }
     sess = oih_yamux_create(io, &gw->cfg.mux);
     if (!sess) {
         oih_stream_destroy(io);
@@ -917,7 +923,7 @@ static void ipv6_connect_thread(void *p)
     OIH_LOGI(TAG, "IPv6 直连会话建立: %s", text);
     /* 与 Go 版一致：直连会话不绑定 token（其上不能再建工作连接 / P2P）。
      * depth 1：没有流时空闲回收，和到服务器的工作连接一样。保活失败也会结束这条会话。 */
-    oih_serve_session(gw, NULL, sess, 1, NULL);
+    oih_serve_session(gw, NULL, sess, 1, NULL, OIH_SESS_IPV6);
     OIH_LOGI(TAG, "IPv6 直连会话结束: %s", text);
     ipv6_back_end(gw);
 }

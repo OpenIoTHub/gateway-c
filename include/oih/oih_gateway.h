@@ -129,6 +129,13 @@ typedef struct {
     int scan_workers;    /* scanPort 并发数 */
     int scan_timeout_ms; /* scanPort 单端口超时 */
     bool enable_p2p;
+    /* 无外置 PSRAM 的受限设备模式（默认 false，桌面与带 PSRAM 设备不变）：
+     * 始终保持登录服务器的主会话，但辅助转发连接只保留一条：
+     *   - 已建立正常工作的 P2P 连接时，拒绝多余的 P2P 连接（多个 P2P 中只保留一个），
+     *     并在工作连接上的在途流结束后立刻关闭工作连接以节约内存；
+     *   - 只有当前没有正常工作的 P2P 连接、且服务端请求创建工作连接时，才重新建立工作连接
+     *     （再次连上 P2P 后再关闭工作连接）。 */
+    bool single_work_session;
     /* 不提供的能力 id（PROTOCOL §13 的 capabilities.disabled），以逗号或空白分隔，如 "ssh,tap,tun"；
      * NULL 或空串表示不裁剪，不认识的 id 忽略。只在 oih_gateway_new 时读取（不保留指针）。
      * 被裁剪的能力不出现在 GetGatewayInfo 的清单里，收到对应的请求按"不认识"处理。 */

@@ -140,6 +140,10 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
         OIH_LOGW(TAG, "P2P 已被禁用");
         goto fail;
     }
+    if (gw->cfg.single_work_session && oih_gw_has_live_p2p(gw, NULL, true)) {
+        OIH_LOGI(TAG, "已有正常工作的 P2P 连接，跳过新建 P2P 会话");
+        goto fail;
+    }
     /* 无外置 PSRAM 时，一条 P2P 会话（FEC 编码缓冲 ~19.5 KiB + KCP 状态与线程 ~15 KiB + yamux 两个线程与缓冲
      * ~10 KiB + 保底 KCP 队列 ~11.5 KiB）远大于普通转发流的 stream_need。访问端往往同时并发发起 dial 与
      * listener 两条 P2P 竞速：把预留原子升到实际开销，避免两条同时落地把片内堆打穿。 */
@@ -152,11 +156,18 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
         size_t ymx_stack = gw->cfg.mux.thread_stack ? gw->cfg.mux.thread_stack : 4096u;
         size_t p2p_need = fec_enc + fec_dec + 10240u + (kcp_stack + 512u) + 2u * (ymx_stack + 512u) + 2048u +
                           oih_kcp_tight_mem(&gw->cfg.kcp);
+        size_t headroom = gw->cfg.mem.stream_need;
+        /* 受限单会话模式在 P2P 建好后会立刻关闭工作连接，可回收其 yamux 线程、读缓冲与套接字的片内堆，
+         * 把这一部分折抵到后续单流所需余量里（建链瞬间仍要求片内放下完整 p2p_need + reserve）。 */
+        if (gw->cfg.single_work_session && oih_gw_has_work_session(gw)) {
+            size_t work_reclaim = 2u * (ymx_stack + 512u) + gw->cfg.mux.read_buf + 2048u;
+            headroom = headroom > work_reclaim ? headroom - work_reclaim : 0u;
+        }
         /* 建起 P2P 后至少还要放得下它上面的一条流，否则访问端切到 P2P 反而每条流都卡超时。 */
-        if (!oih_gw_mem_upgrade(gw, resv, p2p_need, gw->cfg.mem.stream_need)) {
-            OIH_LOGW(TAG, "片内内存不足，跳过 P2P 会话（空闲 %lu，需要 %lu + 单流 %lu + 余量 %lu）",
+        if (!oih_gw_mem_upgrade(gw, resv, p2p_need, headroom)) {
+            OIH_LOGW(TAG, "片内内存不足，跳过 P2P 会话（空闲 %lu，需要 %lu + 单流余量 %lu + 余量 %lu）",
                      (unsigned long)gw->cfg.mem.available(gw->cfg.mem.user), (unsigned long)p2p_need,
-                     (unsigned long)gw->cfg.mem.stream_need, (unsigned long)gw->cfg.mem.reserve);
+                     (unsigned long)headroom, (unsigned long)gw->cfg.mem.reserve);
             goto fail;
         }
     }
@@ -193,6 +204,10 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
     addr_to_family(&peer, api.family);
 
     if (as_server) {
+        if (gw->cfg.single_work_session && oih_gw_has_live_p2p(gw, NULL, false)) {
+            OIH_LOGI(TAG, "已有正常工作的 P2P 连接，取消重复 P2P 监听");
+            goto fail;
+        }
         /* §8.2：打洞 → 回外网地址 → 关流 → 在同一 UDP 端口上等对端的 KCP 会话 */
         send_punch_packets(sock, &peer);
         if (oih_msg_write_udp_addr(io, ext_ip, ext_port) != OIH_OK) {
@@ -226,6 +241,10 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
         }
         oih_stream_destroy(io);
         io = NULL;
+        if (gw->cfg.single_work_session && oih_gw_has_live_p2p(gw, NULL, false)) {
+            OIH_LOGI(TAG, "已有正常工作的 P2P 连接，取消重复 P2P 拨号");
+            goto fail;
+        }
         kcp = oih_kcp_dial(sock, &peer, &gw->cfg.kcp);
         sock = NULL;
         if (!kcp) {
@@ -257,7 +276,7 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
         goto fail;
     }
     OIH_LOGI(TAG, "P2P会话建立");
-    oih_serve_session(gw, srv, sess, depth + 1, NULL); /* 内部销毁会话与 KCP 连接 */
+    oih_serve_session(gw, srv, sess, depth + 1, NULL, OIH_SESS_P2P); /* 内部销毁会话与 KCP 连接 */
     OIH_LOGI(TAG, "P2P会话结束");
     return;
 

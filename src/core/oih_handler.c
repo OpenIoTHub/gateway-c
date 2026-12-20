@@ -346,7 +346,7 @@ static void do_sub_session(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *i
         oih_stream_destroy(io);
         return;
     }
-    oih_serve_session(gw, srv, sub, depth + 1, NULL); /* 内部销毁会话与 io */
+    oih_serve_session(gw, srv, sub, depth + 1, NULL, OIH_SESS_WORK); /* 内部销毁会话与 io */
     OIH_LOGI(TAG, "子会话结束");
 }
 
@@ -464,6 +464,10 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
             OIH_LOGI(TAG, "服务器请求一个新的工作连接");
             if (!srv) {
                 OIH_LOGW(TAG, "token为空，无法创建工作连接");
+                return;
+            }
+            if (gw->cfg.single_work_session && oih_gw_has_live_p2p(gw, srv, true)) {
+                OIH_LOGI(TAG, "已有正常工作的 P2P 连接，跳过新建工作连接");
                 return;
             }
             if (++hops > MAX_WORK_CONN_HOPS) {

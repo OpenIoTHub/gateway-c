@@ -51,10 +51,20 @@ typedef struct {
 #define OIH_IPV6_MAX_PENDING 16
 #endif
 
+/* 已登记的 yamux 会话类型 */
+typedef enum {
+    OIH_SESS_MAIN = 0, /* 登录服务器的主连接（始终保持） */
+    OIH_SESS_WORK = 1, /* 服务器中转工作连接 / 子会话 */
+    OIH_SESS_P2P = 2,  /* P2P（KCP + yamux）直连会话 */
+    OIH_SESS_IPV6 = 3, /* IPv6 直连会话 */
+} oih_session_kind_t;
+
 /* 已登记的 yamux 会话条目（受 gw->mx 保护） */
 typedef struct {
     oih_yamux_t *sess;
     oih_server_t *srv; /* 归属的服务器会话；无 token 绑定的直连会话为 NULL */
+    oih_session_kind_t kind;
+    bool retire_when_empty; /* 受限模式下被 P2P 或新工作连接取代：流清零后立刻关闭 */
 } oih_session_rec_t;
 
 struct oih_gateway {
@@ -158,8 +168,13 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
 /* 在新线程中处理一条流；接管 io 与预留 resv（失败时负责释放 / 归还）。 */
 int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth, oih_mem_resv_t resv);
 /* 循环接受会话上的新流并逐个分发，直到会话关闭；随后销毁会话。
- * main_of 非 NULL 时把会话登记为该服务器的主会话。 */
-void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, int depth, oih_server_t *main_of);
+ * main_of 非 NULL 时把会话登记为该服务器的主会话；kind 标识会话角色。 */
+void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, int depth, oih_server_t *main_of,
+                       oih_session_kind_t kind);
+/* 是否已存在正常工作的 P2P 会话（srv 非 NULL 时限定归属该服务器；probe_if_idle 为 true 时对空闲 P2P 主动探活）。 */
+bool oih_gw_has_live_p2p(oih_gateway_t *gw, oih_server_t *srv, bool probe_if_idle);
+/* 是否存在可被 P2P 取代并回收的工作连接（OIH_SESS_WORK）。 */
+bool oih_gw_has_work_session(oih_gateway_t *gw);
 
 /* ---- 子服务与探测（oih_services.c） ---- */
 void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv);
