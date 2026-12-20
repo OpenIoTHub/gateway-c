@@ -224,6 +224,24 @@ static esp_err_t qr_get(httpd_req_t *req)
 
 /* ---------------- /status ---------------- */
 
+static cJSON *add_supported_services_array(cJSON *parent, const char *key)
+{
+    cJSON *arr = cJSON_AddArrayToObject(parent, key);
+    if (!arr) {
+        return NULL;
+    }
+    if (svc_espcam_supported()) {
+        cJSON_AddItemToArray(arr, cJSON_CreateString("espcam"));
+    }
+    if (svc_nas_supported()) {
+        cJSON_AddItemToArray(arr, cJSON_CreateString("nas"));
+    }
+    if (svc_zbthread_supported()) {
+        cJSON_AddItemToArray(arr, cJSON_CreateString("zbthread"));
+    }
+    return arr;
+}
+
 static esp_err_t status_get(httpd_req_t *req)
 {
     app_server_info_t servers[CONFIG_OIH_MAX_SERVERS + 1];
@@ -278,6 +296,12 @@ static esp_err_t status_get(httpd_req_t *req)
 #else
     cJSON_AddBoolToObject(root, "p2p", 0);
 #endif
+#if CONFIG_OIH_APP_OTA
+    cJSON_AddBoolToObject(root, "ota", 1);
+#else
+    cJSON_AddBoolToObject(root, "ota", 0);
+#endif
+    add_supported_services_array(root, "supported_services");
 
     arr = cJSON_AddArrayToObject(root, "servers");
     n = app_gateway_servers(servers, CONFIG_OIH_MAX_SERVERS + 1);
@@ -927,6 +951,30 @@ static esp_err_t send_cjson(httpd_req_t *req, const char *status, cJSON *obj)
     return rc;
 }
 
+/* 轻量接口：返回本固件编译期支持的可选内置服务类型与 OTA / PSRAM 能力，
+ * 供内置管理页与小程序按需展示界面并避免请求已裁剪服务的详情。 */
+static esp_err_t services_supported_get(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+
+    if (!root) {
+        return httpd_resp_send_500(req);
+    }
+    cJSON_AddStringToObject(root, "target", CONFIG_IDF_TARGET);
+#if CONFIG_SPIRAM
+    cJSON_AddBoolToObject(root, "psram_supported", 1);
+#else
+    cJSON_AddBoolToObject(root, "psram_supported", 0);
+#endif
+#if CONFIG_OIH_APP_OTA
+    cJSON_AddBoolToObject(root, "ota", 1);
+#else
+    cJSON_AddBoolToObject(root, "ota", 0);
+#endif
+    add_supported_services_array(root, "services");
+    return send_cjson(req, "200 OK", root);
+}
+
 static esp_err_t services_get(httpd_req_t *req)
 {
     cJSON *root = cJSON_CreateObject();
@@ -937,6 +985,12 @@ static esp_err_t services_get(httpd_req_t *req)
         cJSON_Delete(root);
         return httpd_resp_send_500(req);
     }
+    add_supported_services_array(root, "supported_types");
+#if CONFIG_OIH_APP_OTA
+    cJSON_AddBoolToObject(root, "ota", 1);
+#else
+    cJSON_AddBoolToObject(root, "ota", 0);
+#endif
     cam = svc_espcam_status_cjson(true);
     if (cam) {
         cJSON_AddItemToArray(arr, cam);
@@ -1092,6 +1146,7 @@ esp_err_t web_ui_start(int port)
         { .uri = "/status", .method = HTTP_GET, .handler = status_get },
         { .uri = "/api/access-log", .method = HTTP_GET, .handler = access_log_get },
         { .uri = "/api/services", .method = HTTP_GET, .handler = services_get },
+        { .uri = "/api/services/supported", .method = HTTP_GET, .handler = services_supported_get },
         { .uri = "/api/services/espcam", .method = HTTP_GET, .handler = service_espcam_get },
         { .uri = "/api/services/espcam", .method = HTTP_POST, .handler = service_espcam_post },
         { .uri = "/api/services/nas", .method = HTTP_GET, .handler = service_nas_get },

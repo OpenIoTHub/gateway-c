@@ -973,15 +973,10 @@ void svc_espcam_mark_verified(void)
 
 cJSON *svc_espcam_status_cjson(bool include_presets)
 {
-    espcam_cfg_t def;
     cJSON *o = cJSON_CreateObject();
-    cJSON *cfg_j;
 
-    espcam_cfg_default(&def, CONFIG_IDF_TARGET);
-    cfg_j = espcam_cfg_to_cjson(&def);
-    if (!o || !cfg_j) {
-        cJSON_Delete(o);
-        cJSON_Delete(cfg_j);
+    (void)include_presets;
+    if (!o) {
         return NULL;
     }
     cJSON_AddStringToObject(o, "id", "espcam");
@@ -991,17 +986,10 @@ cJSON *svc_espcam_status_cjson(bool include_presets)
     cJSON_AddBoolToObject(o, "enabled", false);
     cJSON_AddBoolToObject(o, "running", false);
     cJSON_AddBoolToObject(o, "tripped", false);
-    cJSON_AddNumberToObject(o, "port", def.port);
-    cJSON_AddStringToObject(o, "name", def.name);
+    cJSON_AddNumberToObject(o, "port", 8081);
+    cJSON_AddStringToObject(o, "name", "");
     cJSON_AddStringToObject(o, "sensor", "");
     cJSON_AddStringToObject(o, "error", "当前芯片不支持内置 ESPCAM 服务");
-    cJSON_AddItemToObject(o, "config", cfg_j);
-    if (include_presets) {
-        cJSON *presets = espcam_presets_to_cjson_for_target(CONFIG_IDF_TARGET);
-        if (presets) {
-            cJSON_AddItemToObject(o, "presets", presets);
-        }
-    }
     return o;
 }
 

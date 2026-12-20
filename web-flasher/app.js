@@ -284,7 +284,7 @@ function renderFirmware(index) {
     document.getElementById("chips"),
     index.chips.map(function (c) {
       const tr = el("tr");
-      const otaSupported = c.ota !== false && variant.ota !== false;
+      const otaSupported = typeof c.ota === "boolean" ? c.ota : variant.ota !== false;
       tr.append(
         chipCell(c),
         otaSupported ? downloadCell(prefix, c.chip, c.app) : noOtaCell(),

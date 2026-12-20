@@ -63,9 +63,9 @@ details summary{cursor:pointer;font-size:.92em;margin:6px 0;color:#444}
 <button id="btn-wifi" onclick="saveWifi()">Save Wi-Fi and restart</button>
 <button id="btn-forget" class="alt" onclick="forget()">Set up Wi-Fi again</button>
 <div id="nmsg"></div></div></div>
-<div class="card" id="svc-card"><b id="svc-title">Built-in services</b>
+<div class="card" id="svc-card" style="display:none"><b id="svc-title">Built-in services</b>
 <p id="svc-help"><small>Enable optional device services on this ESP32.</small></p>
-<div id="cam-box">
+<div id="cam-box" style="display:none">
 <div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
 <b id="cam-title">ESPCAM (Built-in camera)</b><span id="cam-badge"></span></div>
 <div id="cam-unavail" style="display:none"><small id="cam-unavail-text"></small></div>
@@ -79,8 +79,8 @@ details summary{cursor:pointer;font-size:.92em;margin:6px 0;color:#444}
 <button id="btn-cam-save" onclick="saveCam()">Save and apply</button>
 <div id="cam-msg"></div>
 </div></div>
-<hr style="border:0;border-top:1px solid #eee;margin:14px 0">
-<div id="nas-box">
+<hr id="svc-hr-1" style="display:none;border:0;border-top:1px solid #eee;margin:14px 0">
+<div id="nas-box" style="display:none">
 <div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
 <b id="nas-title">Mini NAS (USB / TFCard)</b><span id="nas-badge"></span></div>
 <div id="nas-unavail" style="display:none"><small id="nas-unavail-text"></small></div>
@@ -96,8 +96,8 @@ details summary{cursor:pointer;font-size:.92em;margin:6px 0;color:#444}
 <button id="btn-nas-save" onclick="saveNas()">Save and apply</button>
 <div id="nas-msg"></div>
 </div></div>
-<hr style="border:0;border-top:1px solid #eee;margin:14px 0">
-<div id="zb-box">
+<hr id="svc-hr-2" style="display:none;border:0;border-top:1px solid #eee;margin:14px 0">
+<div id="zb-box" style="display:none">
 <div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0">
 <b id="zb-title">ZigBee / Thread Gateway</b><span id="zb-badge"></span></div>
 <div id="zb-unavail" style="display:none"><small id="zb-unavail-text"></small></div>
@@ -1250,20 +1250,56 @@ function fwUpdate() {
     fwBeginReconnect();
   });
 }
+var supportedServices = null;
+var otaSupported = true;
+function applySupportedServices(list, hasOta) {
+  var types = Array.isArray(list) ? list : ["espcam", "nas", "zbthread"];
+  var hasCam = types.indexOf("espcam") >= 0;
+  var hasNas = types.indexOf("nas") >= 0;
+  var hasZb = types.indexOf("zbthread") >= 0;
+  var card = document.getElementById("svc-card");
+  var camBox = document.getElementById("cam-box");
+  var nasBox = document.getElementById("nas-box");
+  var zbBox = document.getElementById("zb-box");
+  var hr1 = document.getElementById("svc-hr-1");
+  var hr2 = document.getElementById("svc-hr-2");
+  supportedServices = types;
+  if (typeof hasOta === "boolean") otaSupported = hasOta;
+  if (camBox) camBox.style.display = hasCam ? "block" : "none";
+  if (nasBox) nasBox.style.display = hasNas ? "block" : "none";
+  if (zbBox) zbBox.style.display = hasZb ? "block" : "none";
+  if (hr1) hr1.style.display = (hasCam && (hasNas || hasZb)) ? "block" : "none";
+  if (hr2) hr2.style.display = (hasNas && hasZb) ? "block" : "none";
+  if (card) card.style.display = (hasCam || hasNas || hasZb) ? "block" : "none";
+  if (hasCam) loadServices();
+  if (hasNas) loadNasService();
+  if (hasZb) loadZbService();
+  if (otaSupported) {
+    checkFw();
+    fwResume();
+  }
+}
+function loadSupportedServices() {
+  fetch("/api/services/supported", { cache: "no-store" }).then(function (r) {
+    if (!r.ok) throw new Error("supported");
+    return r.json();
+  }).then(function (info) {
+    applySupportedServices(info && Array.isArray(info.services) ? info.services : [], info && typeof info.ota === "boolean" ? info.ota : true);
+  }).catch(function () {
+    /* 兼容未提供 /api/services/supported 的旧固件：按全量服务探测 */
+    applySupportedServices(["espcam", "nas", "zbthread"], true);
+  });
+}
 OIH_WEB.bind(document.getElementById("lang"), function () { sig = null; apply(); load(); });
 apply();
 load();
-loadServices();
-loadNasService();
-loadZbService();
-checkFw();
-fwResume();
-window.addEventListener("pageshow", function () { fwResume(); });
+loadSupportedServices();
+window.addEventListener("pageshow", function () { if (otaSupported) fwResume(); });
 document.addEventListener("visibilitychange", function () {
-  if (document.visibilityState === "visible") fwResume();
+  if (document.visibilityState === "visible" && otaSupported) fwResume();
 });
 setInterval(load, 5000);
-setInterval(checkFw, 30 * 60 * 1000);
+setInterval(function () { if (otaSupported) checkFw(); }, 30 * 60 * 1000);
 </script>
 </body>
 </html>

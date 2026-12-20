@@ -9,3 +9,10 @@ CONFIG_IEEE802154_ENABLED=y
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 # 网关核心 oih_ble.c 自带广播去重，关闭控制器重复过滤缓存可省片内内存并保持 RSSI 更新
 CONFIG_BT_LE_SCAN_DUPL=n
+
+# ESP32-C6 不支持外置 PSRAM：编译期裁剪体积大且耗内存的迷你 NAS 服务（保留片内原生 802.15.4
+# ZigBee/Thread RCP 能力），使 4 MB Flash 仍能使用双 OTA 分区支持在线升级。
+CONFIG_OIH_APP_NAS=n
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_4mb_ota.csv"
+CONFIG_OIH_APP_OTA=y
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

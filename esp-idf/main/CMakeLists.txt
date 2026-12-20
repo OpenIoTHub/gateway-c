@@ -9,6 +9,10 @@ if(_oih_target STREQUAL "esp32c6" OR _oih_target STREQUAL "esp32c5" OR _oih_targ
     # 在具备片内 IEEE 802.15.4 射频的芯片上加载 ieee802154 / esp_coex 的 Kconfig
     list(APPEND _oih_extra_priv_requires ieee802154 esp_coex)
 endif()
+if(NOT (_oih_target STREQUAL "esp32c3" OR _oih_target STREQUAL "esp32c6"))
+    # 支持外置 PSRAM 的芯片保留迷你 NAS 的 FATFS / SD / SPI 依赖；无 PSRAM 的 C3 / C6 裁剪掉 NAS，不拉入这些组件
+    list(APPEND _oih_extra_priv_requires fatfs sdmmc esp_driver_sdspi esp_driver_spi)
+endif()
 
 idf_component_register(
     SRCS
@@ -33,12 +37,8 @@ idf_component_register(
         "fw_update.c"
         "svc_guard.c"
         "svc_guard_esp.c"
-        "svc_espcam_cfg.c"
         "svc_espcam.c"
-        "svc_nas_cfg.c"
         "svc_nas.c"
-        "svc_zbthread_cfg.c"
-        "svc_zbthread_spinel.c"
         "svc_zbthread.c"
     INCLUDE_DIRS "."
     EMBED_TXTFILES "page_ota.html" "page_portal.html"
@@ -47,7 +47,6 @@ idf_component_register(
         nvs_flash esp_netif esp_event esp_wifi esp_eth esp_timer esp_system
         esp_hw_support esp_http_server esp_http_client lwip wpa_supplicant bt
         app_update esp_app_format esp_driver_gpio esp_driver_uart mbedtls
-        fatfs sdmmc esp_driver_sdspi esp_driver_spi
         ${_oih_extra_priv_requires}
 )
 
@@ -80,17 +79,23 @@ if(CONFIG_SPIRAM)
     idf_component_optional_requires(PRIVATE esp_psram)
 endif()
 
-# 内置 ESPCAM 服务（ESP32 / ESP32-S2 / ESP32-S3）。
+# 内置 ESPCAM 服务（ESP32 / ESP32-S2 / ESP32-S3）；关闭时不编入配置与驱动。
 if(CONFIG_OIH_APP_ESPCAM)
+    target_sources(${COMPONENT_LIB} PRIVATE "svc_espcam_cfg.c")
     idf_component_optional_requires(PRIVATE esp32-camera esp_driver_ledc)
 endif()
 
-# 内置迷你 NAS 服务的可选硬件驱动（SDMMC / USB Host MSC）。
+# 内置迷你 NAS 服务的可选硬件驱动（FATFS / SDMMC / SDSPI / SPI / USB Host MSC）；
+# 关闭时整套文件系统与 SD/SPI 驱动均不编入，可为无 PSRAM 的 4 MB 芯片省下约 85 KiB Flash 与 4.5 KiB RAM。
 if(CONFIG_OIH_APP_NAS)
-    idf_component_optional_requires(PRIVATE esp_driver_sdmmc)
+    target_sources(${COMPONENT_LIB} PRIVATE "svc_nas_cfg.c")
+    idf_component_optional_requires(PRIVATE fatfs sdmmc esp_driver_sdspi esp_driver_spi esp_driver_sdmmc)
 endif()
 if(CONFIG_OIH_APP_NAS_USB_MSC)
     idf_component_optional_requires(PRIVATE usb usb_host_msc)
+endif()
+if(CONFIG_OIH_APP_ZBTHREAD)
+    target_sources(${COMPONENT_LIB} PRIVATE "svc_zbthread_cfg.c" "svc_zbthread_spinel.c")
 endif()
 if(CONFIG_OIH_APP_ZBTHREAD_NATIVE_154)
     idf_component_optional_requires(PRIVATE ieee802154 esp_coex)

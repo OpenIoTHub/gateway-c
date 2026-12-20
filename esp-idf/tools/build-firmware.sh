@@ -63,13 +63,30 @@ esac
 chip="$1"
 out_root="${2:-dist/firmware}"
 flash_raw="${3:-${OIH_FW_FLASH_SIZE:-4mb}}"
+# 按芯片是否支持外置 PSRAM 决定 4 MB Flash 的分区布局：
+#   - 不支持外置 PSRAM 的芯片（esp32c3 / esp32c6）：编译期裁剪非必要内置服务，4 MB 仍用双 OTA 分区（2×1.94 MB）
+#   - 支持外置 PSRAM 的芯片：4 MB 保留全量内置服务，采用单分区（3.88 MB，仅支持线刷）；8 MB 及以上为双 OTA
+chip_supports_psram() {
+  case "$1" in
+    esp32 | esp32s2 | esp32s3 | esp32s31 | esp32c5 | esp32c61 | esp32p4) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 case "$(printf '%s' "$flash_raw" | tr '[:upper:]' '[:lower:]')" in
-  4 | 4m | 4mb)       flash_key="4mb";   flash_label="4MB";   app_slot_size=4063232; ota_enabled="false"; storage_mb=0 ;;
-  8 | 8m | 8mb)       flash_key="8mb";   flash_label="8MB";   app_slot_size=3997696; ota_enabled="true";  storage_mb=0 ;;
-  16 | 16m | 16mb)    flash_key="16mb";  flash_label="16MB";  app_slot_size=8192000; ota_enabled="true";  storage_mb=0 ;;
-  32 | 32m | 32mb)    flash_key="32mb";  flash_label="32MB";  app_slot_size=8192000; ota_enabled="true";  storage_mb=16 ;;
-  64 | 64m | 64mb)    flash_key="64mb";  flash_label="64MB";  app_slot_size=8192000; ota_enabled="true";  storage_mb=48 ;;
-  128 | 128m | 128mb) flash_key="128mb"; flash_label="128MB"; app_slot_size=8192000; ota_enabled="true";  storage_mb=112 ;;
+  4 | 4m | 4mb)
+    flash_key="4mb"; flash_label="4MB"; storage_mb=0
+    if chip_supports_psram "$chip"; then
+      flash_defaults="sdkconfig.defaults.flash4mb"; app_slot_size=4063232; ota_enabled="false"
+    else
+      flash_defaults="sdkconfig.defaults.flash4mb_ota"; app_slot_size=2031616; ota_enabled="true"
+    fi
+    ;;
+  8 | 8m | 8mb)       flash_key="8mb";   flash_label="8MB";   flash_defaults="sdkconfig.defaults.flash8mb";   app_slot_size=3997696; ota_enabled="true";  storage_mb=0 ;;
+  16 | 16m | 16mb)    flash_key="16mb";  flash_label="16MB";  flash_defaults="sdkconfig.defaults.flash16mb";  app_slot_size=8192000; ota_enabled="true";  storage_mb=0 ;;
+  32 | 32m | 32mb)    flash_key="32mb";  flash_label="32MB";  flash_defaults="sdkconfig.defaults.flash32mb";  app_slot_size=8192000; ota_enabled="true";  storage_mb=16 ;;
+  64 | 64m | 64mb)    flash_key="64mb";  flash_label="64MB";  flash_defaults="sdkconfig.defaults.flash64mb";  app_slot_size=8192000; ota_enabled="true";  storage_mb=48 ;;
+  128 | 128m | 128mb) flash_key="128mb"; flash_label="128MB"; flash_defaults="sdkconfig.defaults.flash128mb"; app_slot_size=8192000; ota_enabled="true";  storage_mb=112 ;;
   *)
     echo "不支持的 Flash 容量：$flash_raw（支持 4mb / 8mb / 16mb / 32mb / 64mb / 128mb）" >&2
     exit 2
@@ -130,8 +147,8 @@ case "$chip" in
   esp32 | esp32s2 | esp32s3 | esp32s31 | esp32c5 | esp32c61 | esp32p4) defaults="$defaults;sdkconfig.defaults.psram" ;;
 esac
 # Flash 容量、分区表与 OTA 开关覆盖放在最后，确保覆盖通用默认值
-if [[ -f "$proj/sdkconfig.defaults.flash$flash_key" ]]; then
-  defaults="$defaults;sdkconfig.defaults.flash$flash_key"
+if [[ -f "$proj/$flash_defaults" ]]; then
+  defaults="$defaults;$flash_defaults"
 fi
 
 commit="${OIH_FW_COMMIT:-$(git -C "$root" rev-parse HEAD 2>/dev/null || true)}"

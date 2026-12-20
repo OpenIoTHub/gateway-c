@@ -1544,17 +1544,10 @@ void svc_nas_mark_verified(void)
 
 cJSON *svc_nas_status_cjson(bool include_presets)
 {
-    nas_cfg_t def;
     cJSON *o = cJSON_CreateObject();
-    cJSON *cfg_j;
-    cJSON *backends = cJSON_CreateArray();
 
-    nas_cfg_default(&def, CONFIG_IDF_TARGET);
-    cfg_j = nas_cfg_to_cjson(&def);
-    if (!o || !cfg_j || !backends) {
-        cJSON_Delete(o);
-        cJSON_Delete(cfg_j);
-        cJSON_Delete(backends);
+    (void)include_presets;
+    if (!o) {
         return NULL;
     }
     cJSON_AddStringToObject(o, "id", "nas");
@@ -1566,21 +1559,13 @@ cJSON *svc_nas_status_cjson(bool include_presets)
     cJSON_AddBoolToObject(o, "tripped", false);
     cJSON_AddBoolToObject(o, "mounted", false);
     cJSON_AddBoolToObject(o, "waiting_usb", false);
-    cJSON_AddNumberToObject(o, "port", def.port);
-    cJSON_AddStringToObject(o, "name", def.name);
+    cJSON_AddNumberToObject(o, "port", 8082);
+    cJSON_AddStringToObject(o, "name", "");
     cJSON_AddStringToObject(o, "label", "");
     cJSON_AddStringToObject(o, "error", "当前固件未启用内置迷你 NAS 服务");
     cJSON_AddNumberToObject(o, "total_bytes", 0);
     cJSON_AddNumberToObject(o, "free_bytes", 0);
     cJSON_AddNumberToObject(o, "used_bytes", 0);
-    cJSON_AddItemToObject(o, "backends", backends);
-    cJSON_AddItemToObject(o, "config", cfg_j);
-    if (include_presets) {
-        cJSON *presets = nas_presets_to_cjson_for_target(CONFIG_IDF_TARGET, false, false);
-        if (presets) {
-            cJSON_AddItemToObject(o, "presets", presets);
-        }
-    }
     return o;
 }
 
