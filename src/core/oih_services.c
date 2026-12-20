@@ -911,7 +911,18 @@ static void ipv6_connect_thread(void *p)
         ipv6_back_end(gw);
         return;
     }
-    sess = oih_yamux_create(io, &gw->cfg.mux);
+    {
+        oih_yamux_config_t mux = gw->cfg.mux;
+        if (gw->cfg.single_work_session) {
+            if (mux.keepalive_ms == 0 || mux.keepalive_ms > 3000u) {
+                mux.keepalive_ms = 3000u;
+            }
+            if (mux.ping_timeout_ms == 0 || mux.ping_timeout_ms > 3000u) {
+                mux.ping_timeout_ms = 3000u;
+            }
+        }
+        sess = oih_yamux_create(io, &mux);
+    }
     if (!sess) {
         oih_stream_destroy(io);
         ipv6_back_end(gw);

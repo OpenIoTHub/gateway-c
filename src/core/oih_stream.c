@@ -201,13 +201,18 @@ oih_stream_t *oih_stream_udp_dial(const char *host, int port, int family)
  * 两边都安静了 PUMP_IDLE_MS、而套接字名额或内存紧张（有人在等）时，这次桥接让路，把连接关掉。
  * 不紧张时留着：SSH、MQTT 这类长连接两次心跳之间可以安静一分钟以上。安静到 PUMP_IDLE_MAX_MS 总要关。
  * 桌面不限套接字，一直等到对端关闭。 */
-#define PUMP_IDLE_MS     20000
-#define PUMP_IDLE_MAX_MS 600000
-#define PUMP_POLL_MS     1000
+#define PUMP_IDLE_MS        20000
+#define PUMP_IDLE_TIGHT_MS  5000
+#define PUMP_IDLE_URGENT_MS 1500
+#define PUMP_IDLE_MAX_MS    600000
+#define PUMP_POLL_MS        1000
+#define PUMP_POLL_FAST_MS   250
 
 static oih_mutex_t *s_mem_check_mx;
 static bool (*s_mem_check)(void *user);
 static void *s_mem_check_user;
+static int (*s_mem_pressure)(void *user);
+static void *s_mem_pressure_user;
 
 void oih_pump_set_mem_check(bool (*tight)(void *user), void *user)
 {
@@ -228,19 +233,47 @@ void oih_pump_set_mem_check(bool (*tight)(void *user), void *user)
     oih_mutex_unlock(s_mem_check_mx);
 }
 
-static bool pump_scarce(void)
+void oih_pump_set_mem_pressure(int (*pressure)(void *user), void *user)
 {
-    bool tight = false;
-
-    if (oih_pal_socket_scarce()) {
-        return true;
+    if (!s_mem_check_mx) {
+        s_mem_check_mx = oih_mutex_new();
+        if (!s_mem_check_mx) {
+            return;
+        }
     }
+    oih_mutex_lock(s_mem_check_mx);
+    if (pressure) {
+        s_mem_pressure = pressure;
+        s_mem_pressure_user = user;
+    } else if (s_mem_pressure_user == user) {
+        s_mem_pressure = NULL;
+        s_mem_pressure_user = NULL;
+    }
+    oih_mutex_unlock(s_mem_check_mx);
+}
+
+static int pump_pressure(void)
+{
+    int level = 0;
+
     if (s_mem_check_mx) {
         oih_mutex_lock(s_mem_check_mx);
-        tight = s_mem_check && s_mem_check(s_mem_check_user);
+        if (s_mem_pressure) {
+            level = s_mem_pressure(s_mem_pressure_user);
+        }
+        if (level == 0 && s_mem_check && s_mem_check(s_mem_check_user)) {
+            level = 1;
+        }
         oih_mutex_unlock(s_mem_check_mx);
     }
-    return tight;
+    if (oih_pal_socket_scarce()) {
+        if (level < 2 && !oih_pal_queue_external()) {
+            level = 2;
+        } else if (level < 1) {
+            level = 1;
+        }
+    }
+    return level;
 }
 
 typedef struct {
@@ -266,10 +299,12 @@ static void pump_mark(oih_pump_t *p)
 
 /* 下一次读最多等这么久。-1 表示一直等。到点后再看另一方向有没有新数据。
  * 返回 0 表示这次桥接该结束了，*quiet_ms 是两边安静了多久。
- * 安静不到 PUMP_IDLE_MS 时不看名额：转发中的每次读都经过这里，不去碰名额的锁。 */
+ * 无 PSRAM 内存偏紧或有新流在闸门排队时，空闲转发连接按 5s / 1.5s 更快让出线程与缓冲。 */
 static int pump_read_wait(oih_pump_t *p, uint64_t *quiet_ms)
 {
     uint64_t last, now, quiet, left;
+    int level = 0;
+    uint64_t limit, poll;
 
     if (p->idle_ms <= 0) {
         return -1;
@@ -278,15 +313,32 @@ static int pump_read_wait(oih_pump_t *p, uint64_t *quiet_ms)
     now = oih_pal_now_ms();
     quiet = now > last ? now - last : 0;
     *quiet_ms = quiet;
-    if (quiet < (uint64_t)p->idle_ms) {
-        left = (uint64_t)p->idle_ms - quiet;
-    } else if (quiet >= PUMP_IDLE_MAX_MS || pump_scarce()) {
+    if (quiet >= PUMP_IDLE_MAX_MS) {
+        return 0;
+    }
+    /* 刚安静不满 1.5 秒时不查压力锁，避免高频读写路径竞争 */
+    if (quiet >= PUMP_IDLE_URGENT_MS) {
+        level = pump_pressure();
+    }
+    if (level >= 2) {
+        limit = PUMP_IDLE_URGENT_MS;
+        poll = PUMP_POLL_FAST_MS;
+    } else if (level == 1 && !oih_pal_queue_external()) {
+        limit = PUMP_IDLE_TIGHT_MS;
+        poll = PUMP_POLL_FAST_MS;
+    } else {
+        limit = (uint64_t)p->idle_ms;
+        poll = PUMP_POLL_MS;
+    }
+    if (quiet < limit) {
+        left = limit - quiet;
+    } else if (level > 0) {
         return 0;
     } else {
         left = PUMP_IDLE_MAX_MS - quiet;
     }
-    if (left > PUMP_POLL_MS) {
-        left = PUMP_POLL_MS;
+    if (left > poll) {
+        left = poll;
     }
     return (int)left;
 }

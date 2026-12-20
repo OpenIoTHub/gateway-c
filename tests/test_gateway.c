@@ -2849,11 +2849,57 @@ static oih_yamux_t *open_p2p_helper(oih_yamux_t *ctrl_sess, bool gateway_listens
     return p2p;
 }
 
+/* 辅助：在 ctrl_sess 上通过 DirectP2P(lan_tcp) 建立直连 yamux 会话 */
+static oih_yamux_t *open_direct_lan_tcp_helper(oih_yamux_t *ctrl_sess)
+{
+    static const char *const k_tok = "11223344556677889900aabbccddeeff";
+    oih_msg_t resp;
+    cJSON *j, *eps;
+    char cfg_buf[192], gw_tok[40], host[64];
+    int port = 0, i;
+    oih_addr_t target;
+    oih_sock_t *s = NULL;
+    oih_stream_t *conn;
+    oih_yamux_config_t ycfg;
+    oih_yamux_t *p2p;
+
+    snprintf(cfg_buf, sizeof(cfg_buf), "{\"Mode\":\"lan_tcp\",\"AuthToken\":\"%s\",\"Endpoints\":[]}", k_tok);
+    REQUIRE(call(ctrl_sess, OIH_MT_NEW_SERVICE, service_body("DirectP2P", cfg_buf), OIH_MT_JSON_RESPONSE, &resp));
+    REQUIRE(oih_msg_int(&resp, "Code", -1) == 0);
+    j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    REQUIRE(cJSON_IsObject(j));
+    snprintf(gw_tok, sizeof(gw_tok), "%s", oih_json_str(j, "GwToken", ""));
+    eps = cJSON_GetObjectItemCaseSensitive(j, "Endpoints");
+    REQUIRE(cJSON_IsArray(eps) && cJSON_GetArraySize(eps) >= 1);
+    for (i = 0; i < cJSON_GetArraySize(eps); i++) {
+        const char *ep = cJSON_GetArrayItem(eps, i)->valuestring;
+        if (ep && oih_split_host_port(ep, host, sizeof(host), &port) == OIH_OK &&
+            oih_addr_parse(host, (uint16_t)port, &target) == OIH_OK) {
+            s = oih_sock_tcp_connect(&target, 3000, NULL, 0);
+            if (s) {
+                break;
+            }
+        }
+    }
+    cJSON_Delete(j);
+    oih_msg_free(&resp);
+    REQUIRE(s != NULL);
+    conn = oih_stream_from_sock(s, 0);
+    REQUIRE(conn != NULL);
+    REQUIRE(client_direct_auth(conn, k_tok, gw_tok));
+    oih_yamux_config_init(&ycfg);
+    ycfg.client = true;
+    ycfg.keepalive_ms = 0;
+    p2p = oih_yamux_create(conn, &ycfg);
+    REQUIRE(p2p != NULL);
+    return p2p;
+}
+
 static void test_single_work_session(void)
 {
     oih_gateway_config_t cfg;
     oih_gateway_t *gw;
-    oih_yamux_t *mux, *relay1, *relay2, *p2p1, *p2p2;
+    oih_yamux_t *mux1, *mux2, *mux3, *unexpected, *relay1, *relay2, *p2p1, *p2p2;
     oih_stream_t *io, *work;
     oih_msg_t m;
     oih_yamux_config_t ycfg;
@@ -2869,14 +2915,14 @@ static void test_single_work_session(void)
     gw = oih_gateway_new(&cfg);
     REQUIRE(gw != NULL);
     REQUIRE(oih_gateway_add_server(gw, g_token, NULL) == OIH_OK);
-    mux = accept_login(5000);
-    REQUIRE(mux != NULL);
+    mux1 = accept_login(5000);
+    REQUIRE(mux1 != NULL);
 
-    /* 1. 尚无 P2P：请求工作连接应当建立成功并可正常收发 */
+    /* 1. 尚无 P2P：请求工作连接（第 2 条）应当建立成功并可正常收发 */
     o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "Type", "tcp");
     cJSON_AddStringToObject(o, "Config", "");
-    io = request(mux, OIH_MT_REQUEST_NEW_WORK_CONN, o);
+    io = request(mux1, OIH_MT_REQUEST_NEW_WORK_CONN, o);
     CHECK(io->read(io, &b, 1, 5000) == 0);
     oih_stream_destroy(io);
     work = accept_gateway_conn(OIH_MT_GATEWAY_WORK_CONN, &m, 5000);
@@ -2890,53 +2936,45 @@ static void test_single_work_session(void)
     REQUIRE(relay1 != NULL);
     CHECK(ping(relay1));
 
-    /* 2. 在工作连接上建立 P2P #1：完成后工作连接应自动关闭，主连接与 P2P #1 保持正常 */
-    p2p1 = open_p2p_helper(relay1, true);
+    /* 2. 在工作连接上建立直连 P2P #1（DirectP2P lan_tcp）：工作连接与登录主连接均应立即回收，仅保留 P2P #1 */
+    p2p1 = open_direct_lan_tcp_helper(relay1);
     CHECK(ping(p2p1));
     CHECK(tcp_echo_via(p2p1, 32768, 41));
 
     t0 = oih_pal_now_ms();
-    while (!oih_yamux_is_closed(relay1) && oih_pal_now_ms() - t0 < 3000) {
+    while ((!oih_yamux_is_closed(relay1) || !oih_yamux_is_closed(mux1)) && oih_pal_now_ms() - t0 < 2000) {
         oih_pal_sleep_ms(20);
     }
     CHECK(oih_yamux_is_closed(relay1));
-    CHECK(!oih_yamux_is_closed(mux));
-    CHECK(ping(mux));
-    CHECK(ping(p2p1));
+    CHECK(oih_yamux_is_closed(mux1));
 
-    /* 3. P2P #1 正常工作期间：再请求工作连接应被跳过（不建立多余连接） */
-    o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "Type", "tcp");
-    cJSON_AddStringToObject(o, "Config", "");
-    io = request(mux, OIH_MT_REQUEST_NEW_WORK_CONN, o);
-    CHECK(io->read(io, &b, 1, 5000) == 0);
-    oih_stream_destroy(io);
-    work = accept_gateway_conn(OIH_MT_GATEWAY_WORK_CONN, &m, 1200);
-    CHECK(work == NULL);
-    if (work) {
-        oih_msg_free(&m);
-        oih_stream_destroy(work);
+    /* 3. 仅保留 P2P #1 期间：在线/健康状态正常、不触发主动重连、oih_gateway_reclaim_idle 不误杀唯一 P2P */
+    CHECK(oih_gateway_is_online(gw, g_run_id));
+    CHECK(oih_gateway_any_online(gw));
+    CHECK(oih_gateway_any_verified(gw));
+    CHECK(oih_gateway_login_failures(gw) == 0);
+    CHECK(oih_gateway_rx_age_ms(gw) < 5000);
+    CHECK(oih_gateway_reclaim_idle(gw) == 0);
+    unexpected = accept_login(500);
+    CHECK(unexpected == NULL);
+    if (unexpected) {
+        oih_yamux_destroy(unexpected);
     }
-
-    /* 4. P2P #1 正常工作期间：再发起一条 P2P #2 应被拒绝，P2P #1 不受影响 */
-    o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "IntranetIp", "127.0.0.1");
-    cJSON_AddNumberToObject(o, "IntranetPort", 12345);
-    cJSON_AddStringToObject(o, "ExternalIp", "127.0.0.1");
-    cJSON_AddNumberToObject(o, "ExternalPort", 12345);
-    io = request(mux, OIH_MT_REQ_P2P_AS_SERVER, o);
-    CHECK(oih_msg_read(io, &m, 3000) != OIH_OK);
-    oih_stream_destroy(io);
     CHECK(ping(p2p1));
+    CHECK(tcp_echo_via(p2p1, 16384, 42));
 
-    /* 5. 关闭 P2P #1（模拟对端失联）并等待超过 1 秒空闲窗口，随后请求工作连接应主动探活判死并重建工作连接 */
+    /* 4. 断开 P2P #1：网关应立即主动重连第 1 条登录连接（mux2），再由访问端按需请求重建第 2 条工作连接（relay2） */
+    t0 = oih_pal_now_ms();
     oih_yamux_destroy(p2p1);
-    oih_pal_sleep_ms(1200);
+    mux2 = accept_login(3000);
+    REQUIRE(mux2 != NULL);
+    CHECK(oih_pal_now_ms() - t0 < 2000);
+    CHECK(ping(mux2));
 
     o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "Type", "tcp");
     cJSON_AddStringToObject(o, "Config", "");
-    io = request(mux, OIH_MT_REQUEST_NEW_WORK_CONN, o);
+    io = request(mux2, OIH_MT_REQUEST_NEW_WORK_CONN, o);
     CHECK(io->read(io, &b, 1, 5000) == 0);
     oih_stream_destroy(io);
     work = accept_gateway_conn(OIH_MT_GATEWAY_WORK_CONN, &m, 5000);
@@ -2946,23 +2984,30 @@ static void test_single_work_session(void)
     relay2 = oih_yamux_create(work, &ycfg);
     REQUIRE(relay2 != NULL);
     CHECK(ping(relay2));
-    CHECK(tcp_echo_via(relay2, 16384, 42));
+    CHECK(tcp_echo_via(relay2, 16384, 43));
 
-    /* 6. 在新工作连接上再次建起 P2P #2：新工作连接再次自动关闭 */
-    p2p2 = open_p2p_helper(relay2, false);
+    /* 5. 在新工作连接上再建 KCP P2P #2：relay2 与 mux2 再次自动回收，仅保留 P2P #2 */
+    p2p2 = open_p2p_helper(relay2, true);
     CHECK(ping(p2p2));
     t0 = oih_pal_now_ms();
-    while (!oih_yamux_is_closed(relay2) && oih_pal_now_ms() - t0 < 3000) {
+    while ((!oih_yamux_is_closed(relay2) || !oih_yamux_is_closed(mux2)) && oih_pal_now_ms() - t0 < 2000) {
         oih_pal_sleep_ms(20);
     }
     CHECK(oih_yamux_is_closed(relay2));
+    CHECK(oih_yamux_is_closed(mux2));
     CHECK(ping(p2p2));
-    CHECK(ping(mux));
 
+    /* 6. KCP P2P #2 静默断开（无 FIN）：靠快速保活判死后网关自动重连登录主连接（mux3） */
     oih_yamux_destroy(p2p2);
+    mux3 = accept_login(10000);
+    REQUIRE(mux3 != NULL);
+    CHECK(ping(mux3));
+
+    oih_yamux_destroy(mux3);
     oih_yamux_destroy(relay2);
+    oih_yamux_destroy(mux2);
     oih_yamux_destroy(relay1);
-    oih_yamux_destroy(mux);
+    oih_yamux_destroy(mux1);
     CHECK(oih_gateway_stop(gw, 10000) == 0);
     oih_gateway_free(gw);
 }

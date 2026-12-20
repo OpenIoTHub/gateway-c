@@ -85,6 +85,11 @@ void oih_pump_run(oih_pump_t *p);
  * 只在安静了 20 秒的转发里调用，每条至多每秒一次。 */
 void oih_pump_set_mem_check(bool (*tight)(void *user), void *user);
 
+/* 登记分级内存压力判断（用于无 PSRAM 受限设备加速回收空闲转发连接）：
+ * 返回 0 表示宽松，1 表示偏紧（安静 5 秒即让出），2 表示紧急/有新流在等内存（安静 1.5 秒即让出）。
+ * pressure 为 NULL 时取消 user 登记的回调。 */
+void oih_pump_set_mem_pressure(int (*pressure)(void *user), void *user);
+
 #ifdef __cplusplus
 }
 #endif

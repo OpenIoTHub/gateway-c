@@ -545,6 +545,9 @@ static void handler_thread(void *arg)
     free(arg);
     oih_handle_stream(a.gw, a.srv, a.io, a.depth, &a.resv);
     oih_gw_mem_settle(a.gw, &a.resv); /* 流处理完了（转发、会话结束，或 Ping、子服务、拨号失败……）：全部归还 */
+    if (a.gw->cfg.single_work_session) {
+        oih_gw_retire_check(a.gw); /* 若有待退休的主/工作会话流数已归零，立刻关闭免等待 */
+    }
 }
 
 int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, int depth, oih_mem_resv_t resv)

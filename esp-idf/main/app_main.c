@@ -418,7 +418,7 @@ void app_main(void)
     for (;;) {
         uint32_t gen;
         uint64_t now;
-        net_wait_event(2000);
+        net_wait_event(1000);
         net_maintain();
         svc_guard_esp_maintain();
         app_gateway_maintain_low_mem();

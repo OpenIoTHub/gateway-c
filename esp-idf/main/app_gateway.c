@@ -282,7 +282,7 @@ bool app_gateway_heavy_begin(const char *tag, int wait_ms, size_t min_free_bytes
     reclaimed = s_gw ? oih_gateway_reclaim_idle(s_gw) : 0;
     if (reclaimed > 0) {
         /* 给 FreeRTOS 空闲任务一点时间回收刚退出的 yamux / 会话线程栈 */
-        vTaskDelay(pdMS_TO_TICKS(150));
+        vTaskDelay(pdMS_TO_TICKS(80));
     }
     if (min_free_bytes > 0) {
         avail = oih_esp_mem_free(0);
@@ -587,11 +587,12 @@ int app_gateway_start(void)
 #else
     cfg.enable_p2p = false;
 #endif
-    /* 无外置 PSRAM 时：始终保持登录主连接，但工作连接/P2P 仅保留一条（连上 P2P 后立即关闭多余工作连接与 P2P）。
+    /* 无外置 PSRAM 时：任一直连 P2P 建立后立即回收登录主连接（第 1 条）与工作连接（第 2 条），仅保留 1 条 P2P；
+     * P2P 断开后再立即主动重连登录服务器，客户端请求时按需重建工作连接。
      * 有外置 PSRAM 时保持 false，允许多条直连与工作连接并行以获得更高吞吐。 */
     cfg.single_work_session = (ext_ram() == 0);
     if (cfg.single_work_session) {
-        ESP_LOGI(TAG, "无外置 PSRAM：启用单辅助会话模式（已连 P2P 时关闭工作连接，仅保留主登录连接 + 1 条 P2P）");
+        ESP_LOGI(TAG, "无外置 PSRAM：启用单 P2P 极省内存模式（P2P 建立后回收登录连接与工作连接，仅保留 1 条 P2P；断开后自动重连基础连接）");
     }
 #ifdef CONFIG_OIH_DISABLED_CAPABILITIES
     cfg.disabled_caps = CONFIG_OIH_DISABLED_CAPABILITIES; /* 固件没有 yaml 配置：编译期裁剪能力清单 */

@@ -17,6 +17,7 @@ typedef struct oih_server {
     bool stop;                 /* 受 gw->mx 保护 */
     bool removed;              /* 已被 del_server 移除 */
     bool online;               /* 主会话在线 */
+    bool p2p_parked;           /* 受限模式下因 P2P 正常而主动回收了主会话（不计作登录失败） */
     bool last_sess_verified;   /* 最近一次主会话是否收到过服务器帧 */
     oih_yamux_t *session;      /* 当前主会话（在线时非 NULL） */
     oih_stream_t *login_io;    /* 正在发送 GatewayLogin 的底层流（重连/停止时可立即打断） */
@@ -180,10 +181,15 @@ int oih_spawn_handler(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, in
  * main_of 非 NULL 时把会话登记为该服务器的主会话；kind 标识会话角色。 */
 void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, int depth, oih_server_t *main_of,
                        oih_session_kind_t kind);
-/* 是否已存在正常工作的 P2P 会话（srv 非 NULL 时限定归属该服务器；probe_if_idle 为 true 时对空闲 P2P 主动探活）。 */
+/* 是否已存在正常工作的直连 P2P 会话（含 P2P 与 IPv6 直连；srv 非 NULL 时匹配归属该服务器或无绑定直连；
+ * probe_if_idle 为 true 时对空闲直连主动探活）。 */
 bool oih_gw_has_live_p2p(oih_gateway_t *gw, oih_server_t *srv, bool probe_if_idle);
 /* 是否存在可被 P2P 取代并回收的工作连接（OIH_SESS_WORK）。 */
 bool oih_gw_has_work_session(oih_gateway_t *gw);
+/* 是否存在可被 P2P 取代并回收的登录主连接（OIH_SESS_MAIN）。 */
+bool oih_gw_has_main_session(oih_gateway_t *gw);
+/* 立即检查并关闭已标记 retire_when_empty 且流数归零的会话（流结束时调用，0ms 回收）。 */
+void oih_gw_retire_check(oih_gateway_t *gw);
 
 /* ---- 子服务与探测（oih_services.c） ---- */
 void oih_service_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_msg_t *m, int depth,

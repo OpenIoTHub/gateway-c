@@ -52,10 +52,10 @@
 #define PAL_MIN_STACK 2048
 
 /* 等待分片。已连接的 TCP 套接字在 shutdown() 时 lwIP 会唤醒 select，分片只是兜底；
- * UDP 与监听套接字没有这个机制，只能靠轮询 closed 标志。 */
-#define PAL_SLICE_MS     200
+ * UDP 与监听套接字没有这个机制，只能靠轮询 closed 标志。50 ms 分片可在关闭连接/会话后更快释放任务栈与套接字。 */
+#define PAL_SLICE_MS     50
 /* 桥接结束只置关闭标志，不调用会阻塞的 shutdown。对端线程靠这个分片看见标志后退出，再真正 close。 */
-#define PAL_SLICE_TCP_MS 200
+#define PAL_SLICE_TCP_MS 50
 
 /* 2020-01-01 之前的墙上时间视为"尚未校时" */
 #define PAL_TIME_VALID_AFTER 1577836800

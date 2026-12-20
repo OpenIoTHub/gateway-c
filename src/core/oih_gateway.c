@@ -32,6 +32,7 @@ static char *dup_str(const char *s)
 static bool gw_mem_ok(void *user, size_t bytes);
 static size_t gw_mem_room(void *user);
 static bool gw_mem_tight(void *user);
+static int gw_mem_pressure(void *user);
 
 void oih_gateway_config_init(oih_gateway_config_t *cfg)
 {
@@ -223,6 +224,7 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
     gw->cfg.arch = gw->arch;
     if (gw->cfg.mem.available) {
         oih_pump_set_mem_check(gw_mem_tight, gw);
+        oih_pump_set_mem_pressure(gw_mem_pressure, gw);
     }
     return gw;
 }
@@ -341,11 +343,16 @@ int oih_gw_spawn(oih_gateway_t *gw, oih_thread_fn fn, void *arg, size_t stack)
 
 /* 有流在等内存时隔多久再看一次。光等"有线程退出 / 有预留归还"的通知不够：线程退出之后，
  * 它的栈要到平台回收了才算空闲（FreeRTOS 上由空闲任务回收）；别的模块释放内存也不会通知这里。 */
-#define MEM_POLL_MS 100
+#define MEM_POLL_MS 50
 /* 有流在等内存时，探一下闲了这么久的会话，这么久没有应答就关掉。
  * 要赶在等待的流因为数据堵住会话被复位之前（mem.stall_ms，缺省 2 秒）。 */
-#define MEM_PROBE_IDLE_MS    300u
-#define MEM_PROBE_TIMEOUT_MS 1000u
+#define MEM_PROBE_IDLE_MS    200u
+#define MEM_PROBE_TIMEOUT_MS 800u
+
+static bool is_direct_kind(oih_session_kind_t kind)
+{
+    return kind == OIH_SESS_P2P || kind == OIH_SESS_IPV6;
+}
 
 /* 访问端丢下的 P2P 会话和子会话（关 P2P 时对端什么都不发）还占着线程和内存，等保活发现要好几秒，
  * 新流等不了那么久（P2P 的访问端只等 3 秒应答）。死掉的会话很快关闭、把内存还出来；活着的马上应答，不受影响。
@@ -361,14 +368,21 @@ static void probe_idle_sessions_locked(oih_gateway_t *gw)
     }
 }
 
-/* 立即关闭无活跃流的辅助会话（保留登录主会话），并对其他辅助会话发起探活。调用者持 gw->mx。 */
+/* 立即关闭无活跃流的辅助会话（保留登录主会话，以及受限单会话模式下的唯一活跃 P2P），
+ * 并对其余辅助会话发起探活。调用者持 gw->mx。 */
 static int reclaim_idle_sessions_locked(oih_gateway_t *gw)
 {
     int i, reclaimed = 0;
 
     for (i = 0; i < gw->n_sessions; i++) {
-        oih_yamux_t *sess = gw->sessions[i].sess;
-        if (gw->sessions[i].kind == OIH_SESS_MAIN) {
+        oih_session_rec_t *rec = &gw->sessions[i];
+        oih_yamux_t *sess = rec->sess;
+        if (rec->kind == OIH_SESS_MAIN && !rec->retire_when_empty) {
+            continue;
+        }
+        /* 受限单会话模式下已回收登录主连接与工作连接，唯一活跃 P2P 只探活不误杀（假死会在 800ms 内判死） */
+        if (gw->cfg.single_work_session && is_direct_kind(rec->kind) && !rec->retire_when_empty) {
+            oih_yamux_probe(sess, MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
             continue;
         }
         if (oih_yamux_num_streams(sess) == 0) {
@@ -388,6 +402,7 @@ int oih_gateway_reclaim_idle(oih_gateway_t *gw)
     if (!gw || !gw->mx) {
         return 0;
     }
+    oih_pal_buffer_pool_flush();
     oih_mutex_lock(gw->mx);
     reclaimed = reclaim_idle_sessions_locked(gw);
     if (reclaimed > 0) {
@@ -647,6 +662,31 @@ static bool gw_mem_tight(void *user)
     return avail < pending || avail - pending < 2u * g->stream_need + g->reserve;
 }
 
+/* 分级内存压力（0 宽松 / 1 偏紧 / 2 紧急有流排队），仅对无 PSRAM 片内内存启用快速让出 */
+static int gw_mem_pressure(void *user)
+{
+    oih_gateway_t *gw = (oih_gateway_t *)user;
+    const oih_mem_gate_t *g = &gw->cfg.mem;
+    size_t avail, pending;
+    uint32_t waiting;
+
+    if (!g->available || oih_pal_queue_external()) {
+        return 0;
+    }
+    avail = g->available(g->user);
+    oih_mutex_lock(gw->mem_mx);
+    pending = gw->mem_pending + gw->mem_held;
+    waiting = gw->mem_stats.waiting;
+    oih_mutex_unlock(gw->mem_mx);
+    if (waiting > 0) {
+        return 2;
+    }
+    if (avail < pending || avail - pending < 2u * g->stream_need + g->reserve) {
+        return 1;
+    }
+    return 0;
+}
+
 /* yamux 给流分配或扩大接收缓冲之前来问（oih_yamux_config_t 的 mem_ok）：
  * 拿走 bytes 字节之后余量还在吗。调用者持有会话或流的锁，这里只拿 mem_mx。
  * 只扣已放行、还没分配完的预留，不扣留给在途数据的那一份（mem_held）：那是各条流都忙到顶时才用得上的数，
@@ -693,22 +733,24 @@ void oih_gateway_mem_stats(oih_gateway_t *gw, oih_mem_stats_t *out)
 /* ---------------- 会话注册表与接受循环 ---------------- */
 
 #define SINGLE_P2P_FRESH_MS         1000u
-#define SINGLE_P2P_PROBE_IDLE_MS    500u
-#define SINGLE_P2P_PROBE_TIMEOUT_MS 900u
-#define SINGLE_P2P_PROBE_WAIT_MS    1100u
+#define SINGLE_P2P_PROBE_IDLE_MS    300u
+#define SINGLE_P2P_PROBE_TIMEOUT_MS 700u
+#define SINGLE_P2P_PROBE_WAIT_MS    900u
 
 static oih_yamux_t *find_live_p2p_locked(oih_gateway_t *gw, oih_server_t *srv)
 {
     int i;
     for (i = 0; i < gw->n_sessions; i++) {
-        if (gw->sessions[i].kind != OIH_SESS_P2P) {
+        oih_session_rec_t *rec = &gw->sessions[i];
+        if (!is_direct_kind(rec->kind)) {
             continue;
         }
-        if (srv && gw->sessions[i].srv != srv) {
+        /* OIH_SESS_IPV6 不绑定具体 srv（rec->srv == NULL），视为可服务任意服务器 */
+        if (srv && rec->srv && rec->srv != srv) {
             continue;
         }
-        if (!oih_yamux_is_closed(gw->sessions[i].sess)) {
-            return gw->sessions[i].sess;
+        if (!oih_yamux_is_closed(rec->sess)) {
+            return rec->sess;
         }
     }
     return NULL;
@@ -788,11 +830,31 @@ bool oih_gw_has_work_session(oih_gateway_t *gw)
     return has;
 }
 
-/* 将除 except 外的指定类型辅助会话标记为“无流即关”，若当前已无流则立即关闭。调用者持 gw->mx。 */
-static void retire_aux_sessions_locked(oih_gateway_t *gw, bool retire_work, bool retire_ipv6, oih_yamux_t *except,
-                                       const char *reason)
+bool oih_gw_has_main_session(oih_gateway_t *gw)
 {
     int i;
+    bool has = false;
+
+    if (!gw || !gw->mx) {
+        return false;
+    }
+    oih_mutex_lock(gw->mx);
+    for (i = 0; i < gw->n_sessions; i++) {
+        if (gw->sessions[i].kind == OIH_SESS_MAIN && !oih_yamux_is_closed(gw->sessions[i].sess)) {
+            has = true;
+            break;
+        }
+    }
+    oih_mutex_unlock(gw->mx);
+    return has;
+}
+
+/* 将除 except 外的指定类型会话标记为“无流即关”，若当前已无流则立即关闭。调用者持 gw->mx。 */
+static void retire_sessions_locked(oih_gateway_t *gw, bool retire_main, bool retire_work, bool retire_direct,
+                                   oih_yamux_t *except, const char *reason)
+{
+    int i;
+    oih_server_t *it;
 
     for (i = 0; i < gw->n_sessions; i++) {
         oih_session_rec_t *rec = &gw->sessions[i];
@@ -800,21 +862,61 @@ static void retire_aux_sessions_locked(oih_gateway_t *gw, bool retire_work, bool
         if (rec->sess == except) {
             continue;
         }
-        if (!((retire_work && rec->kind == OIH_SESS_WORK) || (retire_ipv6 && rec->kind == OIH_SESS_IPV6))) {
+        if (!((retire_main && rec->kind == OIH_SESS_MAIN) || (retire_work && rec->kind == OIH_SESS_WORK) ||
+              (retire_direct && is_direct_kind(rec->kind)))) {
             continue;
         }
         if (oih_yamux_is_closed(rec->sess)) {
             continue;
         }
         rec->retire_when_empty = true;
+        if (rec->kind == OIH_SESS_MAIN && rec->srv) {
+            rec->srv->p2p_parked = true;
+        }
         streams = oih_yamux_num_streams(rec->sess);
         if (streams == 0) {
-            OIH_LOGI(TAG, "%s，立即关闭多余辅助会话", reason);
+            OIH_LOGI(TAG, "%s，立即回收%s连接", reason,
+                     rec->kind == OIH_SESS_MAIN ? "登录主" : (rec->kind == OIH_SESS_WORK ? "工作" : "多余直连"));
             oih_yamux_shutdown(rec->sess);
         } else {
-            OIH_LOGI(TAG, "%s，待辅助会话上 %u 条在途流结束后关闭", reason, (unsigned)streams);
+            OIH_LOGI(TAG, "%s，待%s连接上 %u 条在途流结束后立即回收", reason,
+                     rec->kind == OIH_SESS_MAIN ? "登录主" : (rec->kind == OIH_SESS_WORK ? "工作" : "多余直连"),
+                     (unsigned)streams);
         }
     }
+    if (retire_main) {
+        for (it = gw->servers; it; it = it->next) {
+            if (it->login_io && it->login_io->close) {
+                it->p2p_parked = true;
+                it->login_io->close(it->login_io);
+            }
+        }
+    }
+    oih_cond_broadcast(gw->cond);
+}
+
+void oih_gw_retire_check(oih_gateway_t *gw)
+{
+    int i;
+    bool closed_any = false;
+
+    if (!gw || !gw->mx) {
+        return;
+    }
+    oih_mutex_lock(gw->mx);
+    for (i = 0; i < gw->n_sessions; i++) {
+        oih_session_rec_t *rec = &gw->sessions[i];
+        if (rec->retire_when_empty && !oih_yamux_is_closed(rec->sess) && oih_yamux_num_streams(rec->sess) == 0) {
+            OIH_LOGI(TAG, "在途流已结束，立即回收%s连接",
+                     rec->kind == OIH_SESS_MAIN ? "登录主" : (rec->kind == OIH_SESS_WORK ? "工作" : "多余直连"));
+            oih_yamux_shutdown(rec->sess);
+            closed_any = true;
+        }
+    }
+    if (closed_any) {
+        oih_cond_broadcast(gw->cond);
+    }
+    oih_mutex_unlock(gw->mx);
 }
 
 static bool session_should_retire(oih_gateway_t *gw, oih_yamux_t *sess)
@@ -841,15 +943,18 @@ static bool session_register(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_t 
     oih_mutex_lock(gw->mx);
     if (!gw->stopping && !(srv && srv->stop) && !(main_of && main_of->stop)) {
         bool rejected = false;
-        if (gw->cfg.single_work_session && kind != OIH_SESS_MAIN) {
-            if (kind == OIH_SESS_P2P && find_live_p2p_locked(gw, NULL) != NULL) {
-                OIH_LOGI(TAG, "已有正常工作的 P2P 连接，关闭多余 P2P 会话");
+        if (gw->cfg.single_work_session) {
+            if (kind == OIH_SESS_MAIN && find_live_p2p_locked(gw, NULL) != NULL) {
+                OIH_LOGI(TAG, "已有正常工作的 P2P 连接，暂缓并回收登录主连接");
+                if (main_of) {
+                    main_of->p2p_parked = true;
+                }
+                rejected = true;
+            } else if (is_direct_kind(kind) && find_live_p2p_locked(gw, NULL) != NULL) {
+                OIH_LOGI(TAG, "已有正常工作的 P2P 连接，关闭多余直连会话");
                 rejected = true;
             } else if (kind == OIH_SESS_WORK && find_live_p2p_locked(gw, srv) != NULL) {
                 OIH_LOGI(TAG, "已有正常工作的 P2P 连接，关闭多余工作连接");
-                rejected = true;
-            } else if (kind == OIH_SESS_IPV6 && find_live_p2p_locked(gw, NULL) != NULL) {
-                OIH_LOGI(TAG, "已有正常工作的 P2P 连接，关闭多余 IPv6 会话");
                 rejected = true;
             }
         }
@@ -871,15 +976,17 @@ static bool session_register(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_t 
                 if (main_of) {
                     main_of->session = sess;
                     main_of->online = true;
+                    main_of->p2p_parked = false;
                 }
                 ok = true;
                 if (gw->cfg.single_work_session) {
-                    if (kind == OIH_SESS_P2P) {
-                        /* 已有正常工作的 P2P：关闭用于中转/协商的工作连接（以及多余 IPv6 会话）以节约片内内存。 */
-                        retire_aux_sessions_locked(gw, true, true, sess, "P2P 连接已就绪");
+                    if (is_direct_kind(kind)) {
+                        /* 无 PSRAM 受限模式：任一 P2P 建立后立即回收登录主连接（第 1 条）与工作连接（第 2 条）及多余直连，
+                         * 全机仅保留这 1 条 P2P 与客户端通信；待其断开后 server_main 自动重连登录服务器。 */
+                        retire_sessions_locked(gw, true, true, true, sess, "P2P 连接已就绪");
                     } else if (kind == OIH_SESS_WORK) {
                         /* 无 P2P 时工作连接也只保留一条，回收更早的旧工作连接。 */
-                        retire_aux_sessions_locked(gw, true, false, sess, "新工作连接已就绪");
+                        retire_sessions_locked(gw, false, true, false, sess, "新工作连接已就绪");
                     }
                 }
             }
@@ -922,9 +1029,9 @@ static void session_unregister(oih_gateway_t *gw, oih_yamux_t *sess, oih_server_
  * 访问端自己的保活大约 120s 开一条 Ping 流。超过这个间隔还一条流都没有，就自己关掉。
  * 套接字紧缺或无 PSRAM 片内紧张时，无流的辅助会话更快回收，减少多条空闲会话同时占内存。 */
 #define WORK_CONN_IDLE_MS        180000u
-#define WORK_CONN_SCARCE_IDLE_MS 15000u
-#define WORK_CONN_MEM_IDLE_MS    10000u
-#define WORK_CONN_WAIT_IDLE_MS   2000u
+#define WORK_CONN_SCARCE_IDLE_MS 5000u
+#define WORK_CONN_MEM_IDLE_MS    3000u
+#define WORK_CONN_WAIT_IDLE_MS   500u
 
 void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, int depth, oih_server_t *main_of,
                        oih_session_kind_t kind)
@@ -936,55 +1043,53 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
             int wait;
             oih_yamux_stream_t *st;
             oih_mem_resv_t resv;
-            if (depth > 0 && oih_yamux_num_streams(sess) == 0 && session_should_retire(gw, sess)) {
-                OIH_LOGI(TAG, "辅助会话上的在途流已结束，按受限单会话策略关闭");
+            if (oih_yamux_num_streams(sess) == 0 && session_should_retire(gw, sess)) {
+                OIH_LOGI(TAG, "%s连接上的在途流已结束，按受限单会话策略回收",
+                         kind == OIH_SESS_MAIN ? "登录主" : "辅助");
                 oih_yamux_shutdown(sess);
                 break;
             }
             if (depth == 0) {
-                wait = -1;
+                wait = gw->cfg.single_work_session ? 150 : -1;
             } else if (gw->cfg.single_work_session && kind == OIH_SESS_WORK) {
-                wait = 500;
+                wait = 150;
             } else {
-                wait = (oih_pal_socket_budget() > 0 || gw->cfg.mem.available) ? 2000 : 5000;
+                wait = (oih_pal_socket_budget() > 0 || gw->cfg.mem.available) ? 500 : 5000;
             }
             st = oih_yamux_accept(sess, wait);
             if (!st) {
                 if (oih_yamux_is_closed(sess)) {
                     break;
                 }
-                /* 登录用的主会话要一直留着。工作连接、IPv6 直连、P2P 等辅助会话空了就收回底层套接字与内存。 */
-                if (depth > 0 && oih_yamux_num_streams(sess) == 0) {
+                if (oih_yamux_num_streams(sess) == 0 && session_should_retire(gw, sess)) {
+                    OIH_LOGI(TAG, "%s连接上的在途流已结束，按受限单会话策略回收",
+                             kind == OIH_SESS_MAIN ? "登录主" : "辅助");
+                    oih_yamux_shutdown(sess);
+                    break;
+                }
+                /* 登录用的主会话要一直留着（除非受限模式下被 P2P 取代）。
+                 * 受限模式下唯一活跃 P2P 已取代主/工作连接，靠快速 yamux 保活判死，不做短空闲超时误杀。 */
+                if (depth > 0 && oih_yamux_num_streams(sess) == 0 &&
+                    !(gw->cfg.single_work_session && is_direct_kind(kind))) {
                     uint64_t now = oih_pal_now_ms();
                     bool mem_tight = gw->cfg.mem.available && !oih_pal_queue_external() && gw_mem_tight(gw);
                     bool mem_waiting = false;
                     bool scarce;
                     uint64_t idle_limit;
-                    if (session_should_retire(gw, sess)) {
-                        OIH_LOGI(TAG, "辅助会话上的在途流已结束，按受限单会话策略关闭");
-                        oih_yamux_shutdown(sess);
-                        break;
-                    }
                     if (gw->cfg.mem.available && !oih_pal_queue_external()) {
                         oih_mutex_lock(gw->mem_mx);
                         mem_waiting = gw->mem_stats.waiting > 0;
                         oih_mutex_unlock(gw->mem_mx);
                     }
                     scarce = (oih_pal_socket_budget() > 0 && oih_pal_socket_scarce()) || mem_tight;
-                    if (gw->cfg.single_work_session && kind == OIH_SESS_P2P && !mem_waiting) {
-                        /* 受限单会话模式下已关闭工作连接，仅保留唯一一条 P2P 作为主数据通道：
-                         * 只要保活正常就按常规 180s 空闲上限保持，避免 10s 短空闲误杀唯一 P2P。 */
-                        idle_limit = WORK_CONN_IDLE_MS;
-                    } else {
-                        idle_limit = mem_waiting ? WORK_CONN_WAIT_IDLE_MS
-                                     : (mem_tight ? WORK_CONN_MEM_IDLE_MS
-                                                  : (scarce ? WORK_CONN_SCARCE_IDLE_MS : WORK_CONN_IDLE_MS));
-                    }
+                    idle_limit = mem_waiting ? WORK_CONN_WAIT_IDLE_MS
+                                 : (mem_tight ? WORK_CONN_MEM_IDLE_MS
+                                              : (scarce ? WORK_CONN_SCARCE_IDLE_MS : WORK_CONN_IDLE_MS));
                     if (empty_since == 0) {
                         empty_since = now;
                     }
                     if (scarce || mem_waiting) {
-                        /* 套接字紧缺或片内内存紧张时主动探活：对端已静默断开的 IPv6/P2P/工作连接在 ~1 秒内回收。 */
+                        /* 套接字紧缺或片内内存紧张时主动探活：对端已静默断开的会话在 ~800ms 内回收。 */
                         oih_yamux_probe(sess, MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
                     }
                     if (now - empty_since >= idle_limit) {
@@ -1287,6 +1392,32 @@ static bool server_kicked(oih_gateway_t *gw, uint32_t kick)
     return kicked;
 }
 
+/* 无 PSRAM 受限模式：任一直连 P2P 存活期间暂缓重连登录服务器，直到 P2P 断开、停止或网络切换。
+ * 返回 true 表示本次确实因 P2P 存活而挂起过（调用方唤醒后应立即 0 退避重连）。 */
+static bool server_wait_while_p2p_live(oih_server_t *srv, uint32_t kick)
+{
+    oih_gateway_t *gw = srv->gw;
+    bool parked = false;
+
+    if (!gw->cfg.single_work_session) {
+        return false;
+    }
+    oih_mutex_lock(gw->mx);
+    while (!srv->stop && !gw->stopping && gw->net_kick == kick && find_live_p2p_locked(gw, NULL) != NULL) {
+        if (!parked) {
+            parked = true;
+            OIH_LOGI(TAG, "P2P 连接正常工作，暂停登录服务器连接以节约内存（P2P 断开后自动重连）");
+        }
+        oih_cond_timedwait(gw->cond, gw->mx, 500);
+    }
+    srv->p2p_parked = false;
+    oih_mutex_unlock(gw->mx);
+    if (parked && !server_stopped(srv)) {
+        OIH_LOGI(TAG, "P2P 连接已结束，立即重连登录服务器: %s @ %s", srv->claims.run_id, srv->claims.host);
+    }
+    return parked;
+}
+
 static void server_main(void *arg)
 {
     oih_server_t *srv = (oih_server_t *)arg;
@@ -1298,6 +1429,7 @@ static void server_main(void *arg)
         uint64_t started;
         uint32_t kick;
         bool kicked = false;
+        bool parked = false;
 
         if (server_wait(srv, 0, NULL)) {
             break;
@@ -1305,6 +1437,16 @@ static void server_main(void *arg)
         oih_mutex_lock(gw->mx);
         kick = gw->net_kick;
         oih_mutex_unlock(gw->mx);
+
+        if (server_wait_while_p2p_live(srv, kick)) {
+            if (server_stopped(srv)) {
+                break;
+            }
+            srv->dns_skip_left = 0;
+            backoff = gw->cfg.reconnect_min_ms;
+            continue;
+        }
+
         OIH_LOGI(TAG, "开始(重新)连接: %s @ %s", srv->claims.run_id, srv->claims.host);
         started = oih_pal_now_ms();
         sess = login_server(srv, kick);
@@ -1327,13 +1469,27 @@ static void server_main(void *arg)
             bool verified;
             OIH_LOGI(TAG, "login OK! (%s @ %s:%d)", srv->claims.run_id, srv->claims.host, srv->claims.tcp_port);
             oih_serve_session(gw, srv, sess, 0, srv, OIH_SESS_MAIN);
-            OIH_LOGI(TAG, "与服务器的会话已断开: %s @ %s", srv->claims.run_id, srv->claims.host);
             oih_mutex_lock(gw->mx);
             verified = srv->last_sess_verified;
-            if (!verified && gw->net_kick == kick) {
+            parked = srv->p2p_parked;
+            srv->p2p_parked = false;
+            if (!verified && !parked && gw->net_kick == kick) {
                 srv->fail_count++;
             }
             oih_mutex_unlock(gw->mx);
+            if (parked) {
+                OIH_LOGI(TAG, "登录服务器主会话已因 P2P 就绪而回收: %s @ %s", srv->claims.run_id, srv->claims.host);
+            } else {
+                OIH_LOGI(TAG, "与服务器的会话已断开: %s @ %s", srv->claims.run_id, srv->claims.host);
+            }
+            if (server_wait_while_p2p_live(srv, kick) || parked) {
+                if (server_stopped(srv)) {
+                    break;
+                }
+                srv->dns_skip_left = 0;
+                backoff = gw->cfg.reconnect_min_ms;
+                continue;
+            }
             if (verified && oih_pal_now_ms() - started > 60000u) {
                 backoff = gw->cfg.reconnect_min_ms; /* 稳定运行过，重置退避 */
             }
@@ -1344,8 +1500,20 @@ static void server_main(void *arg)
             }
         } else {
             oih_mutex_lock(gw->mx);
-            srv->fail_count++;
+            parked = srv->p2p_parked;
+            srv->p2p_parked = false;
+            if (!parked) {
+                srv->fail_count++;
+            }
             oih_mutex_unlock(gw->mx);
+            if (server_wait_while_p2p_live(srv, kick) || parked) {
+                if (server_stopped(srv)) {
+                    break;
+                }
+                srv->dns_skip_left = 0;
+                backoff = gw->cfg.reconnect_min_ms;
+                continue;
+            }
         }
         if (server_wait(srv, backoff, &kicked)) {
             break;
@@ -1496,7 +1664,7 @@ bool oih_gateway_is_online(oih_gateway_t *gw, const char *run_id)
     oih_mutex_lock(gw->mx);
     for (it = gw->servers; it; it = it->next) {
         if (!it->removed && strcmp(it->claims.run_id, run_id) == 0) {
-            online = it->online;
+            online = it->online || (gw->cfg.single_work_session && find_live_p2p_locked(gw, it) != NULL);
             break;
         }
     }
@@ -1514,7 +1682,7 @@ bool oih_gateway_any_online(oih_gateway_t *gw)
     }
     oih_mutex_lock(gw->mx);
     for (it = gw->servers; it; it = it->next) {
-        if (!it->removed && it->online) {
+        if (!it->removed && (it->online || (gw->cfg.single_work_session && find_live_p2p_locked(gw, it) != NULL))) {
             online = true;
             break;
         }
@@ -1542,6 +1710,11 @@ bool oih_gateway_any_verified(oih_gateway_t *gw)
             verified = true;
             break;
         }
+        if (!it->removed && gw->cfg.single_work_session && find_live_p2p_locked(gw, it) != NULL) {
+            it->fail_count = 0;
+            verified = true;
+            break;
+        }
     }
     oih_mutex_unlock(gw->mx);
     return verified;
@@ -1561,7 +1734,8 @@ uint32_t oih_gateway_login_failures(oih_gateway_t *gw)
         if (it->removed) {
             continue;
         }
-        if (it->online && it->session && oih_yamux_rx_seen(it->session)) {
+        if ((it->online && it->session && oih_yamux_rx_seen(it->session)) ||
+            (gw->cfg.single_work_session && find_live_p2p_locked(gw, it) != NULL)) {
             oih_mutex_unlock(gw->mx);
             return 0;
         }
@@ -1586,11 +1760,20 @@ uint64_t oih_gateway_rx_age_ms(oih_gateway_t *gw)
     /* 会话还在这张表里就不会被释放。先拿网关锁，oih_yamux_rx_age_ms 再拿会话锁。 */
     oih_mutex_lock(gw->mx);
     for (it = gw->servers; it; it = it->next) {
+        oih_yamux_t *s = NULL;
         uint64_t age;
-        if (it->removed || !it->online || !it->session) {
+        if (it->removed) {
             continue;
         }
-        age = oih_yamux_rx_age_ms(it->session);
+        if (it->online && it->session) {
+            s = it->session;
+        } else if (gw->cfg.single_work_session) {
+            s = find_live_p2p_locked(gw, it);
+        }
+        if (!s) {
+            continue;
+        }
+        age = oih_yamux_rx_age_ms(s);
         if (!any || age > worst) {
             worst = age;
             any = true;
@@ -1795,6 +1978,7 @@ void oih_gateway_free(oih_gateway_t *gw)
         }
     }
     oih_pump_set_mem_check(NULL, gw);
+    oih_pump_set_mem_pressure(NULL, gw);
     for (it = gw->servers; it; it = next) {
         next = it->next;
         free(it->token);

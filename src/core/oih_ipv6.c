@@ -88,7 +88,18 @@ static void ipv6_conn_thread(void *p)
     }
 
     c.conn->write_timeout_ms = (int)gw->cfg.mux.conn_write_timeout_ms;
-    sess = oih_yamux_create(c.conn, &gw->cfg.mux);
+    {
+        oih_yamux_config_t mux = gw->cfg.mux;
+        if (gw->cfg.single_work_session) {
+            if (mux.keepalive_ms == 0 || mux.keepalive_ms > 3000u) {
+                mux.keepalive_ms = 3000u;
+            }
+            if (mux.ping_timeout_ms == 0 || mux.ping_timeout_ms > 3000u) {
+                mux.ping_timeout_ms = 3000u;
+            }
+        }
+        sess = oih_yamux_create(c.conn, &mux);
+    }
     if (!sess) {
         oih_stream_destroy(c.conn);
         return;

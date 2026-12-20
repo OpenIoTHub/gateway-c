@@ -437,9 +437,17 @@ static bool p2p_mem_admit_kcp(oih_gateway_t *gw, oih_mem_resv_t *resv)
     size_t p2p_need = fec_enc + fec_dec + 10240u + (kcp_stack + 512u) + 2u * (ymx_stack + 512u) + 2048u +
                       oih_kcp_tight_mem(&gw->cfg.kcp);
     size_t headroom = gw->cfg.mem.stream_need;
-    if (gw->cfg.single_work_session && oih_gw_has_work_session(gw)) {
-        size_t work_reclaim = 2u * (ymx_stack + 512u) + gw->cfg.mux.read_buf + 2048u;
-        headroom = headroom > work_reclaim ? headroom - work_reclaim : 0u;
+    if (gw->cfg.single_work_session) {
+        size_t sess_reclaim = 2u * (ymx_stack + 512u) + gw->cfg.mux.read_buf + 2048u;
+        size_t reclaim = 0u;
+        /* 受限模式下 P2P 建立后会立刻回收工作连接与登录主连接，预留计算把将被回收的份额折抵进 headroom */
+        if (oih_gw_has_work_session(gw)) {
+            reclaim += sess_reclaim;
+        }
+        if (oih_gw_has_main_session(gw)) {
+            reclaim += sess_reclaim;
+        }
+        headroom = headroom > reclaim ? headroom - reclaim : 0u;
     }
     if (!oih_gw_mem_upgrade(gw, resv, p2p_need, headroom)) {
         OIH_LOGW(TAG, "片内内存不足，跳过 KCP P2P 会话（空闲 %lu，需要 %lu + 单流余量 %lu + 余量 %lu）",
@@ -1066,12 +1074,14 @@ static void serve_direct_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream
         return;
     }
     mux = gw->cfg.mux;
-    if (is_kcp) {
+    if (is_kcp || gw->cfg.single_work_session) {
+        /* KCP 无 FIN；无 PSRAM 受限模式下唯一 P2P 已回收登录主连接，需快速保活以便对端失联时尽快重连服务器 */
+        uint32_t pt = is_kcp ? P2P_PING_TIMEOUT_MS : 3000u;
         if (mux.keepalive_ms == 0 || mux.keepalive_ms > P2P_KEEPALIVE_MS) {
             mux.keepalive_ms = P2P_KEEPALIVE_MS;
         }
-        if (mux.ping_timeout_ms == 0 || mux.ping_timeout_ms > P2P_PING_TIMEOUT_MS) {
-            mux.ping_timeout_ms = P2P_PING_TIMEOUT_MS;
+        if (mux.ping_timeout_ms == 0 || mux.ping_timeout_ms > pt) {
+            mux.ping_timeout_ms = pt;
         }
     }
     sess = oih_yamux_create(conn, &mux);
