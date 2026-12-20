@@ -17,3 +17,5 @@ CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 # 改为默认分配器（标准 calloc）：有 PSRAM 时大于 4 KB 的缓冲，以及片内触及 32 KB 预留线后的分配，
 # 自动落入 PSRAM；无 PSRAM 的板子（SPIRAM_IGNORE_NOTFOUND=y）透明退回片内。
 CONFIG_MBEDTLS_DEFAULT_MEM_ALLOC=y
+# NimBLE 主机内存同样改用默认分配器：有 PSRAM 时报文池优先落入 PSRAM，无 PSRAM 时透明退回片内
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_DEFAULT=y

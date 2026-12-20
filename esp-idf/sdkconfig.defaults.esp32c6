@@ -7,3 +7,5 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
 # 启用片内 IEEE 802.15.4 射频驱动与 Wi-Fi/802.15.4 软件共存，供 ZigBee/Thread 原生 RCP 服务使用。
 CONFIG_IEEE802154_ENABLED=y
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+# 网关核心 oih_ble.c 自带广播去重，关闭控制器重复过滤缓存可省片内内存并保持 RSSI 更新
+CONFIG_BT_LE_SCAN_DUPL=n

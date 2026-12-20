@@ -236,18 +236,39 @@ static size_t runtime_internal_cost(const oih_gateway_config_t *cfg)
  * （4 MB 及以上收到 yamux 的 256 KiB 窗口），单流吞吐跟着上去。没有这片内存时看片内空闲：
  * 两条流加余量之外还有富余才放大，否则保持 Kconfig 的底线。
  * 调用前 cfg->handler_stack 要已经是最终值，片内这条路径按它算一条流的固定开销。 */
-static void apply_ram_buffers(oih_gateway_config_t *cfg)
+/* 无外置 PSRAM 且启动后片内空闲低于此阈值（约 200 KiB，如 ESP32 / S2 / C3 / 无 PSRAM 的 C5 与 C61）时，
+ * 自动收紧处理线程栈与内存闸门余量；片内宽裕（如 C6 / 无 PSRAM 的 S3）或有外置 PSRAM 时不收紧。 */
+#define INTERNAL_TIGHT_THRESHOLD (200u * 1024u)
+#define INTERNAL_TIGHT_HANDLER_STACK 7168u
+#define INTERNAL_TIGHT_MEM_RESERVE   16384u
+
+static size_t effective_mem_reserve(bool psram, size_t free_internal)
 {
-    oih_fwd_cache_t floor, plan;
-    size_t external = ext_ram();
-    size_t free_i = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     size_t reserve = 24576u;
-    size_t fixed;
-    int keepers;
 
 #ifdef CONFIG_OIH_MEM_RESERVE
     reserve = (size_t)CONFIG_OIH_MEM_RESERVE;
 #endif
+    /* 24576 是按 lwIP 收发缓冲还在片内留的。有 PSRAM 时它们在片外，片内只留 12 KiB 给 Wi-Fi 临时分配；
+     * 无 PSRAM 且片内偏紧时收紧到 16 KiB（每条连接的在途 TCP 窗口已单独记在 mem_held），避免误卡新流。 */
+    if (psram && reserve > 12288u) {
+        reserve = 12288u;
+    } else if (!psram && free_internal < INTERNAL_TIGHT_THRESHOLD && reserve > INTERNAL_TIGHT_MEM_RESERVE) {
+        reserve = INTERNAL_TIGHT_MEM_RESERVE;
+    }
+    return reserve;
+}
+
+static void apply_ram_buffers(oih_gateway_config_t *cfg)
+{
+    oih_fwd_cache_t floor, plan;
+    size_t external = ext_ram();
+    size_t free_raw = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t free_i = free_raw;
+    size_t reserve = effective_mem_reserve(external > 0, free_raw);
+    size_t fixed;
+    int keepers;
+
     /* 蓝牙按需在第一条 ble 流到来时才启动，空闲时不占片内堆；这里只扣除登录后常驻会话和服务开销。 */
     if (external == 0) {
         size_t runtime = runtime_internal_cost(cfg);
@@ -398,14 +419,9 @@ static void apply_mem_gate(oih_gateway_config_t *cfg)
                                                                         : cfg->handler_stack + MEM_PER_THREAD);
     cfg->mem.stream_need = stream_internal_need(cfg, psram);
     cfg->mem.flow_need = conn_flow_need(psram);
-    cfg->mem.reserve = CONFIG_OIH_MEM_RESERVE;
-    /* 24576 是按 lwIP 收发缓冲还在片内留的。它们已经在 PSRAM，再留这么多，
-     * 片内只剩三四十 KiB 时新流会被关掉。片内仍留 12 KiB 给 Wi-Fi 的临时分配。 */
-    if (psram && cfg->mem.reserve > 12288u) {
-        cfg->mem.reserve = 12288u;
-    }
-    cfg->mem.wait_ms = CONFIG_OIH_MEM_WAIT_MS;
     free_now = oih_esp_mem_free(0);
+    cfg->mem.reserve = effective_mem_reserve(psram, free_now);
+    cfg->mem.wait_ms = CONFIG_OIH_MEM_WAIT_MS;
     ESP_LOGI(TAG, "内存闸门：一条流按 %u 字节算（其中在途数据 %u），余量 %u 字节，新流最多等 %d ms；现在片内空闲 %u 字节（%s）",
              (unsigned)cfg->mem.stream_need, (unsigned)cfg->mem.flow_need, (unsigned)cfg->mem.reserve,
              cfg->mem.wait_ms, (unsigned)free_now, oih_pal_thread_stack_external() ? "线程栈在 PSRAM" : "线程栈在片内");
@@ -438,10 +454,15 @@ int app_gateway_start(void)
     cfg.reconnect_min_ms = 1000;
     cfg.reconnect_max_ms = 3000;
     cfg.handler_stack = CONFIG_OIH_HANDLER_STACK;
-    /* newlib 的 snprintf 在这个调用链上要两千多字节栈。5120 在 mDNS 查询里会打穿栈保护。
-     * 有外置内存时把处理线程栈抬到 8 KB。芯片允许时这块栈在 PSRAM，不占片内。 */
-    if (ext_ram() > 0 && cfg.handler_stack < 8192) {
-        cfg.handler_stack = 8192;
+    /* newlib 的 snprintf 在这个调用链上要两千多字节栈；mDNS 结果缓冲已挪到堆上，7168 仍有约 2.7 KiB 余量。
+     * 有外置内存时抬到 8 KiB（栈在 PSRAM 不占片内）；无外置内存且片内偏紧时自动收紧到 7168 省片内内存。 */
+    if (ext_ram() > 0) {
+        if (cfg.handler_stack < 8192) {
+            cfg.handler_stack = 8192;
+        }
+    } else if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < INTERNAL_TIGHT_THRESHOLD &&
+               cfg.handler_stack > INTERNAL_TIGHT_HANDLER_STACK) {
+        cfg.handler_stack = INTERNAL_TIGHT_HANDLER_STACK;
     }
     apply_ram_buffers(&cfg);
     /* Kconfig 的 8 条是按片内内存定的。有外置 PSRAM 时线程栈和转发缓冲都不在片内，
