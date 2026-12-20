@@ -474,7 +474,7 @@ static void test_disabled(void)
     snprintf(msg.type, sizeof(msg.type), "%s", OIH_MT_NEW_SERVICE);
     msg.json = cJSON_Parse("{\"Type\":\"matter\",\"Config\":\"{\\\"op\\\":\\\"discover\\\"}\"}");
     REQUIRE(msg.json != NULL);
-    oih_service_handle(gw, server, &msg, NULL);
+    oih_service_handle(gw, NULL, server, &msg, 0, NULL);
     REQUIRE(oih_msg_read(client, &resp, 5000) == OIH_OK);
     CHECK(strcmp(oih_msg_str(&resp, "Result", ""), "Unknown service type") == 0);
     oih_msg_free(&resp);

@@ -503,7 +503,7 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
             do_connect_ssh(gw, io, &m, resv);
 #endif
         } else if (oih_msg_is(&m, OIH_MT_NEW_SERVICE)) {
-            oih_service_handle(gw, io, &m, resv);
+            oih_service_handle(gw, srv, io, &m, depth, resv);
         } else if (oih_msg_is(&m, OIH_MT_NEW_SUB_SESSION)) {
             oih_msg_free(&m);
             do_sub_session(gw, srv, io, depth, resv);

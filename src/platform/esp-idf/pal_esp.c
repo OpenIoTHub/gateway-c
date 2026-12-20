@@ -2173,9 +2173,10 @@ static void tune_tcp(int fd)
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
 }
 
-oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *err, size_t errcap)
+oih_sock_t *oih_sock_tcp_connect_from(const oih_addr_t *bind_addr, const oih_addr_t *addr, int timeout_ms, char *err,
+                                      size_t errcap)
 {
-    struct sockaddr_storage ss;
+    struct sockaddr_storage ss, bss;
     socklen_t slen = to_sockaddr(addr, &ss);
     oih_sock_t *s;
     int fd, rc, soerr = 0;
@@ -2232,6 +2233,19 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
             oih_pal_sleep_ms(20);
         }
     }
+    if (bind_addr) {
+        int one = 1;
+        socklen_t blen = to_sockaddr(bind_addr, &bss);
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+        if (blen == 0 || bind(fd, (struct sockaddr *)&bss, blen) != 0) {
+            set_err(err, errcap, "bind", errno);
+            close_counted_fd(fd, 0);
+            return NULL;
+        }
+    }
     set_nonblocking(fd);
     tune_tcp(fd);
     s = sock_wrap(fd, 0, 0, PAL_SLICE_MS); /* 连接建立前 shutdown 不保证能唤醒 */
@@ -2270,6 +2284,11 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
     s->connected = 1;
     s->slice_ms = PAL_SLICE_TCP_MS;
     return s;
+}
+
+oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *err, size_t errcap)
+{
+    return oih_sock_tcp_connect_from(NULL, addr, timeout_ms, err, errcap);
 }
 
 oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int backlog)

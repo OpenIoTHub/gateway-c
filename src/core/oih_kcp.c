@@ -535,7 +535,10 @@ oih_stream_t *oih_kcp_accept(oih_sock_t *sock, int timeout_ms, const oih_kcp_con
             break;
         }
         if (n < KCP_OVERHEAD) {
-            continue; /* 超时（回到循环顶部判定）或打洞包 */
+            continue; /* 超时（回到循环顶部判定）或短打洞包 */
+        }
+        if (memcmp(buf, "OIH1:", 5) == 0) {
+            continue; /* 忽略迟到的 DirectP2P 鉴权打洞包 */
         }
         flag = oih_get_le16(buf + 4);
         if (flag == OIH_FEC_TYPE_DATA) {
@@ -546,6 +549,10 @@ oih_stream_t *oih_kcp_accept(oih_sock_t *sock, int timeout_ms, const oih_kcp_con
         } else if (flag == OIH_FEC_TYPE_PARITY) {
             continue; /* 校验分片里取不到 conv */
         } else {
+            /* 无 FEC 的裸 KCP 首包：cmd 字段（偏移 4）必为 81..84，避免误把其他垃圾包当成新会话 */
+            if (buf[4] < 81 || buf[4] > 84) {
+                continue;
+            }
             conv = oih_get_le32(buf);
         }
         k = kcp_new(sock, &from, conv, cfg);

@@ -256,7 +256,7 @@ int oih_msg_write_error(oih_stream_t *s, int code, const char *message)
     return rc;
 }
 
-int oih_msg_write_udp_addr(oih_stream_t *s, const char *ip, int port)
+int oih_msg_write_udp_addr_zone(oih_stream_t *s, const char *ip, int port, const char *zone)
 {
     cJSON *o = cJSON_CreateObject();
     int rc;
@@ -265,8 +265,13 @@ int oih_msg_write_udp_addr(oih_stream_t *s, const char *ip, int port)
     }
     cJSON_AddStringToObject(o, "IP", ip ? ip : "");
     cJSON_AddNumberToObject(o, "Port", port);
-    cJSON_AddStringToObject(o, "Zone", "");
+    cJSON_AddStringToObject(o, "Zone", zone ? zone : "");
     rc = oih_msg_write(s, OIH_MT_UDP_ADDR, o);
     cJSON_Delete(o);
     return rc;
+}
+
+int oih_msg_write_udp_addr(oih_stream_t *s, const char *ip, int port)
+{
+    return oih_msg_write_udp_addr_zone(s, ip, port, "");
 }

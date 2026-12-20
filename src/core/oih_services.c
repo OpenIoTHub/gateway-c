@@ -810,6 +810,7 @@ static bool svc_tuntap(oih_gateway_t *gw, oih_stream_t *io, const char *type, oi
 typedef struct {
     oih_gateway_t *gw;
     oih_addr_t addr;
+    char auth_token[40];
 } ipv6_task_t;
 
 /* 和到服务器的那条 IPv4 会话一样：每个网关同一时间只留一条 IPv6 回连。
@@ -885,7 +886,11 @@ static void ipv6_connect_thread(void *p)
         return;
     }
 
-    if (oih_msg_write_json_response(io, 0, "", "") != OIH_OK) {
+    if (t.auth_token[0] != '\0') {
+        if (oih_msg_write_json_response(io, 0, "DirectAuth", t.auth_token) != OIH_OK) {
+            abort = true;
+        }
+    } else if (oih_msg_write_json_response(io, 0, "", "") != OIH_OK) {
         abort = true;
     }
     oih_mutex_lock(gw->mx);
@@ -960,7 +965,7 @@ static bool local_global_ipv6(char *out, size_t cap)
 static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *config)
 {
     cJSON *cfg = cJSON_Parse(config);
-    char ip[64], my_ip[64], result[160];
+    char ip[64], my_ip[64], client_tok[40], gw_tok[40], result[256];
     oih_addr_t addr;
     int port, my_port;
     ipv6_task_t *task;
@@ -971,12 +976,18 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
         return;
     }
     oih_strlcpy(ip, sizeof(ip), oih_json_str(cfg, "Ipv6AddrIp", ""));
+    oih_strlcpy(client_tok, sizeof(client_tok), oih_json_str(cfg, "AuthToken", ""));
     port = oih_json_int(cfg, "Ipv6AddrPort", 0);
     cJSON_Delete(cfg);
 
+    gw_tok[0] = '\0';
+    if (client_tok[0] != '\0' && oih_p2p_gen_token(gw_tok, sizeof(gw_tok))) {
+        oih_gw_ipv6_auth_register(gw, client_tok, gw_tok);
+    }
+
     /* 无认证的直连监听默认不开（PROTOCOL §14）：没开时回给访问端的地址为空、端口为 0；
      * 开启后（oih_gateway_start_ipv6_listener）带上监听端口与本机的公网 IPv6（取不到则为空串，
-     * 与 Go 版一致） */
+     * 与 Go 版一致）；新客户端携带 AuthToken 时同时签发一次性入站校验令牌。 */
     oih_mutex_lock(gw->mx);
     my_port = gw->ipv6_listen_port;
     oih_strlcpy(my_ip, sizeof(my_ip), gw->public_ipv6); /* 应用指定的地址优先 */
@@ -986,7 +997,13 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
     } else if (my_ip[0] == '\0') {
         local_global_ipv6(my_ip, sizeof(my_ip));
     }
-    snprintf(result, sizeof(result), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"%s\",\"Ipv6AddrPort\":%d}", my_ip, my_port);
+    if (gw_tok[0] != '\0') {
+        snprintf(result, sizeof(result),
+                 "{\"RunId\":\"\",\"Ipv6AddrIp\":\"%s\",\"Ipv6AddrPort\":%d,\"AuthToken\":\"%s\"}", my_ip, my_port,
+                 gw_tok);
+    } else {
+        snprintf(result, sizeof(result), "{\"RunId\":\"\",\"Ipv6AddrIp\":\"%s\",\"Ipv6AddrPort\":%d}", my_ip, my_port);
+    }
     svc_reply(gw, io, "GetIPv6Addr", 0, "Success", result);
 
     if (port <= 0 || port > 65535 || oih_addr_parse(ip, (uint16_t)port, &addr) != OIH_OK ||
@@ -1024,6 +1041,7 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
     }
     task->gw = gw;
     task->addr = addr;
+    oih_strlcpy(task->auth_token, sizeof(task->auth_token), client_tok);
     if (oih_gw_spawn(gw, ipv6_connect_thread, task, 0) != OIH_OK) {
         free(task);
         ipv6_back_end(gw);
@@ -1040,9 +1058,10 @@ static uint32_t service_capability(const char *type)
         uint32_t cap;
     } map[] = { { "mDNSFind", OIH_CAP_MDNS },         { "scanPort", OIH_CAP_PORTSCAN },
                 { "GetSystemStatus", OIH_CAP_SYSSTATUS }, { "GetIPv6Addr", OIH_CAP_IPV6 },
-                { "ListenMulticastUDP", OIH_CAP_MULTICAST }, { "tap", OIH_CAP_TAP },
-                { "tun", OIH_CAP_TUN }, { "datagram", OIH_CAP_DATAGRAM },
-                { "serialList", OIH_CAP_SERIAL }, { "ble", OIH_CAP_BLE },
+                { "ListenMulticastUDP", OIH_CAP_MULTICAST }, { "DirectP2P", OIH_CAP_P2P },
+                { "tap", OIH_CAP_TAP },               { "tun", OIH_CAP_TUN },
+                { "datagram", OIH_CAP_DATAGRAM },     { "serialList", OIH_CAP_SERIAL },
+                { "ble", OIH_CAP_BLE },
 #if !defined(OIH_DISABLE_MATTER)
                 { "matter", OIH_CAP_MATTER },
 #endif
@@ -1057,7 +1076,8 @@ static uint32_t service_capability(const char *type)
     return 0;
 }
 
-void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv)
+void oih_service_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_msg_t *m, int depth,
+                        oih_mem_resv_t *resv)
 {
     char type[64];
     char *config;
@@ -1102,6 +1122,11 @@ void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_m
     } else if (strcmp(type, "GetIPv6Addr") == 0) {
         oih_gw_mem_hold(gw, resv, 0);
         svc_get_ipv6_addr(gw, io, config);
+    } else if (strcmp(type, "DirectP2P") == 0) {
+        if (oih_p2p_direct_handle(gw, srv, io, config, depth, resv)) {
+            free(config);
+            return; /* io 已在内部释放 */
+        }
     } else if (strcmp(type, "ListenMulticastUDP") == 0) {
         if (svc_listen_multicast(gw, io, config, &why, resv)) {
             free(config);

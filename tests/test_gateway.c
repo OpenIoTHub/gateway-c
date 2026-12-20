@@ -1043,6 +1043,419 @@ static void test_p2p(oih_yamux_t *relay, bool gateway_listens)
     oih_yamux_destroy(p2p);
 }
 
+/* 客户端侧 DirectAuth 双向校验（PROTOCOL §8.4） */
+static bool client_direct_auth(oih_stream_t *io, const char *client_tok, const char *expect_gw_tok)
+{
+    oih_msg_t m;
+    bool ok;
+    if (oih_msg_write_json_response(io, 0, "DirectAuth", client_tok) != OIH_OK) {
+        return false;
+    }
+    if (oih_msg_read(io, &m, 5000) != OIH_OK) {
+        return false;
+    }
+    ok = oih_msg_is(&m, OIH_MT_JSON_RESPONSE) && strcmp(oih_msg_str(&m, "Msg", ""), "DirectAuthOk") == 0 &&
+         strcmp(oih_msg_str(&m, "Result", ""), expect_gw_tok) == 0;
+    oih_msg_free(&m);
+    return ok;
+}
+
+/* 后台线程：在 g_listener 上响应一次 TCP GetMyUDPPublicAddr 外网反射（用于 tcp_punch 单测） */
+static void tcp_reflect_once_thread(void *arg)
+{
+    oih_addr_t remote;
+    oih_sock_t *c;
+    oih_stream_t *io;
+    oih_msg_t m;
+    char ip[64];
+    (void)arg;
+
+    memset(&remote, 0, sizeof(remote));
+    c = oih_sock_tcp_accept(g_listener, 5000, &remote);
+    if (!c) {
+        return;
+    }
+    io = oih_stream_from_sock(c, 0);
+    if (!io) {
+        oih_sock_close(c);
+        return;
+    }
+    if (oih_msg_read(io, &m, 3000) == OIH_OK) {
+        if (oih_msg_is(&m, OIH_MT_GET_MY_UDP_ADDR)) {
+            oih_addr_ip_str(&remote, ip, sizeof(ip));
+            oih_msg_write_udp_addr(io, ip, (int)remote.port);
+        }
+        oih_msg_free(&m);
+    }
+    oih_stream_destroy(io);
+}
+
+/* 新版 DirectP2P（lan_tcp / ipv6_udp / udp_punch / tcp_punch）与安全校验、旧版兼容及 require_p2p_auth 策略 */
+static void test_direct_p2p(oih_gateway_t *gw, oih_yamux_t *relay)
+{
+    static const char *const k_tok = "0123456789abcdef0123456789abcdef";
+    static const char *const k_bad = "fedcba9876543210fedcba9876543210";
+
+    /* 1. lan_tcp：成功路径 + 错误令牌拒绝路径 */
+    {
+        oih_msg_t resp;
+        cJSON *j, *eps;
+        char cfg_buf[192], gw_tok[40], host[64];
+        int port = 0, i;
+        oih_addr_t target;
+        oih_sock_t *s = NULL;
+        oih_stream_t *conn;
+        oih_yamux_config_t ycfg;
+        oih_yamux_t *p2p;
+
+        snprintf(cfg_buf, sizeof(cfg_buf), "{\"Mode\":\"lan_tcp\",\"AuthToken\":\"%s\",\"Endpoints\":[]}", k_tok);
+        CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("DirectP2P", cfg_buf), OIH_MT_JSON_RESPONSE, &resp));
+        CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+        j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+        REQUIRE(cJSON_IsObject(j));
+        snprintf(gw_tok, sizeof(gw_tok), "%s", oih_json_str(j, "GwToken", ""));
+        CHECK(strlen(gw_tok) == 32);
+        eps = cJSON_GetObjectItemCaseSensitive(j, "Endpoints");
+        REQUIRE(cJSON_IsArray(eps) && cJSON_GetArraySize(eps) >= 1);
+        for (i = 0; i < cJSON_GetArraySize(eps); i++) {
+            const char *ep = cJSON_GetArrayItem(eps, i)->valuestring;
+            if (ep && oih_split_host_port(ep, host, sizeof(host), &port) == OIH_OK &&
+                oih_addr_parse(host, (uint16_t)port, &target) == OIH_OK) {
+                s = oih_sock_tcp_connect(&target, 3000, NULL, 0);
+                if (s) {
+                    break;
+                }
+            }
+        }
+        cJSON_Delete(j);
+        oih_msg_free(&resp);
+        REQUIRE(s != NULL);
+        conn = oih_stream_from_sock(s, 0);
+        REQUIRE(conn != NULL);
+        CHECK(client_direct_auth(conn, k_tok, gw_tok));
+        oih_yamux_config_init(&ycfg);
+        ycfg.client = true;
+        ycfg.keepalive_ms = 0;
+        p2p = oih_yamux_create(conn, &ycfg);
+        REQUIRE(p2p != NULL);
+        CHECK(ping(p2p));
+        CHECK(tcp_echo_via(p2p, 65536, 41));
+        oih_yamux_destroy(p2p);
+
+        /* 错误 AuthToken 必须被拒绝并立刻断开 */
+        CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("DirectP2P", cfg_buf), OIH_MT_JSON_RESPONSE, &resp));
+        CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+        j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+        REQUIRE(cJSON_IsObject(j));
+        snprintf(gw_tok, sizeof(gw_tok), "%s", oih_json_str(j, "GwToken", ""));
+        eps = cJSON_GetObjectItemCaseSensitive(j, "Endpoints");
+        s = NULL;
+        for (i = 0; i < cJSON_GetArraySize(eps); i++) {
+            const char *ep = cJSON_GetArrayItem(eps, i)->valuestring;
+            if (ep && oih_split_host_port(ep, host, sizeof(host), &port) == OIH_OK &&
+                oih_addr_parse(host, (uint16_t)port, &target) == OIH_OK) {
+                s = oih_sock_tcp_connect(&target, 3000, NULL, 0);
+                if (s) {
+                    break;
+                }
+            }
+        }
+        cJSON_Delete(j);
+        oih_msg_free(&resp);
+        REQUIRE(s != NULL);
+        conn = oih_stream_from_sock(s, 0);
+        CHECK(!client_direct_auth(conn, k_bad, gw_tok));
+        oih_stream_destroy(conn);
+    }
+
+    /* 2. udp_punch：双向 OIH1 鉴权打洞（含故意多发迟到 OIH1 包验证 KCP 不误判）+ DirectAuth */
+    {
+        oih_addr_t lo, local, gw_addr, from;
+        oih_sock_t *uc;
+        oih_msg_t resp;
+        cJSON *j, *eps;
+        char cfg_buf[256], gw_tok[40], host[64], my_pkt[40], expect_pkt[40], rx[64];
+        int port = 0, n, i;
+        bool got_punch = false;
+        oih_kcp_config_t kcfg;
+        oih_stream_t *kcp;
+        oih_yamux_config_t ycfg;
+        oih_yamux_t *p2p;
+
+        REQUIRE(oih_addr_parse("127.0.0.1", 0, &lo) == OIH_OK);
+        uc = oih_sock_udp_open(OIH_AF_INET, &lo, 0);
+        REQUIRE(uc != NULL);
+        REQUIRE(oih_sock_local_addr(uc, &local) == OIH_OK);
+        snprintf(cfg_buf, sizeof(cfg_buf),
+                 "{\"Mode\":\"udp_punch\",\"AuthToken\":\"%s\",\"Endpoints\":[\"127.0.0.1:%u\"],\"NatType\":\"cone\"}",
+                 k_tok, (unsigned)local.port);
+        CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("DirectP2P", cfg_buf), OIH_MT_JSON_RESPONSE, &resp));
+        CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+        j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+        REQUIRE(cJSON_IsObject(j));
+        snprintf(gw_tok, sizeof(gw_tok), "%s", oih_json_str(j, "GwToken", ""));
+        CHECK(strlen(gw_tok) == 32);
+        eps = cJSON_GetObjectItemCaseSensitive(j, "Endpoints");
+        REQUIRE(cJSON_IsArray(eps) && cJSON_GetArraySize(eps) >= 1);
+        REQUIRE(oih_split_host_port(cJSON_GetArrayItem(eps, 0)->valuestring, host, sizeof(host), &port) == OIH_OK);
+        REQUIRE(oih_addr_parse(host, (uint16_t)port, &gw_addr) == OIH_OK);
+        cJSON_Delete(j);
+        oih_msg_free(&resp);
+
+        snprintf(my_pkt, sizeof(my_pkt), "OIH1:%s", k_tok);
+        snprintf(expect_pkt, sizeof(expect_pkt), "OIH1:%s", gw_tok);
+        for (i = 0; i < 30 && !got_punch; i++) {
+            oih_sock_sendto(uc, my_pkt, strlen(my_pkt), &gw_addr);
+            n = oih_sock_recvfrom(uc, rx, sizeof(rx), &from, 100);
+            if (n == (int)strlen(expect_pkt) && memcmp(rx, expect_pkt, (size_t)n) == 0) {
+                got_punch = true;
+                gw_addr = from;
+            }
+        }
+        REQUIRE(got_punch);
+        /* 故意再发 2 个迟到的 OIH1 打洞包，确认网关 oih_kcp_accept 会安全跳过而不把 OIH1 当 KCP 首包 */
+        oih_sock_sendto(uc, my_pkt, strlen(my_pkt), &gw_addr);
+        oih_sock_sendto(uc, my_pkt, strlen(my_pkt), &gw_addr);
+        oih_pal_sleep_ms(60);
+
+        oih_kcp_config_init(&kcfg);
+        kcp = oih_kcp_dial(uc, &gw_addr, &kcfg);
+        REQUIRE(kcp != NULL);
+        CHECK(client_direct_auth(kcp, k_tok, gw_tok));
+        oih_yamux_config_init(&ycfg);
+        ycfg.client = true;
+        ycfg.keepalive_ms = 0;
+        p2p = oih_yamux_create(kcp, &ycfg);
+        REQUIRE(p2p != NULL);
+        CHECK(ping(p2p));
+        CHECK(tcp_echo_via(p2p, 65536, 42));
+        oih_yamux_destroy(p2p);
+    }
+
+    /* 3. ipv6_udp：IPv6 回环双向 OIH1 鉴权打洞 + KCP + DirectAuth */
+    {
+        oih_addr_t lo6, local, gw_addr, from;
+        oih_sock_t *uc6;
+
+        REQUIRE(oih_addr_parse("::1", 0, &lo6) == OIH_OK);
+        uc6 = oih_sock_udp_open(OIH_AF_INET6, &lo6, OIH_UDP_V6ONLY);
+        if (uc6) {
+            oih_msg_t resp;
+            cJSON *j, *eps;
+            char cfg_buf[256], gw_tok[40], host[64], my_pkt[40], expect_pkt[40], rx[64];
+            int port = 0, n, i;
+            bool got_punch = false;
+            oih_kcp_config_t kcfg;
+            oih_stream_t *kcp;
+            oih_yamux_config_t ycfg;
+            oih_yamux_t *p2p;
+
+            REQUIRE(oih_sock_local_addr(uc6, &local) == OIH_OK);
+            snprintf(cfg_buf, sizeof(cfg_buf),
+                     "{\"Mode\":\"ipv6_udp\",\"AuthToken\":\"%s\",\"Endpoints\":[\"[::1]:%u\"]}",
+                     k_tok, (unsigned)local.port);
+            CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("DirectP2P", cfg_buf), OIH_MT_JSON_RESPONSE, &resp));
+            CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+            j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+            REQUIRE(cJSON_IsObject(j));
+            snprintf(gw_tok, sizeof(gw_tok), "%s", oih_json_str(j, "GwToken", ""));
+            CHECK(strlen(gw_tok) == 32);
+            eps = cJSON_GetObjectItemCaseSensitive(j, "Endpoints");
+            REQUIRE(cJSON_IsArray(eps) && cJSON_GetArraySize(eps) >= 1);
+            REQUIRE(oih_split_host_port(cJSON_GetArrayItem(eps, 0)->valuestring, host, sizeof(host), &port) == OIH_OK);
+            REQUIRE(oih_addr_parse(host, (uint16_t)port, &gw_addr) == OIH_OK);
+            cJSON_Delete(j);
+            oih_msg_free(&resp);
+
+            snprintf(my_pkt, sizeof(my_pkt), "OIH1:%s", k_tok);
+            snprintf(expect_pkt, sizeof(expect_pkt), "OIH1:%s", gw_tok);
+            for (i = 0; i < 30 && !got_punch; i++) {
+                oih_sock_sendto(uc6, my_pkt, strlen(my_pkt), &gw_addr);
+                n = oih_sock_recvfrom(uc6, rx, sizeof(rx), &from, 100);
+                if (n == (int)strlen(expect_pkt) && memcmp(rx, expect_pkt, (size_t)n) == 0) {
+                    got_punch = true;
+                    gw_addr = from;
+                }
+            }
+            REQUIRE(got_punch);
+            oih_kcp_config_init(&kcfg);
+            kcp = oih_kcp_dial(uc6, &gw_addr, &kcfg);
+            REQUIRE(kcp != NULL);
+            CHECK(client_direct_auth(kcp, k_tok, gw_tok));
+            oih_yamux_config_init(&ycfg);
+            ycfg.client = true;
+            ycfg.keepalive_ms = 0;
+            p2p = oih_yamux_create(kcp, &ycfg);
+            REQUIRE(p2p != NULL);
+            CHECK(ping(p2p));
+            CHECK(tcp_echo_via(p2p, 32768, 43));
+            oih_yamux_destroy(p2p);
+        }
+    }
+
+    /* 4. tcp_punch：服务器 TCP 反射 + 网关打洞连入 + DirectAuth */
+    {
+        uint16_t cport = 0;
+        oih_sock_t *cl = test_listen(&cport), *accepted;
+        oih_thread_t *rt;
+        oih_msg_t resp;
+        cJSON *j;
+        char cfg_buf[256], gw_tok[40];
+        oih_stream_t *conn;
+        oih_yamux_config_t ycfg;
+        oih_yamux_t *p2p;
+
+        rt = oih_thread_create(tcp_reflect_once_thread, NULL, 0);
+        REQUIRE(rt != NULL);
+        snprintf(cfg_buf, sizeof(cfg_buf),
+                 "{\"Mode\":\"tcp_punch\",\"AuthToken\":\"%s\",\"Endpoints\":[\"127.0.0.1:%u\"]}",
+                 k_tok, (unsigned)cport);
+        CHECK(call(relay, OIH_MT_NEW_SERVICE, service_body("DirectP2P", cfg_buf), OIH_MT_JSON_RESPONSE, &resp));
+        CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+        j = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+        REQUIRE(cJSON_IsObject(j));
+        snprintf(gw_tok, sizeof(gw_tok), "%s", oih_json_str(j, "GwToken", ""));
+        CHECK(strlen(gw_tok) == 32);
+        cJSON_Delete(j);
+        oih_msg_free(&resp);
+        oih_thread_join(rt);
+
+        accepted = oih_sock_tcp_accept(cl, 5000, NULL);
+        oih_sock_shutdown(cl);
+        oih_sock_close(cl);
+        REQUIRE(accepted != NULL);
+        conn = oih_stream_from_sock(accepted, 0);
+        REQUIRE(conn != NULL);
+        CHECK(client_direct_auth(conn, k_tok, gw_tok));
+        oih_yamux_config_init(&ycfg);
+        ycfg.client = true;
+        ycfg.keepalive_ms = 0;
+        p2p = oih_yamux_create(conn, &ycfg);
+        REQUIRE(p2p != NULL);
+        CHECK(ping(p2p));
+        CHECK(tcp_echo_via(p2p, 32768, 44));
+        oih_yamux_destroy(p2p);
+    }
+
+    /* 5. 旧版 ReqNewP2PCtrlAsServer 携带 AuthToken 升级安全校验（Zone="oih-auth:<gwTok>"） */
+    {
+        oih_addr_t lo, local, gw_addr;
+        oih_sock_t *uc;
+        oih_stream_t *io, *kcp;
+        oih_msg_t m;
+        oih_kcp_config_t kcfg;
+        oih_yamux_config_t ycfg;
+        oih_yamux_t *p2p;
+        cJSON *o;
+        const char *zone;
+        char gw_tok[40];
+        uint8_t b;
+
+        REQUIRE(oih_addr_parse("127.0.0.1", 0, &lo) == OIH_OK);
+        uc = oih_sock_udp_open(OIH_AF_INET, &lo, 0);
+        REQUIRE(uc != NULL);
+        REQUIRE(oih_sock_local_addr(uc, &local) == OIH_OK);
+        o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "IntranetIp", "127.0.0.1");
+        cJSON_AddNumberToObject(o, "IntranetPort", local.port);
+        cJSON_AddStringToObject(o, "ExternalIp", "127.0.0.1");
+        cJSON_AddNumberToObject(o, "ExternalPort", local.port);
+        cJSON_AddStringToObject(o, "AuthToken", k_tok);
+        io = request(relay, OIH_MT_REQ_P2P_AS_SERVER, o);
+        REQUIRE(oih_msg_read(io, &m, 10000) == OIH_OK);
+        REQUIRE(oih_msg_is(&m, OIH_MT_UDP_ADDR));
+        REQUIRE(oih_addr_parse(oih_msg_str(&m, "IP", ""), (uint16_t)oih_msg_int(&m, "Port", 0), &gw_addr) == OIH_OK);
+        zone = oih_msg_str(&m, "Zone", "");
+        REQUIRE(strncmp(zone, "oih-auth:", 9) == 0);
+        snprintf(gw_tok, sizeof(gw_tok), "%s", zone + 9);
+        CHECK(strlen(gw_tok) == 32);
+        oih_msg_free(&m);
+        CHECK(io->read(io, &b, 1, 5000) == 0);
+        oih_stream_destroy(io);
+
+        oih_kcp_config_init(&kcfg);
+        kcp = oih_kcp_dial(uc, &gw_addr, &kcfg);
+        REQUIRE(kcp != NULL);
+        oih_pal_sleep_ms(300);
+        CHECK(client_direct_auth(kcp, k_tok, gw_tok));
+        oih_yamux_config_init(&ycfg);
+        ycfg.client = true;
+        ycfg.keepalive_ms = 0;
+        p2p = oih_yamux_create(kcp, &ycfg);
+        REQUIRE(p2p != NULL);
+        CHECK(ping(p2p));
+        oih_yamux_destroy(p2p);
+    }
+
+    /* 5b. 旧版 ReqNewP2PCtrlAsClient 携带 AuthToken（网关拨号先发 DirectAuthOk 唤醒 KCP Accept） */
+    {
+        oih_addr_t lo, local, gw_addr;
+        oih_sock_t *uc;
+        oih_stream_t *io, *kcp;
+        oih_msg_t m;
+        oih_kcp_config_t kcfg;
+        oih_yamux_config_t ycfg;
+        oih_yamux_t *p2p;
+        cJSON *o;
+        const char *zone;
+        char gw_tok[40];
+        int i;
+
+        REQUIRE(oih_addr_parse("127.0.0.1", 0, &lo) == OIH_OK);
+        uc = oih_sock_udp_open(OIH_AF_INET, &lo, 0);
+        REQUIRE(uc != NULL);
+        REQUIRE(oih_sock_local_addr(uc, &local) == OIH_OK);
+        o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "IntranetIp", "127.0.0.1");
+        cJSON_AddNumberToObject(o, "IntranetPort", local.port);
+        cJSON_AddStringToObject(o, "ExternalIp", "127.0.0.1");
+        cJSON_AddNumberToObject(o, "ExternalPort", local.port);
+        cJSON_AddStringToObject(o, "AuthToken", k_tok);
+        io = request(relay, OIH_MT_REQ_P2P_AS_CLIENT, o);
+        REQUIRE(oih_msg_read(io, &m, 10000) == OIH_OK);
+        REQUIRE(oih_msg_is(&m, OIH_MT_UDP_ADDR));
+        REQUIRE(oih_addr_parse(oih_msg_str(&m, "IP", ""), (uint16_t)oih_msg_int(&m, "Port", 0), &gw_addr) == OIH_OK);
+        zone = oih_msg_str(&m, "Zone", "");
+        REQUIRE(strncmp(zone, "oih-auth:", 9) == 0);
+        snprintf(gw_tok, sizeof(gw_tok), "%s", zone + 9);
+        CHECK(strlen(gw_tok) == 32);
+        oih_msg_free(&m);
+        for (i = 0; i < 5; i++) {
+            oih_sock_sendto(uc, "packFromPeer", 12, &gw_addr);
+        }
+        CHECK(oih_msg_write(io, OIH_MT_OK, NULL) == OIH_OK);
+        oih_stream_destroy(io);
+
+        oih_kcp_config_init(&kcfg);
+        kcp = oih_kcp_accept(uc, 6000, &kcfg, NULL);
+        REQUIRE(kcp != NULL);
+        CHECK(client_direct_auth(kcp, k_tok, gw_tok));
+        oih_yamux_config_init(&ycfg);
+        ycfg.client = true;
+        ycfg.keepalive_ms = 0;
+        p2p = oih_yamux_create(kcp, &ycfg);
+        REQUIRE(p2p != NULL);
+        CHECK(ping(p2p));
+        oih_yamux_destroy(p2p);
+    }
+
+    /* 6. require_p2p_auth=true 时拒绝未带 AuthToken 的旧版 P2P 请求 */
+    {
+        cJSON *o = cJSON_CreateObject();
+        oih_stream_t *io;
+        uint8_t b;
+        gw->cfg.require_p2p_auth = true;
+        cJSON_AddStringToObject(o, "IntranetIp", "127.0.0.1");
+        cJSON_AddNumberToObject(o, "IntranetPort", 12345);
+        cJSON_AddStringToObject(o, "ExternalIp", "127.0.0.1");
+        cJSON_AddNumberToObject(o, "ExternalPort", 12345);
+        io = request(relay, OIH_MT_REQ_P2P_AS_SERVER, o);
+        CHECK(io->read(io, &b, 1, 3000) == 0);
+        oih_stream_destroy(io);
+        gw->cfg.require_p2p_auth = false;
+    }
+}
+
 /* ListenMulticastUDP：组播报文原样写入流；访问端发来任何数据都会结束这条流 */
 static void test_listen_multicast(oih_yamux_t *mux)
 {
@@ -2674,6 +3087,8 @@ int main(void)
     test_p2p(relay, true);
     fprintf(stderr, "[ RUN ] p2p (gateway dials)\n");
     test_p2p(relay, false);
+    fprintf(stderr, "[ RUN ] direct_p2p (lan_tcp/udp_punch/ipv6_udp/tcp_punch/auth)\n");
+    test_direct_p2p(gw, relay);
     fprintf(stderr, "[ RUN ] ipv6_back_connect\n");
     test_ipv6_back_connect(relay);
     fprintf(stderr, "[ RUN ] ipv6_back_connect_single\n");

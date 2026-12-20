@@ -133,6 +133,10 @@ typedef struct oih_sock oih_sock_t;
 
 /* TCP 连接（带超时）。失败返回 NULL，并把原因写入 err（可为 NULL）。 */
 oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *err, size_t errcap);
+/* 绑定本地地址与端口（设 SO_REUSEADDR / SO_REUSEPORT）后再发起 TCP 连接，供 TCP 打洞使用。
+ * bind_addr 为 NULL 时等同 oih_sock_tcp_connect。 */
+oih_sock_t *oih_sock_tcp_connect_from(const oih_addr_t *bind_addr, const oih_addr_t *addr, int timeout_ms, char *err,
+                                      size_t errcap);
 /* TCP 监听；bind 为 NULL 时监听所有地址（尽量双栈）。 */
 oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind, uint16_t port, int backlog);
 oih_sock_t *oih_sock_tcp_accept(oih_sock_t *listener, int timeout_ms, oih_addr_t *peer);

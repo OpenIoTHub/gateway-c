@@ -66,7 +66,26 @@ static void ipv6_conn_thread(void *p)
         oih_stream_destroy(c.conn);
         return;
     }
-    oih_msg_free(&m); /* 与 Go 版一致：不校验首条消息的内容 */
+    /* 安全校验：若访问端发来 DirectAuth，则必须匹配 GetIPv6Addr 签发的一次性令牌并回 DirectAuthOk；
+     * 旧版无认证消息仅在 !require_p2p_auth 时兼容放行。 */
+    if (oih_msg_is(&m, OIH_MT_JSON_RESPONSE) && strcmp(oih_msg_str(&m, "Msg", ""), "DirectAuth") == 0) {
+        char gw_tok[40];
+        const char *tok = oih_msg_str(&m, "Result", "");
+        bool ok = tok[0] != '\0' && oih_gw_ipv6_auth_consume(gw, tok, gw_tok, sizeof(gw_tok));
+        oih_msg_free(&m);
+        if (!ok || oih_msg_write_json_response(c.conn, 0, "DirectAuthOk", gw_tok) != OIH_OK) {
+            OIH_LOGW(TAG, "IPv6 直连 %s: DirectAuth 校验失败，拒绝连接", c.peer);
+            oih_stream_destroy(c.conn);
+            return;
+        }
+    } else {
+        oih_msg_free(&m);
+        if (gw->cfg.require_p2p_auth) {
+            OIH_LOGW(TAG, "IPv6 直连 %s: 缺少 DirectAuth 令牌，按安全策略拒绝", c.peer);
+            oih_stream_destroy(c.conn);
+            return;
+        }
+    }
 
     c.conn->write_timeout_ms = (int)gw->cfg.mux.conn_write_timeout_ms;
     sess = oih_yamux_create(c.conn, &gw->cfg.mux);

@@ -540,9 +540,10 @@ intptr_t oih_sock_native(oih_sock_t *s)
     return (intptr_t)s->fd;
 }
 
-oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *err, size_t errcap)
+oih_sock_t *oih_sock_tcp_connect_from(const oih_addr_t *bind_addr, const oih_addr_t *addr, int timeout_ms, char *err,
+                                      size_t errcap)
 {
-    struct sockaddr_storage ss;
+    struct sockaddr_storage ss, bss;
     socklen_t slen = to_sockaddr(addr, &ss);
     oih_sock_t *s;
     int fd, rc, one = 1, soerr = 0;
@@ -574,6 +575,20 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
     set_common_opts(fd);
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    if (bind_addr) {
+        socklen_t blen = to_sockaddr(bind_addr, &bss);
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+        if (blen == 0 || bind(fd, (struct sockaddr *)&bss, blen) != 0) {
+            if (err) {
+                snprintf(err, errcap, "bind: %s", strerror(errno));
+            }
+            close(fd);
+            return NULL;
+        }
+    }
     s = sock_wrap(fd, 0, PAL_POLL_SLICE_MS); /* 连接建立前 shutdown 不保证能唤醒 */
     if (!s) {
         if (err) {
@@ -614,6 +629,11 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
     }
     s->slice_ms = PAL_POLL_SLICE_TCP_MS;
     return s;
+}
+
+oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *err, size_t errcap)
+{
+    return oih_sock_tcp_connect_from(NULL, addr, timeout_ms, err, errcap);
 }
 
 oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int backlog)

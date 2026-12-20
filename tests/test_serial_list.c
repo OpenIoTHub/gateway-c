@@ -22,7 +22,7 @@ static void call_service(oih_gateway_t *gw, const char *type, oih_msg_t *resp)
     cJSON_AddStringToObject(o, "Type", type);
     cJSON_AddStringToObject(o, "Config", "");
     msg.json = o;
-    oih_service_handle(gw, server, &msg, NULL); /* 接管 server 与 msg */
+    oih_service_handle(gw, NULL, server, &msg, 0, NULL); /* 接管 server 与 msg */
     REQUIRE(oih_msg_read(client, resp, 5000) == OIH_OK);
     oih_stream_destroy(client);
 }

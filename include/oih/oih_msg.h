@@ -86,6 +86,7 @@ int oih_msg_write_check_status(oih_stream_t *s, int code, const char *message);
 int oih_msg_write_error(oih_stream_t *s, int code, const char *message);
 /* net.UDPAddr{IP, Port, Zone:""} */
 int oih_msg_write_udp_addr(oih_stream_t *s, const char *ip, int port);
+int oih_msg_write_udp_addr_zone(oih_stream_t *s, const char *ip, int port, const char *zone);
 
 #ifdef __cplusplus
 }

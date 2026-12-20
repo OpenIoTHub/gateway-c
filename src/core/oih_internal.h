@@ -50,6 +50,13 @@ typedef struct {
 #ifndef OIH_IPV6_MAX_PENDING
 #define OIH_IPV6_MAX_PENDING 16
 #endif
+#define OIH_IPV6_AUTH_SLOTS 8
+
+typedef struct {
+    char client_token[40];
+    char gw_token[40];
+    uint64_t expires_ms;
+} oih_ipv6_auth_rec_t;
 
 /* 已登记的 yamux 会话类型 */
 typedef enum {
@@ -102,6 +109,8 @@ struct oih_gateway {
     oih_stream_t *ipv6_back_io; /* 回连握手期间的底层流，停止/重连时立刻打断 */
     /* GetIPv6Addr 对外报告的本机地址；空串表示自动探测（oih_gateway_set_public_ipv6） */
     char public_ipv6[48];
+    /* GetIPv6Addr 签发的一次性入站鉴权令牌表（30 秒过期），供 oih_ipv6.c 校验 DirectAuth */
+    oih_ipv6_auth_rec_t ipv6_auth[OIH_IPV6_AUTH_SLOTS];
 
     /* 内存闸门（cfg.mem）。这两项受 mem_mx 保护：yamux 的读线程在持有流的锁时也要读它们，
      * 所以单用一把锁，并且拿着它的时候不再拿别的锁（mx 可以在它外面，不能在它里面） */
@@ -177,7 +186,8 @@ bool oih_gw_has_live_p2p(oih_gateway_t *gw, oih_server_t *srv, bool probe_if_idl
 bool oih_gw_has_work_session(oih_gateway_t *gw);
 
 /* ---- 子服务与探测（oih_services.c） ---- */
-void oih_service_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m, oih_mem_resv_t *resv);
+void oih_service_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_msg_t *m, int depth,
+                        oih_mem_resv_t *resv);
 /* datagram（oih_datagram.c）：成功时接管并释放 io，返回 true；失败时已写应答，io 仍由调用者释放。 */
 bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config, oih_mem_resv_t *resv);
 /* matter（oih_matter.c）：写完应答即返回，不释放 io。未编入时不提供这个符号。 */
@@ -199,5 +209,18 @@ void oih_check_status_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m);
 /* ---- P2P（oih_p2p.c） ---- */
 void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_msg_t *m, bool as_server,
                     int depth, oih_mem_resv_t *resv);
+/* 新一代 DirectP2P（NewService{Type:"DirectP2P"}）：成功时接管并释放 io，返回 true；
+ * 失败或同步应答后返回 false（io 仍由调用者释放）。 */
+bool oih_p2p_direct_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, const char *config, int depth,
+                           oih_mem_resv_t *resv);
+/* 生成 32 位十六进制密码学随机令牌（out 至少 33 字节）与常量时间比较。 */
+bool oih_p2p_gen_token(char *out, size_t cap);
+bool oih_p2p_const_eq(const char *a, const char *b);
+/* 网关侧 DirectAuth / DirectAuthOk 双向安全校验（5 秒超时）。 */
+bool oih_p2p_gateway_direct_auth(oih_stream_t *io, const char *expected_client_token, const char *gw_token,
+                                 int timeout_ms);
+/* IPv6 令牌登记与消费（供 oih_services.c 与 oih_ipv6.c 共用）。 */
+void oih_gw_ipv6_auth_register(oih_gateway_t *gw, const char *client_token, const char *gw_token);
+bool oih_gw_ipv6_auth_consume(oih_gateway_t *gw, const char *client_token, char *gw_token_out, size_t cap);
 
 #endif /* OIH_INTERNAL_H */

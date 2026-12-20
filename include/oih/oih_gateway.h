@@ -129,6 +129,9 @@ typedef struct {
     int scan_workers;    /* scanPort 并发数 */
     int scan_timeout_ms; /* scanPort 单端口超时 */
     bool enable_p2p;
+    /* 是否强制要求旧版 P2P（ReqNewP2PCtrl*）与旧版 IPv6 直连携带安全校验令牌。
+     * 默认 false 以兼容旧版访问端；新协议 DirectP2P 始终强制执行双向安全校验。 */
+    bool require_p2p_auth;
     /* 无外置 PSRAM 的受限设备模式（默认 false，桌面与带 PSRAM 设备不变）：
      * 始终保持登录服务器的主会话，但辅助转发连接只保留一条：
      *   - 已建立正常工作的 P2P 连接时，拒绝多余的 P2P 连接（多个 P2P 中只保留一个），

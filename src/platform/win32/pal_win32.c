@@ -481,9 +481,10 @@ intptr_t oih_sock_native(oih_sock_t *s)
     return (intptr_t)s->fd;
 }
 
-oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *err, size_t errcap)
+oih_sock_t *oih_sock_tcp_connect_from(const oih_addr_t *bind_addr, const oih_addr_t *addr, int timeout_ms, char *err,
+                                      size_t errcap)
 {
-    struct sockaddr_storage ss;
+    struct sockaddr_storage ss, bss;
     int slen = to_sockaddr(addr, &ss);
     oih_sock_t *s;
     SOCKET fd;
@@ -513,6 +514,15 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
     }
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&one, sizeof(one));
+    if (bind_addr) {
+        int blen = to_sockaddr(bind_addr, &bss);
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+        if (blen == 0 || bind(fd, (struct sockaddr *)&bss, blen) != 0) {
+            set_err(err, errcap, "bind", WSAGetLastError());
+            closesocket(fd);
+            return NULL;
+        }
+    }
     s = sock_wrap(fd, 0);
     if (!s) {
         if (err) {
@@ -546,6 +556,11 @@ oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *e
         }
     }
     return s;
+}
+
+oih_sock_t *oih_sock_tcp_connect(const oih_addr_t *addr, int timeout_ms, char *err, size_t errcap)
+{
+    return oih_sock_tcp_connect_from(NULL, addr, timeout_ms, err, errcap);
 }
 
 oih_sock_t *oih_sock_tcp_listen(const oih_addr_t *bind_addr, uint16_t port, int backlog)
