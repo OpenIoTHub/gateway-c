@@ -23,11 +23,19 @@
 
 static const char *TAG = "p2p";
 
+#if defined(__GNUC__) || defined(__clang__)
+#define P2P_NOINLINE __attribute__((noinline))
+#else
+#define P2P_NOINLINE
+#endif
+
 #define UDP_API_TIMEOUT_MS      3000
 #define UDP_API_PROBE2_MS       350
 #define UDP_API_RESEND_MS       1000
-#define P2P_ACCEPT_TIMEOUT_MS   6000 /* Go 版：等 1s 再监听，Accept 超时 5s */
-#define P2P_DIRECT_ACCEPT_MS    5000
+#define P2P_ACCEPT_TIMEOUT_MS      6000 /* Go 版：等 1s 再监听，Accept 超时 5s */
+#define P2P_DIRECT_ACCEPT_MS       5000
+#define P2P_DIRECT_LAN_ACCEPT_MS   2500 /* 客户端 lan_tcp 拨号超时 1.5s，留足 RTT 后尽早释放监听与处理线程 */
+#define P2P_DIRECT_UPNP_ACCEPT_MS  3500 /* 客户端 upnp_tcp 拨号超时 3s */
 #define P2P_HANDSHAKE_MS        5000
 #define P2P_CTRL_TIMEOUT_MS     10000
 #define P2P_PUNCH_TOTAL_MS      3500
@@ -253,8 +261,10 @@ static void fmt_endpoint_str(const char *ip, int port, char *out, size_t cap)
     }
 }
 
-/* 经路由表探测本机出站 IPv4 地址（纯 PAL，不发包，桌面与 ESP32 通用） */
-static bool local_lan_ipv4(const oih_addr_t *hint, char *out, size_t cap, oih_addr_t *addr_out)
+/* 获取本机出站局域网 IPv4 地址：
+ * 先经路由表 UDP connect（桌面端可精准匹配出口网卡），若平台如 ESP-IDF lwIP 在未发包时不填本地 IP，
+ * 再回退枚举 oih_pal_netif_addrs() 取首个非回环、非链路本地的 IPv4 地址。 */
+static P2P_NOINLINE bool local_lan_ipv4(const oih_addr_t *hint, char *out, size_t cap, oih_addr_t *addr_out)
 {
     oih_addr_t probe, local;
     oih_sock_t *s;
@@ -269,25 +279,49 @@ static bool local_lan_ipv4(const oih_addr_t *hint, char *out, size_t cap, oih_ad
         return false;
     }
     s = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
-    if (!s) {
-        return false;
-    }
-    memset(&local, 0, sizeof(local));
-    if (oih_sock_udp_connect(s, &probe) == OIH_OK && oih_sock_local_addr(s, &local) == OIH_OK &&
-        local.family == OIH_AF_INET && local.ip[0] != 0 && !oih_addr_is_ipv4_link_local(&local)) {
-        if (out && cap > 0) {
-            oih_addr_ip_str(&local, out, cap);
+    if (s) {
+        memset(&local, 0, sizeof(local));
+        if (oih_sock_udp_connect(s, &probe) == OIH_OK && oih_sock_local_addr(s, &local) == OIH_OK &&
+            local.family == OIH_AF_INET && local.ip[0] != 0 && !addr_is_loopback(&local) &&
+            !oih_addr_is_ipv4_link_local(&local)) {
+            if (out && cap > 0) {
+                oih_addr_ip_str(&local, out, cap);
+            }
+            if (addr_out) {
+                *addr_out = local;
+            }
+            ok = true;
         }
-        if (addr_out) {
-            *addr_out = local;
-        }
-        ok = true;
+        oih_sock_close(s);
     }
-    oih_sock_close(s);
+    if (!ok) {
+        oih_netif_addr_t *ifs = (oih_netif_addr_t *)calloc(8, sizeof(*ifs));
+        if (ifs) {
+            int i, n = oih_pal_netif_addrs(ifs, 8);
+            for (i = 0; i < n; i++) {
+                if (ifs[i].loopback || ifs[i].addr.family != OIH_AF_INET) {
+                    continue;
+                }
+                if (ifs[i].addr.ip[0] == 0 || addr_is_loopback(&ifs[i].addr) ||
+                    oih_addr_is_ipv4_link_local(&ifs[i].addr)) {
+                    continue;
+                }
+                if (out && cap > 0) {
+                    oih_addr_ip_str(&ifs[i].addr, out, cap);
+                }
+                if (addr_out) {
+                    *addr_out = ifs[i].addr;
+                }
+                ok = true;
+                break;
+            }
+            free(ifs);
+        }
+    }
     return ok;
 }
 
-static bool local_global_ipv6(oih_gateway_t *gw, char *out, size_t cap)
+static P2P_NOINLINE bool local_global_ipv6(oih_gateway_t *gw, char *out, size_t cap)
 {
     oih_addr_t probe, local;
     oih_sock_t *s;
@@ -304,20 +338,35 @@ static bool local_global_ipv6(oih_gateway_t *gw, char *out, size_t cap)
             return true;
         }
     }
-    if (oih_addr_parse("2001:4860:4860::8888", 53, &probe) != OIH_OK) {
-        return false;
+    if (oih_addr_parse("2001:4860:4860::8888", 53, &probe) == OIH_OK) {
+        s = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
+        if (s) {
+            memset(&local, 0, sizeof(local));
+            if (oih_sock_udp_connect(s, &probe) == OIH_OK && oih_sock_local_addr(s, &local) == OIH_OK &&
+                local.family == OIH_AF_INET6 && (local.ip[0] & 0xE0) == 0x20) {
+                oih_addr_ip_str(&local, out, cap);
+                ok = true;
+            }
+            oih_sock_close(s);
+        }
     }
-    s = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
-    if (!s) {
-        return false;
+    if (!ok) {
+        oih_netif_addr_t *ifs = (oih_netif_addr_t *)calloc(8, sizeof(*ifs));
+        if (ifs) {
+            int i, n = oih_pal_netif_addrs(ifs, 8);
+            for (i = 0; i < n; i++) {
+                if (ifs[i].loopback || ifs[i].addr.family != OIH_AF_INET6) {
+                    continue;
+                }
+                if ((ifs[i].addr.ip[0] & 0xE0) == 0x20) { /* 2000::/3 全球单播 */
+                    oih_addr_ip_str(&ifs[i].addr, out, cap);
+                    ok = true;
+                    break;
+                }
+            }
+            free(ifs);
+        }
     }
-    memset(&local, 0, sizeof(local));
-    if (oih_sock_udp_connect(s, &probe) == OIH_OK && oih_sock_local_addr(s, &local) == OIH_OK &&
-        local.family == OIH_AF_INET6 && (local.ip[0] & 0xE0) == 0x20) {
-        oih_addr_ip_str(&local, out, cap);
-        ok = true;
-    }
-    oih_sock_close(s);
     return ok;
 }
 
@@ -438,9 +487,10 @@ static bool p2p_mem_admit_kcp(oih_gateway_t *gw, oih_mem_resv_t *resv)
                       oih_kcp_tight_mem(&gw->cfg.kcp);
     size_t headroom = gw->cfg.mem.stream_need;
     if (gw->cfg.single_work_session) {
-        size_t sess_reclaim = 2u * (ymx_stack + 512u) + gw->cfg.mux.read_buf + 2048u;
+        size_t sess_reclaim = 2u * (ymx_stack + 512u) + gw->cfg.mux.read_buf + 2048u + gw->cfg.mem.flow_need;
         size_t reclaim = 0u;
-        /* 受限模式下 P2P 建立后会立刻回收工作连接与登录主连接，预留计算把将被回收的份额折抵进 headroom */
+        /* 受限模式下 P2P 建立后会立刻回收工作连接与登录主连接（含各自 yamux 线程与 lwIP 缓冲），
+         * 将即将释放的份额折抵进单流余量 headroom，避免明明空闲 80+ KiB 却因旧连接未退而误拒 P2P。 */
         if (oih_gw_has_work_session(gw)) {
             reclaim += sess_reclaim;
         }
@@ -702,27 +752,31 @@ static bool upnp_http_exchange(const char *host, uint16_t port, const char *req,
     return got > 0;
 }
 
-static bool upnp_soap_call(const portmap_t *pm, const char *action, const char *body_xml, char *resp, size_t resp_cap)
+static P2P_NOINLINE bool upnp_soap_call(const portmap_t *pm, const char *action, const char *body_xml, char *resp,
+                                        size_t resp_cap)
 {
-    char *req = (char *)malloc(1536);
-    char body[768];
+    char *req = (char *)malloc(1536u);
+    char *body = (char *)malloc(768u);
     int blen, rlen;
     bool ok;
 
-    if (!req) {
+    if (!req || !body) {
+        free(req);
+        free(body);
         return false;
     }
-    blen = snprintf(body, sizeof(body),
+    blen = snprintf(body, 768u,
                     "<?xml version=\"1.0\"?>"
                     "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
                     "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
                     "<s:Body><u:%s xmlns:u=\"%s\">%s</u:%s></s:Body></s:Envelope>",
                     action, pm->upnp_svc, body_xml, action);
-    if (blen <= 0 || (size_t)blen >= sizeof(body)) {
+    if (blen <= 0 || (size_t)blen >= 768u) {
         free(req);
+        free(body);
         return false;
     }
-    rlen = snprintf(req, 1536,
+    rlen = snprintf(req, 1536u,
                     "POST %s HTTP/1.1\r\n"
                     "Host: %s:%u\r\n"
                     "Content-Type: text/xml; charset=\"utf-8\"\r\n"
@@ -730,6 +784,7 @@ static bool upnp_soap_call(const portmap_t *pm, const char *action, const char *
                     "Content-Length: %d\r\n"
                     "Connection: close\r\n\r\n%s",
                     pm->upnp_ctrl, pm->upnp_host, (unsigned)pm->upnp_port, pm->upnp_svc, action, blen, body);
+    free(body);
     if (rlen <= 0 || rlen >= 1536) {
         free(req);
         return false;
@@ -739,19 +794,24 @@ static bool upnp_soap_call(const portmap_t *pm, const char *action, const char *
     return ok && strstr(resp, " 200 ") != NULL;
 }
 
-static void portmap_delete(const portmap_t *pm)
+static P2P_NOINLINE void portmap_delete(const portmap_t *pm)
 {
     oih_sock_t *s;
     if (!pm || pm->kind == 0) {
         return;
     }
     if (pm->kind == 3) {
-        char body[160], resp[512];
-        snprintf(body, sizeof(body),
-                 "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort>"
-                 "<NewProtocol>TCP</NewProtocol>",
-                 (unsigned)pm->ext_port);
-        upnp_soap_call(pm, "DeletePortMapping", body, resp, sizeof(resp));
+        char *tmp = (char *)malloc(160u + 512u);
+        if (tmp) {
+            char *body = tmp;
+            char *resp = tmp + 160u;
+            snprintf(body, 160u,
+                     "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort>"
+                     "<NewProtocol>TCP</NewProtocol>",
+                     (unsigned)pm->ext_port);
+            upnp_soap_call(pm, "DeletePortMapping", body, resp, 512u);
+            free(tmp);
+        }
         return;
     }
     s = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
@@ -782,7 +842,17 @@ static void portmap_delete(const portmap_t *pm)
     oih_sock_close(s);
 }
 
-static bool portmap_try_upnp_igd(const oih_addr_t *lan_ip, uint16_t local_port, portmap_t *out)
+typedef struct {
+    char buf[8192];
+    char loc[256];
+    char path[160];
+    char lan_str[32];
+    char soap_body[384];
+    char resp[1024];
+    char tmp_ctrl[164];
+} upnp_scratch_t;
+
+static P2P_NOINLINE bool portmap_try_upnp_igd(const oih_addr_t *lan_ip, uint16_t local_port, portmap_t *out)
 {
     static const char msearch[] =
         "M-SEARCH * HTTP/1.1\r\n"
@@ -797,10 +867,10 @@ static bool portmap_try_upnp_igd(const oih_addr_t *lan_ip, uint16_t local_port, 
     };
     oih_addr_t mcast, from;
     oih_sock_t *s;
-    char *buf = NULL;
-    char loc[256], path[160], lan_str[32], soap_body[384], resp[1024];
+    upnp_scratch_t *sc = NULL;
     const char *p, *slash, *colon;
     int n, i;
+    bool ok = false;
 
     if (oih_addr_parse("239.255.255.250", 1900, &mcast) != OIH_OK) {
         return false;
@@ -810,22 +880,20 @@ static bool portmap_try_upnp_igd(const oih_addr_t *lan_ip, uint16_t local_port, 
         return false;
     }
     oih_sock_sendto(s, msearch, sizeof(msearch) - 1, &mcast);
-    buf = (char *)malloc(8192);
-    if (!buf) {
+    sc = (upnp_scratch_t *)malloc(sizeof(*sc));
+    if (!sc) {
         oih_sock_close(s);
         return false;
     }
-    n = oih_sock_recvfrom(s, buf, 2047, &from, 350);
+    n = oih_sock_recvfrom(s, sc->buf, 2047, &from, 350);
     oih_sock_close(s);
     if (n <= 0) {
-        free(buf);
-        return false;
+        goto done;
     }
-    buf[n] = '\0';
-    p = ascii_find_ci(buf, "location:");
+    sc->buf[n] = '\0';
+    p = ascii_find_ci(sc->buf, "location:");
     if (!p) {
-        free(buf);
-        return false;
+        goto done;
     }
     p += 9;
     while (*p == ' ' || *p == '\t') {
@@ -833,30 +901,28 @@ static bool portmap_try_upnp_igd(const oih_addr_t *lan_ip, uint16_t local_port, 
     }
     {
         size_t k = 0;
-        while (p[k] && p[k] != '\r' && p[k] != '\n' && k + 1 < sizeof(loc)) {
-            loc[k] = p[k];
+        while (p[k] && p[k] != '\r' && p[k] != '\n' && k + 1 < sizeof(sc->loc)) {
+            sc->loc[k] = p[k];
             k++;
         }
-        loc[k] = '\0';
+        sc->loc[k] = '\0';
     }
-    if (strncmp(loc, "http://", 7) != 0 && strncmp(loc, "HTTP://", 7) != 0) {
-        free(buf);
-        return false;
+    if (strncmp(sc->loc, "http://", 7) != 0 && strncmp(sc->loc, "HTTP://", 7) != 0) {
+        goto done;
     }
-    p = loc + 7;
+    p = sc->loc + 7;
     slash = strchr(p, '/');
     if (slash) {
-        oih_strlcpy(path, sizeof(path), slash);
+        oih_strlcpy(sc->path, sizeof(sc->path), slash);
     } else {
-        oih_strlcpy(path, sizeof(path), "/");
+        oih_strlcpy(sc->path, sizeof(sc->path), "/");
         slash = p + strlen(p);
     }
     colon = strchr(p, ':');
     if (colon && colon < slash) {
         size_t hlen = (size_t)(colon - p);
         if (hlen == 0 || hlen >= sizeof(out->upnp_host)) {
-            free(buf);
-            return false;
+            goto done;
         }
         memcpy(out->upnp_host, p, hlen);
         out->upnp_host[hlen] = '\0';
@@ -864,54 +930,50 @@ static bool portmap_try_upnp_igd(const oih_addr_t *lan_ip, uint16_t local_port, 
     } else {
         size_t hlen = (size_t)(slash - p);
         if (hlen == 0 || hlen >= sizeof(out->upnp_host)) {
-            free(buf);
-            return false;
+            goto done;
         }
         memcpy(out->upnp_host, p, hlen);
         out->upnp_host[hlen] = '\0';
         out->upnp_port = 80;
     }
     if (out->upnp_port == 0) {
-        free(buf);
-        return false;
+        goto done;
     }
 
-    snprintf(soap_body, sizeof(soap_body),
+    snprintf(sc->soap_body, sizeof(sc->soap_body),
              "GET %s HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\n\r\n",
-             path, out->upnp_host, (unsigned)out->upnp_port);
-    if (!upnp_http_exchange(out->upnp_host, out->upnp_port, soap_body, buf, 8192)) {
-        free(buf);
-        return false;
+             sc->path, out->upnp_host, (unsigned)out->upnp_port);
+    if (!upnp_http_exchange(out->upnp_host, out->upnp_port, sc->soap_body, sc->buf, sizeof(sc->buf))) {
+        goto done;
     }
 
     out->upnp_svc[0] = '\0';
     out->upnp_ctrl[0] = '\0';
     for (i = 0; i < (int)(sizeof(svc_types) / sizeof(svc_types[0])); i++) {
-        const char *st = ascii_find_ci(buf, svc_types[i]);
+        const char *st = ascii_find_ci(sc->buf, svc_types[i]);
         if (st && xml_extract_tag(st, "<controlURL>", "</controlURL>", out->upnp_ctrl, sizeof(out->upnp_ctrl))) {
             oih_strlcpy(out->upnp_svc, sizeof(out->upnp_svc), svc_types[i]);
             break;
         }
     }
-    free(buf);
     if (!out->upnp_svc[0] || !out->upnp_ctrl[0]) {
-        return false;
+        goto done;
     }
     if (strncmp(out->upnp_ctrl, "http://", 7) == 0 || strncmp(out->upnp_ctrl, "HTTP://", 7) == 0) {
         const char *cs = strchr(out->upnp_ctrl + 7, '/');
         oih_strlcpy(out->upnp_ctrl, sizeof(out->upnp_ctrl), cs ? cs : "/");
     } else if (out->upnp_ctrl[0] != '/') {
-        char tmp[164];
-        snprintf(tmp, sizeof(tmp), "/%s", out->upnp_ctrl);
-        oih_strlcpy(out->upnp_ctrl, sizeof(out->upnp_ctrl), tmp);
+        snprintf(sc->tmp_ctrl, sizeof(sc->tmp_ctrl), "/%s", out->upnp_ctrl);
+        oih_strlcpy(out->upnp_ctrl, sizeof(out->upnp_ctrl), sc->tmp_ctrl);
     }
 
-    if (!upnp_soap_call(out, "GetExternalIPAddress", "", resp, sizeof(resp)) ||
-        !xml_extract_tag(resp, "<NewExternalIPAddress>", "</NewExternalIPAddress>", out->ext_ip, sizeof(out->ext_ip))) {
-        return false;
+    if (!upnp_soap_call(out, "GetExternalIPAddress", "", sc->resp, sizeof(sc->resp)) ||
+        !xml_extract_tag(sc->resp, "<NewExternalIPAddress>", "</NewExternalIPAddress>", out->ext_ip,
+                         sizeof(out->ext_ip))) {
+        goto done;
     }
-    oih_addr_ip_str(lan_ip, lan_str, sizeof(lan_str));
-    snprintf(soap_body, sizeof(soap_body),
+    oih_addr_ip_str(lan_ip, sc->lan_str, sizeof(sc->lan_str));
+    snprintf(sc->soap_body, sizeof(sc->soap_body),
              "<NewRemoteHost></NewRemoteHost>"
              "<NewExternalPort>%u</NewExternalPort>"
              "<NewProtocol>TCP</NewProtocol>"
@@ -920,18 +982,21 @@ static bool portmap_try_upnp_igd(const oih_addr_t *lan_ip, uint16_t local_port, 
              "<NewEnabled>1</NewEnabled>"
              "<NewPortMappingDescription>OpenIoTHub</NewPortMappingDescription>"
              "<NewLeaseDuration>%u</NewLeaseDuration>",
-             (unsigned)local_port, (unsigned)local_port, lan_str, (unsigned)P2P_PORTMAP_LEASE_SEC);
-    if (!upnp_soap_call(out, "AddPortMapping", soap_body, resp, sizeof(resp))) {
-        return false;
+             (unsigned)local_port, (unsigned)local_port, sc->lan_str, (unsigned)P2P_PORTMAP_LEASE_SEC);
+    if (!upnp_soap_call(out, "AddPortMapping", sc->soap_body, sc->resp, sizeof(sc->resp))) {
+        goto done;
     }
     out->kind = 3;
     out->local_port = local_port;
     out->ext_port = local_port;
-    return true;
+    ok = true;
+done:
+    free(sc);
+    return ok;
 }
 
 /* 依次尝试 NAT-PMP（RFC 6886）、PCP（RFC 6887）与 UPnP IGD 申请临时 TCP 映射 */
-static bool portmap_try_tcp(const oih_addr_t *lan_ip, uint16_t local_port, portmap_t *out)
+static P2P_NOINLINE bool portmap_try_tcp(const oih_addr_t *lan_ip, uint16_t local_port, portmap_t *out)
 {
     oih_addr_t router, from;
     oih_sock_t *s;
@@ -1131,16 +1196,498 @@ static bool target_exists(const oih_addr_t *list, int n, const oih_addr_t *a)
     return false;
 }
 
-/* ---------------- 新版 DirectP2P 入口（NewService{Type:"DirectP2P"}） ---------------- */
+/* ---------------- 新版 DirectP2P 入口（NewService{Type:"DirectP2P"}） ----------------
+ * 6 种模式拆分为独立 noinline 函数且大对象走堆，避免 GCC 合并栈帧打穿 ESP32 6144B 处理线程栈。 */
+
+typedef struct {
+    char mode[24];
+    char client_tok[40];
+    char gw_tok[40];
+    char peer_nat[20];
+    int peer_step;
+    int port_span;
+    oih_addr_t peer_eps[8];
+    int n_peer_eps;
+} direct_p2p_req_t;
+
+static P2P_NOINLINE bool direct_lan_tcp(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, direct_p2p_req_t *req,
+                                        int depth, oih_mem_resv_t *resv)
+{
+    oih_addr_t any, bound, lan_addr, srv_hint;
+    oih_sock_t *listener = NULL, *accepted = NULL;
+    oih_stream_t *conn = NULL;
+    char lan_ip[32], ep1[48], ep2[48];
+    const char *eps[2];
+    int n_ep = 0;
+    bool has_hint = false;
+
+    memset(&any, 0, sizeof(any));
+    any.family = OIH_AF_INET;
+    oih_pal_socket_purpose("DirectP2P LAN TCP");
+    listener = oih_sock_tcp_listen(&any, 0, 2);
+    if (!listener || oih_sock_local_addr(listener, &bound) != OIH_OK || bound.port == 0) {
+        if (listener) {
+            oih_sock_close(listener);
+        }
+        oih_msg_write_json_response(io, 1, "Failed", "tcp listen failed");
+        return false;
+    }
+    if (srv && oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_INET, &srv_hint, 1) > 0) {
+        has_hint = true;
+    }
+    if (local_lan_ipv4(has_hint ? &srv_hint : NULL, lan_ip, sizeof(lan_ip), &lan_addr)) {
+        fmt_endpoint_str(lan_ip, bound.port, ep1, sizeof(ep1));
+        eps[n_ep++] = ep1;
+    }
+    if (has_hint && addr_is_loopback(&srv_hint)) {
+        fmt_endpoint_str("127.0.0.1", bound.port, ep2, sizeof(ep2));
+        eps[n_ep++] = ep2;
+    }
+    if (n_ep == 0) {
+        oih_sock_close(listener);
+        oih_msg_write_json_response(io, 1, "Failed", "no local ipv4");
+        return false;
+    }
+    if (!reply_direct_ok(io, req->mode, req->gw_tok, eps, n_ep, NULL, 0)) {
+        oih_sock_close(listener);
+        return false;
+    }
+    oih_stream_destroy(io);
+    accepted = oih_sock_tcp_accept(listener, P2P_DIRECT_LAN_ACCEPT_MS, NULL);
+    oih_sock_shutdown(listener);
+    oih_sock_close(listener);
+    if (!accepted) {
+        OIH_LOGI(TAG, "DirectP2P(%s) 等待对端连入超时", req->mode);
+        return true;
+    }
+    conn = oih_stream_from_sock(accepted, 0);
+    if (!conn) {
+        oih_sock_close(accepted);
+        return true;
+    }
+    serve_direct_stream(gw, srv, conn, req->client_tok, req->gw_tok, false, depth, resv, req->mode);
+    return true;
+}
+
+static P2P_NOINLINE bool direct_upnp_tcp(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, direct_p2p_req_t *req,
+                                         int depth, oih_mem_resv_t *resv)
+{
+    oih_addr_t any, bound, lan_addr, srv_hint;
+    oih_sock_t *listener = NULL, *accepted = NULL;
+    oih_stream_t *conn = NULL;
+    portmap_t *pm = NULL;
+    char lan_ip[32], ep[48];
+    const char *eps[1];
+    bool has_hint = false;
+
+    if (srv && oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_INET, &srv_hint, 1) > 0) {
+        has_hint = true;
+    }
+    if (!local_lan_ipv4(has_hint ? &srv_hint : NULL, lan_ip, sizeof(lan_ip), &lan_addr)) {
+        oih_msg_write_json_response(io, 1, "Failed", "no local ipv4");
+        return false;
+    }
+    pm = (portmap_t *)calloc(1, sizeof(*pm));
+    if (!pm) {
+        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        return false;
+    }
+    memset(&any, 0, sizeof(any));
+    any.family = OIH_AF_INET;
+    oih_pal_socket_purpose("DirectP2P UPnP TCP");
+    listener = oih_sock_tcp_listen(&any, 0, 2);
+    if (!listener || oih_sock_local_addr(listener, &bound) != OIH_OK || bound.port == 0) {
+        if (listener) {
+            oih_sock_close(listener);
+        }
+        free(pm);
+        oih_msg_write_json_response(io, 1, "Failed", "tcp listen failed");
+        return false;
+    }
+    if (!portmap_try_tcp(&lan_addr, bound.port, pm)) {
+        oih_sock_close(listener);
+        free(pm);
+        oih_msg_write_json_response(io, 1, "Failed", "port mapping unavailable");
+        return false;
+    }
+    fmt_endpoint_str(pm->ext_ip, pm->ext_port, ep, sizeof(ep));
+    eps[0] = ep;
+    if (!reply_direct_ok(io, req->mode, req->gw_tok, eps, 1, NULL, 0)) {
+        portmap_delete(pm);
+        free(pm);
+        oih_sock_close(listener);
+        return false;
+    }
+    oih_stream_destroy(io);
+    accepted = oih_sock_tcp_accept(listener, P2P_DIRECT_UPNP_ACCEPT_MS, NULL);
+    oih_sock_shutdown(listener);
+    oih_sock_close(listener);
+    portmap_delete(pm);
+    free(pm);
+    if (!accepted) {
+        OIH_LOGI(TAG, "DirectP2P(%s) 等待对端连入超时", req->mode);
+        return true;
+    }
+    conn = oih_stream_from_sock(accepted, 0);
+    if (!conn) {
+        oih_sock_close(accepted);
+        return true;
+    }
+    serve_direct_stream(gw, srv, conn, req->client_tok, req->gw_tok, false, depth, resv, req->mode);
+    return true;
+}
+
+static P2P_NOINLINE bool direct_ipv6_udp(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, direct_p2p_req_t *req,
+                                         int depth, oih_mem_resv_t *resv)
+{
+    oih_sock_t *sock = NULL;
+    oih_stream_t *kcp = NULL;
+    oih_addr_t local, winner;
+    oih_addr_t *targets = NULL;
+    int i, n_targets = 0;
+    char my_v6[64], ep[80];
+    const char *eps[1];
+    bool peer_loopback = false;
+
+    targets = (oih_addr_t *)calloc(8, sizeof(*targets));
+    if (!targets) {
+        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        return false;
+    }
+    for (i = 0; i < req->n_peer_eps; i++) {
+        if (req->peer_eps[i].family == OIH_AF_INET6) {
+            targets[n_targets++] = req->peer_eps[i];
+            if (addr_is_loopback(&req->peer_eps[i])) {
+                peer_loopback = true;
+            }
+        }
+    }
+    if (n_targets == 0) {
+        free(targets);
+        oih_msg_write_json_response(io, 1, "Failed", "no peer ipv6 endpoint");
+        return false;
+    }
+    my_v6[0] = '\0';
+    if (peer_loopback) {
+        oih_strlcpy(my_v6, sizeof(my_v6), "::1");
+    } else if (!local_global_ipv6(gw, my_v6, sizeof(my_v6))) {
+        free(targets);
+        oih_msg_write_json_response(io, 1, "Failed", "no local global ipv6");
+        return false;
+    }
+    if (!p2p_mem_admit_kcp(gw, resv)) {
+        free(targets);
+        oih_msg_write_json_response(io, 1, "Failed", "memory is short");
+        return false;
+    }
+    oih_pal_socket_purpose("DirectP2P IPv6 UDP");
+    sock = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
+    if (!sock || oih_sock_local_addr(sock, &local) != OIH_OK || local.port == 0) {
+        if (sock) {
+            oih_sock_close(sock);
+        }
+        free(targets);
+        oih_msg_write_json_response(io, 1, "Failed", "udp6 open failed");
+        return false;
+    }
+    fmt_endpoint_str(my_v6, local.port, ep, sizeof(ep));
+    eps[0] = ep;
+    if (!reply_direct_ok(io, req->mode, req->gw_tok, eps, 1, "ipv6", 0)) {
+        oih_sock_close(sock);
+        free(targets);
+        return false;
+    }
+    oih_stream_destroy(io);
+    {
+        bool punched = udp_auth_punch(sock, targets, n_targets, req->gw_tok, req->client_tok, P2P_PUNCH_TOTAL_MS, &winner);
+        free(targets);
+        if (!punched) {
+            oih_sock_close(sock);
+            return true;
+        }
+    }
+    kcp = oih_kcp_accept(sock, P2P_DIRECT_ACCEPT_MS, &gw->cfg.kcp, NULL);
+    if (!kcp) {
+        return true; /* sock 所有权已移交 oih_kcp_accept 并由其关闭 */
+    }
+    serve_direct_stream(gw, srv, kcp, req->client_tok, req->gw_tok, true, depth, resv, req->mode);
+    return true;
+}
+
+static P2P_NOINLINE bool direct_udp_punch(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, direct_p2p_req_t *req,
+                                          int depth, oih_mem_resv_t *resv)
+{
+    oih_addr_t api, local, lan_addr, winner;
+    oih_addr_t *targets = NULL;
+    oih_sock_t *sock = NULL;
+    oih_stream_t *kcp = NULL;
+    char ext_ip[64], lan_ip[32], ep1[80], ep2[48];
+    const char *eps[2];
+    const char *my_nat = "unknown";
+    int ext_port = 0, my_step = 0, n_ep = 0, n_targets = 0, i;
+
+    if (!srv || srv->claims.udp_api_port <= 0 ||
+        oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.udp_api_port, OIH_AF_INET, &api, 1) <= 0) {
+        oih_msg_write_json_response(io, 1, "Failed", "udp api unavailable");
+        return false;
+    }
+    if (req->n_peer_eps == 0) {
+        oih_msg_write_json_response(io, 1, "Failed", "no peer endpoints");
+        return false;
+    }
+    if (!p2p_mem_admit_kcp(gw, resv)) {
+        oih_msg_write_json_response(io, 1, "Failed", "memory is short");
+        return false;
+    }
+    oih_pal_socket_purpose("DirectP2P UDP");
+    sock = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
+    if (!sock) {
+        oih_msg_write_json_response(io, 1, "Failed", "udp open failed");
+        return false;
+    }
+    if (udp_nat_probe(sock, &api, ext_ip, sizeof(ext_ip), &ext_port, &my_nat, &my_step) != OIH_OK) {
+        oih_sock_close(sock);
+        oih_msg_write_json_response(io, 1, "Failed", "udp api probe failed");
+        return false;
+    }
+    fmt_endpoint_str(ext_ip, ext_port, ep1, sizeof(ep1));
+    eps[n_ep++] = ep1;
+    if (oih_sock_local_addr(sock, &local) == OIH_OK && local.port > 0 &&
+        local_lan_ipv4(&api, lan_ip, sizeof(lan_ip), &lan_addr)) {
+        fmt_endpoint_str(lan_ip, local.port, ep2, sizeof(ep2));
+        if (strcmp(ep1, ep2) != 0) {
+            eps[n_ep++] = ep2;
+        }
+    }
+    if (!reply_direct_ok(io, req->mode, req->gw_tok, eps, n_ep, my_nat, my_step)) {
+        oih_sock_close(sock);
+        return false;
+    }
+    oih_stream_destroy(io);
+
+    targets = (oih_addr_t *)calloc(P2P_MAX_TARGETS, sizeof(*targets));
+    if (!targets) {
+        oih_sock_close(sock);
+        return true;
+    }
+    for (i = 0; i < req->n_peer_eps && n_targets < P2P_MAX_TARGETS; i++) {
+        oih_addr_t a = req->peer_eps[i];
+        if (a.family != OIH_AF_INET) {
+            continue;
+        }
+        if (addr_is_loopback(&a) && !addr_is_loopback(&api)) {
+            uint16_t p = a.port;
+            a = api;
+            a.port = p;
+        }
+        if (!target_exists(targets, n_targets, &a)) {
+            targets[n_targets++] = a;
+        }
+    }
+    /* 若对端为线性对称 NAT（或未知且本端为 Cone），按步长追加预测端口 */
+    if (n_targets > 0 && req->port_span > 0 &&
+        (strcmp(req->peer_nat, "sym_linear") == 0 ||
+         (strcmp(req->peer_nat, "unknown") == 0 && strcmp(my_nat, "cone") == 0))) {
+        oih_addr_t base = targets[0];
+        int step = req->peer_step != 0 ? req->peer_step : 1;
+        int k;
+        for (k = 1; k <= req->port_span && n_targets < P2P_MAX_TARGETS; k++) {
+            int p = (int)base.port + k * step;
+            if (p >= 1024 && p <= 65535) {
+                oih_addr_t cand = base;
+                cand.port = (uint16_t)p;
+                if (!target_exists(targets, n_targets, &cand)) {
+                    targets[n_targets++] = cand;
+                }
+            }
+        }
+        for (k = 1; k <= 4 && n_targets < P2P_MAX_TARGETS; k++) {
+            int p = (int)base.port - k * step;
+            if (p >= 1024 && p <= 65535) {
+                oih_addr_t cand = base;
+                cand.port = (uint16_t)p;
+                if (!target_exists(targets, n_targets, &cand)) {
+                    targets[n_targets++] = cand;
+                }
+            }
+        }
+    }
+    {
+        bool punched = udp_auth_punch(sock, targets, n_targets, req->gw_tok, req->client_tok, P2P_PUNCH_TOTAL_MS, &winner);
+        free(targets);
+        if (!punched) {
+            oih_sock_close(sock);
+            return true;
+        }
+    }
+    kcp = oih_kcp_accept(sock, P2P_DIRECT_ACCEPT_MS, &gw->cfg.kcp, NULL);
+    if (!kcp) {
+        return true;
+    }
+    serve_direct_stream(gw, srv, kcp, req->client_tok, req->gw_tok, true, depth, resv, req->mode);
+    return true;
+}
+
+static P2P_NOINLINE bool direct_udp_birthday(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io,
+                                             direct_p2p_req_t *req, int depth, oih_mem_resv_t *resv)
+{
+    oih_addr_t api, peer_ip, winner;
+    oih_sock_t *sock = NULL;
+    oih_stream_t *kcp = NULL;
+    char ext_ip[64], ep[80];
+    const char *eps[1];
+    int ext_port = 0, i;
+    bool have_peer = false;
+
+    for (i = 0; i < req->n_peer_eps; i++) {
+        if (req->peer_eps[i].family == OIH_AF_INET) {
+            peer_ip = req->peer_eps[i];
+            have_peer = true;
+            break;
+        }
+    }
+    if (!have_peer || !srv || srv->claims.udp_api_port <= 0 ||
+        oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.udp_api_port, OIH_AF_INET, &api, 1) <= 0) {
+        oih_msg_write_json_response(io, 1, "Failed", "udp birthday unavailable");
+        return false;
+    }
+    if (addr_is_loopback(&peer_ip) && !addr_is_loopback(&api)) {
+        peer_ip = api;
+    }
+    if (!p2p_mem_admit_kcp(gw, resv)) {
+        oih_msg_write_json_response(io, 1, "Failed", "memory is short");
+        return false;
+    }
+    oih_pal_socket_purpose("DirectP2P Birthday");
+    sock = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
+    if (!sock || udp_api_probe(sock, &api, ext_ip, sizeof(ext_ip), &ext_port) != OIH_OK) {
+        if (sock) {
+            oih_sock_close(sock);
+        }
+        oih_msg_write_json_response(io, 1, "Failed", "udp api probe failed");
+        return false;
+    }
+    fmt_endpoint_str(ext_ip, ext_port, ep, sizeof(ep));
+    eps[0] = ep;
+    if (!reply_direct_ok(io, req->mode, req->gw_tok, eps, 1, NULL, 0)) {
+        oih_sock_close(sock);
+        return false;
+    }
+    oih_stream_destroy(io);
+    if (!udp_birthday_spray(sock, &peer_ip, req->gw_tok, req->client_tok, &winner)) {
+        oih_sock_close(sock);
+        return true;
+    }
+    kcp = oih_kcp_accept(sock, P2P_DIRECT_ACCEPT_MS, &gw->cfg.kcp, NULL);
+    if (!kcp) {
+        return true;
+    }
+    serve_direct_stream(gw, srv, kcp, req->client_tok, req->gw_tok, true, depth, resv, req->mode);
+    return true;
+}
+
+static P2P_NOINLINE bool direct_tcp_punch(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, direct_p2p_req_t *req,
+                                          int depth, oih_mem_resv_t *resv)
+{
+    oih_addr_t srv_addr, bind_any, local_bound, lan_addr;
+    oih_sock_t *probe_sock = NULL, *conn_sock = NULL;
+    oih_stream_t *probe_io = NULL, *conn = NULL;
+    oih_msg_t resp;
+    char ext_ip[64], lan_ip[32], ep1[80], ep2[48];
+    const char *eps[2];
+    int ext_port = 0, n_ep = 0, i;
+    uint64_t deadline;
+
+    if (!srv || req->n_peer_eps == 0 ||
+        oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_INET, &srv_addr, 1) <= 0) {
+        oih_msg_write_json_response(io, 1, "Failed", "tcp reflection unavailable");
+        return false;
+    }
+    memset(&bind_any, 0, sizeof(bind_any));
+    bind_any.family = OIH_AF_INET;
+    oih_pal_socket_purpose("DirectP2P TCP probe");
+    probe_sock = oih_sock_tcp_connect_from(&bind_any, &srv_addr, 3000, NULL, 0);
+    if (!probe_sock) {
+        oih_msg_write_json_response(io, 1, "Failed", "tcp reflection dial failed");
+        return false;
+    }
+    memset(&local_bound, 0, sizeof(local_bound));
+    if (oih_sock_local_addr(probe_sock, &local_bound) != OIH_OK || local_bound.port == 0) {
+        oih_sock_close(probe_sock);
+        oih_msg_write_json_response(io, 1, "Failed", "local addr failed");
+        return false;
+    }
+    probe_io = oih_stream_from_sock(probe_sock, 0);
+    if (!probe_io) {
+        oih_sock_close(probe_sock);
+        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        return false;
+    }
+    if (oih_msg_write(probe_io, OIH_MT_GET_MY_UDP_ADDR, NULL) != OIH_OK ||
+        oih_msg_read(probe_io, &resp, 3000) != OIH_OK || !oih_msg_is(&resp, OIH_MT_UDP_ADDR)) {
+        oih_stream_destroy(probe_io);
+        oih_msg_write_json_response(io, 1, "Failed", "server does not support tcp reflection");
+        return false;
+    }
+    oih_strlcpy(ext_ip, sizeof(ext_ip), oih_msg_str(&resp, "IP", ""));
+    ext_port = oih_msg_int(&resp, "Port", 0);
+    oih_msg_free(&resp);
+    oih_stream_destroy(probe_io);
+    if (!ext_ip[0] || ext_port <= 0) {
+        oih_msg_write_json_response(io, 1, "Failed", "invalid tcp reflected addr");
+        return false;
+    }
+    fmt_endpoint_str(ext_ip, ext_port, ep1, sizeof(ep1));
+    eps[n_ep++] = ep1;
+    if (local_lan_ipv4(&srv_addr, lan_ip, sizeof(lan_ip), &lan_addr)) {
+        fmt_endpoint_str(lan_ip, local_bound.port, ep2, sizeof(ep2));
+        if (strcmp(ep1, ep2) != 0) {
+            eps[n_ep++] = ep2;
+        }
+    }
+    if (!reply_direct_ok(io, req->mode, req->gw_tok, eps, n_ep, NULL, 0)) {
+        return false;
+    }
+    oih_stream_destroy(io);
+
+    /* 复用刚释放的本地端口（SO_REUSEADDR/SO_REUSEPORT）与对端同步 TCP 拨号 */
+    bind_any.port = local_bound.port;
+    deadline = oih_pal_now_ms() + P2P_PUNCH_TOTAL_MS;
+    while (!conn_sock && oih_pal_now_ms() < deadline) {
+        for (i = 0; i < req->n_peer_eps && !conn_sock && oih_pal_now_ms() < deadline; i++) {
+            oih_addr_t target = req->peer_eps[i];
+            if (target.family != OIH_AF_INET) {
+                continue;
+            }
+            oih_pal_socket_purpose("DirectP2P TCP punch");
+            conn_sock = oih_sock_tcp_connect_from(&bind_any, &target, 600, NULL, 0);
+            if (!conn_sock) {
+                /* 若系统不允许立即复用端口（TIME_WAIT），退回随机端口重试对端监听口 */
+                conn_sock = oih_sock_tcp_connect(&target, 300, NULL, 0);
+            }
+        }
+        if (!conn_sock) {
+            oih_pal_sleep_ms(100);
+        }
+    }
+    if (!conn_sock) {
+        return true;
+    }
+    conn = oih_stream_from_sock(conn_sock, 0);
+    if (!conn) {
+        oih_sock_close(conn_sock);
+        return true;
+    }
+    serve_direct_stream(gw, srv, conn, req->client_tok, req->gw_tok, false, depth, resv, req->mode);
+    return true;
+}
 
 bool oih_p2p_direct_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, const char *config, int depth,
                            oih_mem_resv_t *resv)
 {
     cJSON *cfg;
-    char mode[24], client_tok[40], gw_tok[40], peer_nat[20];
-    int peer_step, port_span;
-    oih_addr_t peer_eps[8];
-    int n_peer_eps;
+    direct_p2p_req_t *req;
+    bool handled = false;
 
     if (!gw->cfg.enable_p2p) {
         oih_msg_write_json_response(io, 1, "Failed", "p2p disabled");
@@ -1150,474 +1697,61 @@ bool oih_p2p_direct_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *i
         oih_msg_write_json_response(io, 1, "Failed", "p2p already active");
         return false;
     }
+    req = (direct_p2p_req_t *)calloc(1, sizeof(*req));
+    if (!req) {
+        oih_msg_write_json_response(io, 1, "Failed", "out of memory");
+        return false;
+    }
     cfg = cJSON_Parse(config);
     if (!cJSON_IsObject(cfg)) {
         cJSON_Delete(cfg);
+        free(req);
         oih_msg_write_json_response(io, 1, "Failed", "invalid DirectP2P config");
         return false;
     }
-    oih_strlcpy(mode, sizeof(mode), oih_json_str(cfg, "Mode", ""));
-    oih_strlcpy(client_tok, sizeof(client_tok), oih_json_str(cfg, "AuthToken", ""));
-    oih_strlcpy(peer_nat, sizeof(peer_nat), oih_json_str(cfg, "NatType", "unknown"));
-    peer_step = oih_json_int(cfg, "NatStep", 0);
-    port_span = oih_json_int(cfg, "PortSpan", 16);
-    if (port_span < 0) {
-        port_span = 0;
+    oih_strlcpy(req->mode, sizeof(req->mode), oih_json_str(cfg, "Mode", ""));
+    oih_strlcpy(req->client_tok, sizeof(req->client_tok), oih_json_str(cfg, "AuthToken", ""));
+    oih_strlcpy(req->peer_nat, sizeof(req->peer_nat), oih_json_str(cfg, "NatType", "unknown"));
+    req->peer_step = oih_json_int(cfg, "NatStep", 0);
+    req->port_span = oih_json_int(cfg, "PortSpan", 16);
+    if (req->port_span < 0) {
+        req->port_span = 0;
     }
-    if (port_span > 20) {
-        port_span = 20;
+    if (req->port_span > 20) {
+        req->port_span = 20;
     }
-    n_peer_eps = parse_req_endpoints(cfg, peer_eps, 8);
+    req->n_peer_eps = parse_req_endpoints(cfg, req->peer_eps, 8);
     cJSON_Delete(cfg);
 
-    if (client_tok[0] == '\0' || !oih_p2p_gen_token(gw_tok, sizeof(gw_tok))) {
+    if (req->client_tok[0] == '\0' || !oih_p2p_gen_token(req->gw_tok, sizeof(req->gw_tok))) {
+        free(req);
         oih_msg_write_json_response(io, 1, "Failed", "missing AuthToken");
         return false;
     }
 
-    /* ---- Mode 1: lan_tcp（同局域网 IPv4 原生 TCP 直连） ---- */
-    if (strcmp(mode, "lan_tcp") == 0) {
-        oih_addr_t any, bound, lan_addr, srv_hint;
-        oih_sock_t *listener = NULL, *accepted = NULL;
-        oih_stream_t *conn = NULL;
-        char lan_ip[32], ep1[48], ep2[48];
-        const char *eps[2];
-        int n_ep = 0;
-        bool has_hint = false;
-
-        memset(&any, 0, sizeof(any));
-        any.family = OIH_AF_INET;
-        oih_pal_socket_purpose("DirectP2P LAN TCP");
-        listener = oih_sock_tcp_listen(&any, 0, 2);
-        if (!listener || oih_sock_local_addr(listener, &bound) != OIH_OK || bound.port == 0) {
-            if (listener) {
-                oih_sock_close(listener);
-            }
-            oih_msg_write_json_response(io, 1, "Failed", "tcp listen failed");
-            return false;
-        }
-        if (srv && oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_INET, &srv_hint, 1) > 0) {
-            has_hint = true;
-        }
-        if (local_lan_ipv4(has_hint ? &srv_hint : NULL, lan_ip, sizeof(lan_ip), &lan_addr)) {
-            fmt_endpoint_str(lan_ip, bound.port, ep1, sizeof(ep1));
-            eps[n_ep++] = ep1;
-        }
-        if (has_hint && addr_is_loopback(&srv_hint)) {
-            fmt_endpoint_str("127.0.0.1", bound.port, ep2, sizeof(ep2));
-            eps[n_ep++] = ep2;
-        }
-        if (n_ep == 0) {
-            oih_sock_close(listener);
-            oih_msg_write_json_response(io, 1, "Failed", "no local ipv4");
-            return false;
-        }
-        if (!reply_direct_ok(io, mode, gw_tok, eps, n_ep, NULL, 0)) {
-            oih_sock_close(listener);
-            return false;
-        }
-        oih_stream_destroy(io);
-        accepted = oih_sock_tcp_accept(listener, P2P_DIRECT_ACCEPT_MS, NULL);
-        oih_sock_shutdown(listener);
-        oih_sock_close(listener);
-        if (!accepted) {
-            return true;
-        }
-        conn = oih_stream_from_sock(accepted, 0);
-        if (!conn) {
-            oih_sock_close(accepted);
-            return true;
-        }
-        serve_direct_stream(gw, srv, conn, client_tok, gw_tok, false, depth, resv, mode);
-        return true;
+    OIH_LOGI(TAG, "DirectP2P 请求: mode=%s, endpoints=%d", req->mode, req->n_peer_eps);
+    if (strcmp(req->mode, "lan_tcp") == 0) {
+        /* 原生 TCP 直连不建 KCP 与数据泵，立即归还 stream_need 预留，避免等待 accept 期间堵塞后续探测与常规流 */
+        oih_gw_mem_hold(gw, resv, 0);
+        handled = direct_lan_tcp(gw, srv, io, req, depth, resv);
+    } else if (strcmp(req->mode, "upnp_tcp") == 0) {
+        oih_gw_mem_hold(gw, resv, 0);
+        handled = direct_upnp_tcp(gw, srv, io, req, depth, resv);
+    } else if (strcmp(req->mode, "ipv6_udp") == 0) {
+        handled = direct_ipv6_udp(gw, srv, io, req, depth, resv);
+    } else if (strcmp(req->mode, "udp_punch") == 0) {
+        handled = direct_udp_punch(gw, srv, io, req, depth, resv);
+    } else if (strcmp(req->mode, "udp_birthday") == 0) {
+        handled = direct_udp_birthday(gw, srv, io, req, depth, resv);
+    } else if (strcmp(req->mode, "tcp_punch") == 0) {
+        oih_gw_mem_hold(gw, resv, 0);
+        handled = direct_tcp_punch(gw, srv, io, req, depth, resv);
+    } else {
+        oih_msg_write_json_response(io, 1, "Failed", "unknown DirectP2P mode");
+        handled = false;
     }
-
-    /* ---- Mode 2: upnp_tcp（NAT-PMP / PCP 临时映射端口 TCP 直连） ---- */
-    if (strcmp(mode, "upnp_tcp") == 0) {
-        oih_addr_t any, bound, lan_addr, srv_hint;
-        oih_sock_t *listener = NULL, *accepted = NULL;
-        oih_stream_t *conn = NULL;
-        portmap_t pm;
-        char lan_ip[32], ep[48];
-        const char *eps[1];
-        bool has_hint = false;
-
-        if (srv && oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_INET, &srv_hint, 1) > 0) {
-            has_hint = true;
-        }
-        if (!local_lan_ipv4(has_hint ? &srv_hint : NULL, lan_ip, sizeof(lan_ip), &lan_addr)) {
-            oih_msg_write_json_response(io, 1, "Failed", "no local ipv4");
-            return false;
-        }
-        memset(&any, 0, sizeof(any));
-        any.family = OIH_AF_INET;
-        oih_pal_socket_purpose("DirectP2P UPnP TCP");
-        listener = oih_sock_tcp_listen(&any, 0, 2);
-        if (!listener || oih_sock_local_addr(listener, &bound) != OIH_OK || bound.port == 0) {
-            if (listener) {
-                oih_sock_close(listener);
-            }
-            oih_msg_write_json_response(io, 1, "Failed", "tcp listen failed");
-            return false;
-        }
-        if (!portmap_try_tcp(&lan_addr, bound.port, &pm)) {
-            oih_sock_close(listener);
-            oih_msg_write_json_response(io, 1, "Failed", "port mapping unavailable");
-            return false;
-        }
-        fmt_endpoint_str(pm.ext_ip, pm.ext_port, ep, sizeof(ep));
-        eps[0] = ep;
-        if (!reply_direct_ok(io, mode, gw_tok, eps, 1, NULL, 0)) {
-            portmap_delete(&pm);
-            oih_sock_close(listener);
-            return false;
-        }
-        oih_stream_destroy(io);
-        accepted = oih_sock_tcp_accept(listener, P2P_DIRECT_ACCEPT_MS, NULL);
-        oih_sock_shutdown(listener);
-        oih_sock_close(listener);
-        portmap_delete(&pm);
-        if (!accepted) {
-            return true;
-        }
-        conn = oih_stream_from_sock(accepted, 0);
-        if (!conn) {
-            oih_sock_close(accepted);
-            return true;
-        }
-        serve_direct_stream(gw, srv, conn, client_tok, gw_tok, false, depth, resv, mode);
-        return true;
-    }
-
-    /* ---- Mode 3: ipv6_udp（IPv6 UDP 双向同步打洞 + KCP） ---- */
-    if (strcmp(mode, "ipv6_udp") == 0) {
-        oih_sock_t *sock = NULL;
-        oih_stream_t *kcp = NULL;
-        oih_addr_t local, winner;
-        oih_addr_t targets[8];
-        int i, n_targets = 0;
-        char my_v6[64], ep[80];
-        const char *eps[1];
-        bool peer_loopback = false;
-
-        for (i = 0; i < n_peer_eps; i++) {
-            if (peer_eps[i].family == OIH_AF_INET6) {
-                targets[n_targets++] = peer_eps[i];
-                if (addr_is_loopback(&peer_eps[i])) {
-                    peer_loopback = true;
-                }
-            }
-        }
-        if (n_targets == 0) {
-            oih_msg_write_json_response(io, 1, "Failed", "no peer ipv6 endpoint");
-            return false;
-        }
-        my_v6[0] = '\0';
-        if (peer_loopback) {
-            oih_strlcpy(my_v6, sizeof(my_v6), "::1");
-        } else if (!local_global_ipv6(gw, my_v6, sizeof(my_v6))) {
-            oih_msg_write_json_response(io, 1, "Failed", "no local global ipv6");
-            return false;
-        }
-        if (!p2p_mem_admit_kcp(gw, resv)) {
-            oih_msg_write_json_response(io, 1, "Failed", "memory is short");
-            return false;
-        }
-        oih_pal_socket_purpose("DirectP2P IPv6 UDP");
-        sock = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
-        if (!sock || oih_sock_local_addr(sock, &local) != OIH_OK || local.port == 0) {
-            if (sock) {
-                oih_sock_close(sock);
-            }
-            oih_msg_write_json_response(io, 1, "Failed", "udp6 open failed");
-            return false;
-        }
-        fmt_endpoint_str(my_v6, local.port, ep, sizeof(ep));
-        eps[0] = ep;
-        if (!reply_direct_ok(io, mode, gw_tok, eps, 1, "ipv6", 0)) {
-            oih_sock_close(sock);
-            return false;
-        }
-        oih_stream_destroy(io);
-        if (!udp_auth_punch(sock, targets, n_targets, gw_tok, client_tok, P2P_PUNCH_TOTAL_MS, &winner)) {
-            oih_sock_close(sock);
-            return true;
-        }
-        kcp = oih_kcp_accept(sock, P2P_DIRECT_ACCEPT_MS, &gw->cfg.kcp, NULL);
-        if (!kcp) {
-            return true; /* sock 所有权已移交 oih_kcp_accept 并由其关闭 */
-        }
-        serve_direct_stream(gw, srv, kcp, client_tok, gw_tok, true, depth, resv, mode);
-        return true;
-    }
-
-    /* ---- Mode 4: udp_punch（IPv4 双端口 NAT 探测 + 步长预测 + 双向持续打洞） ---- */
-    if (strcmp(mode, "udp_punch") == 0) {
-        oih_addr_t api, local, lan_addr, winner;
-        oih_addr_t *targets = NULL;
-        oih_sock_t *sock = NULL;
-        oih_stream_t *kcp = NULL;
-        char ext_ip[64], lan_ip[32], ep1[80], ep2[48];
-        const char *eps[2];
-        const char *my_nat = "unknown";
-        int ext_port = 0, my_step = 0, n_ep = 0, n_targets = 0, i;
-
-        if (!srv || srv->claims.udp_api_port <= 0 ||
-            oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.udp_api_port, OIH_AF_INET, &api, 1) <= 0) {
-            oih_msg_write_json_response(io, 1, "Failed", "udp api unavailable");
-            return false;
-        }
-        if (n_peer_eps == 0) {
-            oih_msg_write_json_response(io, 1, "Failed", "no peer endpoints");
-            return false;
-        }
-        if (!p2p_mem_admit_kcp(gw, resv)) {
-            oih_msg_write_json_response(io, 1, "Failed", "memory is short");
-            return false;
-        }
-        oih_pal_socket_purpose("DirectP2P UDP");
-        sock = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
-        if (!sock) {
-            oih_msg_write_json_response(io, 1, "Failed", "udp open failed");
-            return false;
-        }
-        if (udp_nat_probe(sock, &api, ext_ip, sizeof(ext_ip), &ext_port, &my_nat, &my_step) != OIH_OK) {
-            oih_sock_close(sock);
-            oih_msg_write_json_response(io, 1, "Failed", "udp api probe failed");
-            return false;
-        }
-        fmt_endpoint_str(ext_ip, ext_port, ep1, sizeof(ep1));
-        eps[n_ep++] = ep1;
-        if (oih_sock_local_addr(sock, &local) == OIH_OK && local.port > 0 &&
-            local_lan_ipv4(&api, lan_ip, sizeof(lan_ip), &lan_addr)) {
-            fmt_endpoint_str(lan_ip, local.port, ep2, sizeof(ep2));
-            if (strcmp(ep1, ep2) != 0) {
-                eps[n_ep++] = ep2;
-            }
-        }
-        if (!reply_direct_ok(io, mode, gw_tok, eps, n_ep, my_nat, my_step)) {
-            oih_sock_close(sock);
-            return false;
-        }
-        oih_stream_destroy(io);
-
-        targets = (oih_addr_t *)calloc(P2P_MAX_TARGETS, sizeof(*targets));
-        if (!targets) {
-            oih_sock_close(sock);
-            return true;
-        }
-        for (i = 0; i < n_peer_eps && n_targets < P2P_MAX_TARGETS; i++) {
-            oih_addr_t a = peer_eps[i];
-            if (a.family != OIH_AF_INET) {
-                continue;
-            }
-            if (addr_is_loopback(&a) && !addr_is_loopback(&api)) {
-                uint16_t p = a.port;
-                a = api;
-                a.port = p;
-            }
-            if (!target_exists(targets, n_targets, &a)) {
-                targets[n_targets++] = a;
-            }
-        }
-        /* 若对端为线性对称 NAT（或未知且本端为 Cone），按步长追加预测端口 */
-        if (n_targets > 0 && port_span > 0 &&
-            (strcmp(peer_nat, "sym_linear") == 0 ||
-             (strcmp(peer_nat, "unknown") == 0 && strcmp(my_nat, "cone") == 0))) {
-            oih_addr_t base = targets[0];
-            int step = peer_step != 0 ? peer_step : 1;
-            int k;
-            for (k = 1; k <= port_span && n_targets < P2P_MAX_TARGETS; k++) {
-                int p = (int)base.port + k * step;
-                if (p >= 1024 && p <= 65535) {
-                    oih_addr_t cand = base;
-                    cand.port = (uint16_t)p;
-                    if (!target_exists(targets, n_targets, &cand)) {
-                        targets[n_targets++] = cand;
-                    }
-                }
-            }
-            for (k = 1; k <= 4 && n_targets < P2P_MAX_TARGETS; k++) {
-                int p = (int)base.port - k * step;
-                if (p >= 1024 && p <= 65535) {
-                    oih_addr_t cand = base;
-                    cand.port = (uint16_t)p;
-                    if (!target_exists(targets, n_targets, &cand)) {
-                        targets[n_targets++] = cand;
-                    }
-                }
-            }
-        }
-        {
-            bool punched = udp_auth_punch(sock, targets, n_targets, gw_tok, client_tok, P2P_PUNCH_TOTAL_MS, &winner);
-            free(targets);
-            if (!punched) {
-                oih_sock_close(sock);
-                return true;
-            }
-        }
-        kcp = oih_kcp_accept(sock, P2P_DIRECT_ACCEPT_MS, &gw->cfg.kcp, NULL);
-        if (!kcp) {
-            return true;
-        }
-        serve_direct_stream(gw, srv, kcp, client_tok, gw_tok, true, depth, resv, mode);
-        return true;
-    }
-
-    /* ---- Mode 5: udp_birthday（不对称生日悖论端口喷射，网关仅 1 个 UDP 套接字） ---- */
-    if (strcmp(mode, "udp_birthday") == 0) {
-        oih_addr_t api, peer_ip, winner;
-        oih_sock_t *sock = NULL;
-        oih_stream_t *kcp = NULL;
-        char ext_ip[64], ep[80];
-        const char *eps[1];
-        int ext_port = 0, i;
-        bool have_peer = false;
-
-        for (i = 0; i < n_peer_eps; i++) {
-            if (peer_eps[i].family == OIH_AF_INET) {
-                peer_ip = peer_eps[i];
-                have_peer = true;
-                break;
-            }
-        }
-        if (!have_peer || !srv || srv->claims.udp_api_port <= 0 ||
-            oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.udp_api_port, OIH_AF_INET, &api, 1) <= 0) {
-            oih_msg_write_json_response(io, 1, "Failed", "udp birthday unavailable");
-            return false;
-        }
-        if (addr_is_loopback(&peer_ip) && !addr_is_loopback(&api)) {
-            peer_ip = api;
-        }
-        if (!p2p_mem_admit_kcp(gw, resv)) {
-            oih_msg_write_json_response(io, 1, "Failed", "memory is short");
-            return false;
-        }
-        oih_pal_socket_purpose("DirectP2P Birthday");
-        sock = oih_sock_udp_open(OIH_AF_INET, NULL, 0);
-        if (!sock || udp_api_probe(sock, &api, ext_ip, sizeof(ext_ip), &ext_port) != OIH_OK) {
-            if (sock) {
-                oih_sock_close(sock);
-            }
-            oih_msg_write_json_response(io, 1, "Failed", "udp api probe failed");
-            return false;
-        }
-        fmt_endpoint_str(ext_ip, ext_port, ep, sizeof(ep));
-        eps[0] = ep;
-        if (!reply_direct_ok(io, mode, gw_tok, eps, 1, NULL, 0)) {
-            oih_sock_close(sock);
-            return false;
-        }
-        oih_stream_destroy(io);
-        if (!udp_birthday_spray(sock, &peer_ip, gw_tok, client_tok, &winner)) {
-            oih_sock_close(sock);
-            return true;
-        }
-        kcp = oih_kcp_accept(sock, P2P_DIRECT_ACCEPT_MS, &gw->cfg.kcp, NULL);
-        if (!kcp) {
-            return true;
-        }
-        serve_direct_stream(gw, srv, kcp, client_tok, gw_tok, true, depth, resv, mode);
-        return true;
-    }
-
-    /* ---- Mode 6: tcp_punch（IPv4 TCP 外网反射 + SO_REUSEADDR/SO_REUSEPORT 同步打洞） ---- */
-    if (strcmp(mode, "tcp_punch") == 0) {
-        oih_addr_t srv_addr, bind_any, local_bound, lan_addr;
-        oih_sock_t *probe_sock = NULL, *conn_sock = NULL;
-        oih_stream_t *probe_io = NULL, *conn = NULL;
-        oih_msg_t resp;
-        char ext_ip[64], lan_ip[32], ep1[80], ep2[48];
-        const char *eps[2];
-        int ext_port = 0, n_ep = 0, i;
-        uint64_t deadline;
-
-        if (!srv || n_peer_eps == 0 ||
-            oih_pal_resolve(srv->claims.host, (uint16_t)srv->claims.tcp_port, OIH_AF_INET, &srv_addr, 1) <= 0) {
-            oih_msg_write_json_response(io, 1, "Failed", "tcp reflection unavailable");
-            return false;
-        }
-        memset(&bind_any, 0, sizeof(bind_any));
-        bind_any.family = OIH_AF_INET;
-        oih_pal_socket_purpose("DirectP2P TCP probe");
-        probe_sock = oih_sock_tcp_connect_from(&bind_any, &srv_addr, 3000, NULL, 0);
-        if (!probe_sock) {
-            oih_msg_write_json_response(io, 1, "Failed", "tcp reflection dial failed");
-            return false;
-        }
-        memset(&local_bound, 0, sizeof(local_bound));
-        if (oih_sock_local_addr(probe_sock, &local_bound) != OIH_OK || local_bound.port == 0) {
-            oih_sock_close(probe_sock);
-            oih_msg_write_json_response(io, 1, "Failed", "local addr failed");
-            return false;
-        }
-        probe_io = oih_stream_from_sock(probe_sock, 0);
-        if (!probe_io) {
-            oih_sock_close(probe_sock);
-            oih_msg_write_json_response(io, 1, "Failed", "out of memory");
-            return false;
-        }
-        if (oih_msg_write(probe_io, OIH_MT_GET_MY_UDP_ADDR, NULL) != OIH_OK ||
-            oih_msg_read(probe_io, &resp, 3000) != OIH_OK || !oih_msg_is(&resp, OIH_MT_UDP_ADDR)) {
-            oih_stream_destroy(probe_io);
-            oih_msg_write_json_response(io, 1, "Failed", "server does not support tcp reflection");
-            return false;
-        }
-        oih_strlcpy(ext_ip, sizeof(ext_ip), oih_msg_str(&resp, "IP", ""));
-        ext_port = oih_msg_int(&resp, "Port", 0);
-        oih_msg_free(&resp);
-        oih_stream_destroy(probe_io);
-        if (!ext_ip[0] || ext_port <= 0) {
-            oih_msg_write_json_response(io, 1, "Failed", "invalid tcp reflected addr");
-            return false;
-        }
-        fmt_endpoint_str(ext_ip, ext_port, ep1, sizeof(ep1));
-        eps[n_ep++] = ep1;
-        if (local_lan_ipv4(&srv_addr, lan_ip, sizeof(lan_ip), &lan_addr)) {
-            fmt_endpoint_str(lan_ip, local_bound.port, ep2, sizeof(ep2));
-            if (strcmp(ep1, ep2) != 0) {
-                eps[n_ep++] = ep2;
-            }
-        }
-        if (!reply_direct_ok(io, mode, gw_tok, eps, n_ep, NULL, 0)) {
-            return false;
-        }
-        oih_stream_destroy(io);
-
-        /* 复用刚释放的本地端口（SO_REUSEADDR/SO_REUSEPORT）与对端同步 TCP 拨号 */
-        bind_any.port = local_bound.port;
-        deadline = oih_pal_now_ms() + P2P_PUNCH_TOTAL_MS;
-        while (!conn_sock && oih_pal_now_ms() < deadline) {
-            for (i = 0; i < n_peer_eps && !conn_sock && oih_pal_now_ms() < deadline; i++) {
-                oih_addr_t target = peer_eps[i];
-                if (target.family != OIH_AF_INET) {
-                    continue;
-                }
-                oih_pal_socket_purpose("DirectP2P TCP punch");
-                conn_sock = oih_sock_tcp_connect_from(&bind_any, &target, 600, NULL, 0);
-                if (!conn_sock) {
-                    /* 若系统不允许立即复用端口（TIME_WAIT），退回随机端口重试对端监听口 */
-                    conn_sock = oih_sock_tcp_connect(&target, 300, NULL, 0);
-                }
-            }
-            if (!conn_sock) {
-                oih_pal_sleep_ms(100);
-            }
-        }
-        if (!conn_sock) {
-            return true;
-        }
-        conn = oih_stream_from_sock(conn_sock, 0);
-        if (!conn) {
-            oih_sock_close(conn_sock);
-            return true;
-        }
-        serve_direct_stream(gw, srv, conn, client_tok, gw_tok, false, depth, resv, mode);
-        return true;
-    }
-
-    oih_msg_write_json_response(io, 1, "Failed", "unknown DirectP2P mode");
-    return false;
+    free(req);
+    return handled;
 }
 
 /* ---------------- 旧版 §8.2 / §8.3 P2P（向后兼容 + 可选/逐步强制 AuthToken 校验） ---------------- */

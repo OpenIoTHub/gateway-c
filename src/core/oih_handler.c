@@ -517,6 +517,8 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
         } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_CLIENT)) {
             oih_p2p_handle(gw, srv, io, &m, false, depth, resv);
         } else if (oih_msg_is(&m, OIH_MT_CHECK_STATUS_REQUEST)) {
+            /* 端口探测只做短连接不建数据泵，归还 stream_need 预留免卡并发流 */
+            oih_gw_mem_hold(gw, resv, 0);
             oih_check_status_handle(gw, io, &m);
         } else if (oih_msg_is(&m, OIH_MT_DELETE_GATEWAY_JWT)) {
             oih_msg_free(&m);

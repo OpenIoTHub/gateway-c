@@ -14,6 +14,12 @@
 
 static const char *TAG = "service";
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SVC_NOINLINE __attribute__((noinline))
+#else
+#define SVC_NOINLINE
+#endif
+
 /* ---------------- CheckStatus ---------------- */
 
 void oih_check_status_handle(oih_gateway_t *gw, oih_stream_t *io, oih_msg_t *m)
@@ -77,7 +83,7 @@ static void svc_reply(oih_gateway_t *gw, oih_stream_t *io, const char *type, int
 
 /* ---------------- GetSystemStatus ---------------- */
 
-static void svc_system_status(oih_gateway_t *gw, oih_stream_t *io)
+static SVC_NOINLINE void svc_system_status(oih_gateway_t *gw, oih_stream_t *io)
 {
     oih_sysinfo_t *si = (oih_sysinfo_t *)calloc(1, sizeof(*si));
     cJSON *root = cJSON_CreateObject();
@@ -196,7 +202,7 @@ static void add_desktop_endpoints(cJSON *cap)
     }
 }
 
-static void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
+static SVC_NOINLINE void svc_gateway_info(oih_gateway_t *gw, oih_stream_t *io)
 {
     oih_sysinfo_t *si = (oih_sysinfo_t *)calloc(1, sizeof(*si));
     cJSON *root = cJSON_CreateObject();
@@ -310,7 +316,7 @@ static void serial_list_add(const oih_serial_port_t *p, void *user)
 }
 
 /* Config 忽略（§6.7）。失败时 Code 1，Msg 写原因（Result 也是这句） */
-static void svc_serial_list(oih_gateway_t *gw, oih_stream_t *io)
+static SVC_NOINLINE void svc_serial_list(oih_gateway_t *gw, oih_stream_t *io)
 {
     cJSON *root = cJSON_CreateObject();
     cJSON *ports = root ? cJSON_AddArrayToObject(root, "ports") : NULL;
@@ -386,7 +392,7 @@ static void scan_worker(void *arg)
     }
 }
 
-static void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *config)
+static SVC_NOINLINE void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, const char *config)
 {
     cJSON *cfg = cJSON_Parse(config);
     char host[256];
@@ -566,7 +572,7 @@ static cJSON *mdns_result(const char *name, const char *type, const char *domain
     return o;
 }
 
-static void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, const char *config)
+static SVC_NOINLINE void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, const char *config)
 {
     cJSON *cfg = cJSON_Parse(config);
     char service[128], domain[128];
@@ -673,7 +679,7 @@ static void mcast_destroy(oih_stream_t *s)
 }
 
 /* 成功时接管 io 并返回 true（流式服务，无应答消息）；失败时 *why 是一句原因 */
-static bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char *config, const char **why,
+static SVC_NOINLINE bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *io, const char *config, const char **why,
                                  oih_mem_resv_t *resv)
 {
     char host[128];
@@ -955,25 +961,37 @@ static bool local_global_ipv6(char *out, size_t cap)
     oih_sock_t *s;
     bool ok = false;
 
-    if (oih_addr_parse("2001:4860:4860::8888", 53, &probe) != OIH_OK) {
-        return false;
+    if (oih_addr_parse("2001:4860:4860::8888", 53, &probe) == OIH_OK) {
+        oih_pal_socket_purpose("查询本机 IPv6");
+        s = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
+        if (s) {
+            memset(&local, 0, sizeof(local));
+            if (oih_sock_udp_connect(s, &probe) == OIH_OK && oih_sock_local_addr(s, &local) == OIH_OK &&
+                local.family == OIH_AF_INET6 && (local.ip[0] & 0xE0) == 0x20) { /* 2000::/3 */
+                oih_addr_ip_str(&local, out, cap);
+                ok = true;
+            }
+            oih_sock_close(s);
+        }
     }
-    oih_pal_socket_purpose("查询本机 IPv6");
-    s = oih_sock_udp_open(OIH_AF_INET6, NULL, OIH_UDP_V6ONLY);
-    if (!s) {
-        return false;
+    if (!ok) {
+        oih_netif_addr_t *ifs = (oih_netif_addr_t *)calloc(8, sizeof(*ifs));
+        if (ifs) {
+            int i, n = oih_pal_netif_addrs(ifs, 8);
+            for (i = 0; i < n; i++) {
+                if (!ifs[i].loopback && ifs[i].addr.family == OIH_AF_INET6 && (ifs[i].addr.ip[0] & 0xE0) == 0x20) {
+                    oih_addr_ip_str(&ifs[i].addr, out, cap);
+                    ok = true;
+                    break;
+                }
+            }
+            free(ifs);
+        }
     }
-    memset(&local, 0, sizeof(local));
-    if (oih_sock_udp_connect(s, &probe) == OIH_OK && oih_sock_local_addr(s, &local) == OIH_OK &&
-        local.family == OIH_AF_INET6 && (local.ip[0] & 0xE0) == 0x20) { /* 2000::/3 */
-        oih_addr_ip_str(&local, out, cap);
-        ok = true;
-    }
-    oih_sock_close(s);
     return ok;
 }
 
-static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *config)
+static SVC_NOINLINE void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *config)
 {
     cJSON *cfg = cJSON_Parse(config);
     char ip[64], my_ip[64], client_tok[40], gw_tok[40], result[256];
@@ -1021,20 +1039,24 @@ static void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, const char *c
         addr.family != OIH_AF_INET6) {
         return; /* 访问端没有可用的 IPv6 地址 */
     }
-    /* 无外置内存时，IPv6 直连只是锦上添花（中继会话仍在工作）：先确认片内能放下一条 yamux 会话
-     * （约 24 KiB）外加至少一条流和余量，不够就跳过，避免多开一条常驻会话把片内堆挤紧。 */
+    /* 无外置内存时，IPv6 直连确认片内能放下新会话及余量；受限单 P2P 模式下建连后会立刻回收
+     * 登录主连接与工作连接，只需保留会话本身 + 余量即可，不再多扣整条 stream_need。 */
     if (gw->cfg.mem.available && !oih_pal_queue_external()) {
         size_t avail = gw->cfg.mem.available(gw->cfg.mem.user);
         size_t pending;
         size_t sess_need = 2u * ((gw->cfg.mux.thread_stack ? gw->cfg.mux.thread_stack : 4096u) + 512u) +
                            4608u + gw->cfg.mem.flow_need + 2048u;
+        size_t extra_need = (gw->cfg.single_work_session &&
+                             (oih_gw_has_work_session(gw) || oih_gw_has_main_session(gw)))
+                                ? 0u
+                                : gw->cfg.mem.stream_need;
         oih_mutex_lock(gw->mem_mx);
         pending = gw->mem_pending + gw->mem_held;
         oih_mutex_unlock(gw->mem_mx);
-        if (avail < pending || avail - pending < sess_need + gw->cfg.mem.stream_need + gw->cfg.mem.reserve) {
+        if (avail < pending || avail - pending < sess_need + extra_need + gw->cfg.mem.reserve) {
             OIH_LOGI(TAG, "片内内存偏紧，跳过可选 IPv6 直连回连（空闲 %lu，已预留 %lu，需要 %lu）",
                      (unsigned long)avail, (unsigned long)pending,
-                     (unsigned long)(sess_need + gw->cfg.mem.stream_need + gw->cfg.mem.reserve));
+                     (unsigned long)(sess_need + extra_need + gw->cfg.mem.reserve));
             return;
         }
     }
