@@ -1152,6 +1152,7 @@ static void serve_direct_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream
     sess = oih_yamux_create(conn, &mux);
     if (is_kcp) {
         oih_gw_mem_hold(gw, resv, oih_pal_queue_external() ? 0 : oih_kcp_tight_mem(&gw->cfg.kcp));
+        oih_gw_non_mdns_end(gw, resv);
     } else {
         oih_gw_mem_settle(gw, resv);
     }
@@ -1904,6 +1905,7 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
     }
     sess = oih_yamux_create(kcp, &mux);
     oih_gw_mem_hold(gw, resv, oih_pal_queue_external() ? 0 : oih_kcp_tight_mem(&gw->cfg.kcp));
+    oih_gw_non_mdns_end(gw, resv);
     if (!sess) {
         goto fail;
     }

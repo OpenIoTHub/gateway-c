@@ -20,8 +20,17 @@ static const char *TAG = "mdns";
 #define OIH_MDNS_MAX_PKT 9000 /* RFC 6762 §17 */
 #endif
 #define MDNS_MAX_PKT   OIH_MDNS_MAX_PKT
-#define MDNS_MAX_ADDRS 8
-#define MDNS_MAX_TXT   64
+#ifndef OIH_MDNS_MAX_ADDRS
+#define OIH_MDNS_MAX_ADDRS 8
+#endif
+#ifndef OIH_MDNS_MAX_TXT
+#define OIH_MDNS_MAX_TXT 64
+#endif
+#ifndef OIH_MDNS_MAX_IFADDRS
+#define OIH_MDNS_MAX_IFADDRS 16
+#endif
+#define MDNS_MAX_ADDRS OIH_MDNS_MAX_ADDRS
+#define MDNS_MAX_TXT   OIH_MDNS_MAX_TXT
 #define MDNS_FOLLOWUP_TRIES 3
 
 #define DNS_TYPE_A    1
@@ -36,31 +45,37 @@ typedef struct {
     size_t len;
 } dname_t;
 
+/* 紧凑存储的线格式域名：按实际长度分配，替代定长 264 字节 dname_t，省下约 5 倍结果表堆内存。 */
 typedef struct {
-    dname_t name; /* PTR 的目标：实例全名（枚举模式下是服务类型名） */
+    uint8_t *wire;
+    uint16_t len;
+} mdns_name_t;
+
+typedef struct {
+    mdns_name_t name; /* PTR 的目标：实例全名（枚举模式下是服务类型名） */
     uint32_t ttl;
-    int tries; /* 已补查 SRV/TXT 的次数 */
+    uint8_t tries; /* 已补查 SRV/TXT 的次数 */
 } mdns_inst_t;
 
 typedef struct {
-    dname_t owner; /* 实例全名 */
-    dname_t target;
-    int port;
+    mdns_name_t owner; /* 实例全名 */
+    mdns_name_t target;
+    uint16_t port;
 } mdns_srv_t;
 
 typedef struct {
-    dname_t owner;
+    mdns_name_t owner;
     char **strs; /* TXT 原文（输出 mDNSFind 时再转义；matter 用原文） */
-    int n;
+    uint16_t n;
 } mdns_txt_t;
 
 typedef struct {
-    dname_t name;
+    mdns_name_t name;
     uint8_t v4[MDNS_MAX_ADDRS][4];
-    int n4;
     uint8_t v6[MDNS_MAX_ADDRS][16];
-    int n6;
-    int tries; /* 已补查 A/AAAA 的次数 */
+    uint8_t n4;
+    uint8_t n6;
+    uint8_t tries; /* 已补查 A/AAAA 的次数 */
 } mdns_host_t;
 
 struct oih_mdns {
@@ -114,39 +129,83 @@ static uint8_t lower(uint8_t c)
     return (c >= 'A' && c <= 'Z') ? (uint8_t)(c - 'A' + 'a') : c;
 }
 
-static bool dname_equal(const dname_t *a, const dname_t *b)
+static bool wire_equal(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen)
 {
     size_t i;
-    if (a->len != b->len) {
+    if (alen != blen) {
         return false;
     }
-    for (i = 0; i < a->len; i++) {
-        if (lower(a->wire[i]) != lower(b->wire[i])) {
+    for (i = 0; i < alen; i++) {
+        if (lower(a[i]) != lower(b[i])) {
             return false;
         }
     }
     return true;
 }
 
-/* name 是否以 suffix 结尾（按标签对齐）；*prefix_len 给出前缀部分的字节数 */
-static bool dname_has_suffix(const dname_t *name, const dname_t *suffix, size_t *prefix_len)
+static bool dname_equal(const dname_t *a, const dname_t *b)
+{
+    return wire_equal(a->wire, a->len, b->wire, b->len);
+}
+
+static bool mname_equal_d(const mdns_name_t *a, const dname_t *b)
+{
+    return wire_equal(a->wire, a->len, b->wire, b->len);
+}
+
+static bool mname_equal(const mdns_name_t *a, const mdns_name_t *b)
+{
+    return wire_equal(a->wire, a->len, b->wire, b->len);
+}
+
+static bool mname_set_wire(mdns_name_t *dst, const uint8_t *wire, size_t len)
+{
+    uint8_t *buf;
+
+    if (!wire || len == 0 || len > MDNS_MAX_WIRE + 1) {
+        return false;
+    }
+    if (dst->wire && dst->len == len) {
+        memcpy(dst->wire, wire, len);
+        return true;
+    }
+    buf = (uint8_t *)malloc(len);
+    if (!buf) {
+        return false;
+    }
+    memcpy(buf, wire, len);
+    free(dst->wire);
+    dst->wire = buf;
+    dst->len = (uint16_t)len;
+    return true;
+}
+
+static void mname_free(mdns_name_t *n)
+{
+    free(n->wire);
+    n->wire = NULL;
+    n->len = 0;
+}
+
+/* wire 是否以 suffix 结尾（按标签对齐）；*prefix_len 给出前缀部分的字节数 */
+static bool wire_has_suffix(const uint8_t *wire, size_t len, const dname_t *suffix, size_t *prefix_len)
 {
     size_t off = 0, i;
-    if (name->len < suffix->len) {
+    if (len < suffix->len) {
         return false;
     }
     /* 沿标签边界走到剩余长度等于 suffix 长度的位置 */
-    while (name->len - off > suffix->len) {
-        off += (size_t)name->wire[off] + 1;
-        if (off > name->len) {
+    while (len - off > suffix->len) {
+        off += (size_t)wire[off] + 1;
+        if (off > len) {
             return false;
         }
     }
-    if (name->len - off != suffix->len) {
+    if (len - off != suffix->len) {
         return false;
     }
     for (i = 0; i < suffix->len; i++) {
-        if (lower(name->wire[off + i]) != lower(suffix->wire[i])) {
+        if (lower(wire[off + i]) != lower(suffix->wire[i])) {
             return false;
         }
     }
@@ -154,6 +213,11 @@ static bool dname_has_suffix(const dname_t *name, const dname_t *suffix, size_t 
         *prefix_len = off;
     }
     return true;
+}
+
+static bool dname_has_suffix(const dname_t *name, const dname_t *suffix, size_t *prefix_len)
+{
+    return wire_has_suffix(name->wire, name->len, suffix, prefix_len);
 }
 
 /* "a.b.c" → 线格式。0 成功。 */
@@ -370,9 +434,26 @@ void oih_mdns_free(oih_mdns_t *m)
     if (!m) {
         return;
     }
+    if (m->insts) {
+        for (i = 0; i < m->n_insts; i++) {
+            mname_free(&m->insts[i].name);
+        }
+    }
+    if (m->srvs) {
+        for (i = 0; i < m->n_srvs; i++) {
+            mname_free(&m->srvs[i].owner);
+            mname_free(&m->srvs[i].target);
+        }
+    }
     if (m->txts) {
         for (i = 0; i < m->n_txts; i++) {
+            mname_free(&m->txts[i].owner);
             txt_clear(&m->txts[i]);
+        }
+    }
+    if (m->hosts) {
+        for (i = 0; i < m->n_hosts; i++) {
+            mname_free(&m->hosts[i].name);
         }
     }
     free(m->insts);
@@ -384,13 +465,14 @@ void oih_mdns_free(oih_mdns_t *m)
 
 /* ---------------- 查询报文 ---------------- */
 
-static size_t put_question(uint8_t *out, size_t cap, size_t off, const dname_t *name, uint16_t type, bool qu)
+static size_t put_question_wire(uint8_t *out, size_t cap, size_t off, const uint8_t *wire, size_t len, uint16_t type,
+                                bool qu)
 {
-    if (off == 0 || off + name->len + 4 > cap) {
+    if (off == 0 || !wire || len == 0 || off + len + 4 > cap) {
         return 0;
     }
-    memcpy(out + off, name->wire, name->len);
-    off += name->len;
+    memcpy(out + off, wire, len);
+    off += len;
     oih_put_be16(out + off, type);
     oih_put_be16(out + off + 2, (uint16_t)(DNS_CLASS_IN | (qu ? 0x8000 : 0)));
     return off + 4;
@@ -409,40 +491,51 @@ static size_t begin_query(uint8_t *out, size_t cap, uint16_t qdcount)
 size_t oih_mdns_build_query(const oih_mdns_t *m, bool unicast_response, uint8_t *out, size_t cap)
 {
     size_t off = begin_query(out, cap, 1);
-    return put_question(out, cap, off, &m->qname, DNS_TYPE_PTR, unicast_response);
+    return put_question_wire(out, cap, off, m->qname.wire, m->qname.len, DNS_TYPE_PTR, unicast_response);
 }
 
-static mdns_srv_t *find_srv(const oih_mdns_t *m, const dname_t *owner)
+static mdns_srv_t *find_srv_wire(const oih_mdns_t *m, const uint8_t *wire, size_t len)
 {
     int i;
     for (i = 0; i < m->n_srvs; i++) {
-        if (dname_equal(&m->srvs[i].owner, owner)) {
+        if (wire_equal(m->srvs[i].owner.wire, m->srvs[i].owner.len, wire, len)) {
             return &m->srvs[i];
         }
     }
     return NULL;
 }
 
-static mdns_txt_t *find_txt(const oih_mdns_t *m, const dname_t *owner)
+static mdns_txt_t *find_txt_wire(const oih_mdns_t *m, const uint8_t *wire, size_t len)
 {
     int i;
     for (i = 0; i < m->n_txts; i++) {
-        if (dname_equal(&m->txts[i].owner, owner)) {
+        if (wire_equal(m->txts[i].owner.wire, m->txts[i].owner.len, wire, len)) {
             return &m->txts[i];
         }
     }
     return NULL;
 }
 
-static mdns_host_t *find_host(const oih_mdns_t *m, const dname_t *name)
+static mdns_host_t *find_host_wire(const oih_mdns_t *m, const uint8_t *wire, size_t len)
 {
     int i;
     for (i = 0; i < m->n_hosts; i++) {
-        if (dname_equal(&m->hosts[i].name, name)) {
+        if (wire_equal(m->hosts[i].name.wire, m->hosts[i].name.len, wire, len)) {
             return &m->hosts[i];
         }
     }
     return NULL;
+}
+
+static bool srv_references_host(const oih_mdns_t *m, const dname_t *host)
+{
+    int i;
+    for (i = 0; i < m->n_srvs; i++) {
+        if (mname_equal_d(&m->srvs[i].target, host)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 size_t oih_mdns_build_followup(oih_mdns_t *m, bool unicast_response, uint8_t *out, size_t cap)
@@ -456,29 +549,32 @@ size_t oih_mdns_build_followup(oih_mdns_t *m, bool unicast_response, uint8_t *ou
     /* 实例缺 SRV：补查 SRV + TXT */
     for (i = 0; i < m->n_insts; i++) {
         mdns_inst_t *inst = &m->insts[i];
-        if (inst->tries < MDNS_FOLLOWUP_TRIES && !find_srv(m, &inst->name)) {
+        if (inst->tries < MDNS_FOLLOWUP_TRIES && !find_srv_wire(m, inst->name.wire, inst->name.len)) {
             inst->tries++;
             off = begin_query(out, cap, 2);
-            off = put_question(out, cap, off, &inst->name, DNS_TYPE_SRV, unicast_response);
-            return put_question(out, cap, off, &inst->name, DNS_TYPE_TXT, unicast_response);
+            off = put_question_wire(out, cap, off, inst->name.wire, inst->name.len, DNS_TYPE_SRV, unicast_response);
+            return put_question_wire(out, cap, off, inst->name.wire, inst->name.len, DNS_TYPE_TXT, unicast_response);
         }
     }
     /* SRV 的目标主机还没有地址：补查 A + AAAA */
     for (i = 0; i < m->n_srvs; i++) {
-        mdns_host_t *h = find_host(m, &m->srvs[i].target);
+        mdns_host_t *h = find_host_wire(m, m->srvs[i].target.wire, m->srvs[i].target.len);
         if (!h) {
             if (!mdns_grow((void **)&m->hosts, &m->cap_hosts, m->n_hosts, m->max, sizeof(*m->hosts))) {
                 continue;
             }
-            h = &m->hosts[m->n_hosts++];
+            h = &m->hosts[m->n_hosts];
             memset(h, 0, sizeof(*h));
-            h->name = m->srvs[i].target;
+            if (!mname_set_wire(&h->name, m->srvs[i].target.wire, m->srvs[i].target.len)) {
+                continue;
+            }
+            m->n_hosts++;
         }
         if (h->n4 + h->n6 == 0 && h->tries < MDNS_FOLLOWUP_TRIES) {
             h->tries++;
             off = begin_query(out, cap, 2);
-            off = put_question(out, cap, off, &h->name, DNS_TYPE_A, unicast_response);
-            return put_question(out, cap, off, &h->name, DNS_TYPE_AAAA, unicast_response);
+            off = put_question_wire(out, cap, off, h->name.wire, h->name.len, DNS_TYPE_A, unicast_response);
+            return put_question_wire(out, cap, off, h->name.wire, h->name.len, DNS_TYPE_AAAA, unicast_response);
         }
     }
     return 0;
@@ -490,36 +586,50 @@ static void on_ptr(oih_mdns_t *m, const dname_t *target, uint32_t ttl)
 {
     int i;
     for (i = 0; i < m->n_insts; i++) {
-        if (dname_equal(&m->insts[i].name, target)) {
+        if (mname_equal_d(&m->insts[i].name, target)) {
             m->insts[i].ttl = ttl;
             return;
         }
     }
     if (mdns_grow((void **)&m->insts, &m->cap_insts, m->n_insts, m->max, sizeof(*m->insts))) {
-        m->insts[m->n_insts].name = *target;
-        m->insts[m->n_insts].ttl = ttl;
-        m->insts[m->n_insts].tries = 0;
+        mdns_inst_t *inst = &m->insts[m->n_insts];
+        memset(inst, 0, sizeof(*inst));
+        if (!mname_set_wire(&inst->name, target->wire, target->len)) {
+            return;
+        }
+        inst->ttl = ttl;
+        inst->tries = 0;
         m->n_insts++;
     }
 }
 
 static void on_srv(oih_mdns_t *m, const dname_t *owner, const dname_t *target, int port)
 {
-    mdns_srv_t *s = find_srv(m, owner);
+    mdns_srv_t *s = find_srv_wire(m, owner->wire, owner->len);
     if (!s) {
         if (!mdns_grow((void **)&m->srvs, &m->cap_srvs, m->n_srvs, m->max, sizeof(*m->srvs))) {
             return;
         }
-        s = &m->srvs[m->n_srvs++];
-        s->owner = *owner;
+        s = &m->srvs[m->n_srvs];
+        memset(s, 0, sizeof(*s));
+        if (!mname_set_wire(&s->owner, owner->wire, owner->len) ||
+            !mname_set_wire(&s->target, target->wire, target->len)) {
+            mname_free(&s->owner);
+            mname_free(&s->target);
+            return;
+        }
+        s->port = (uint16_t)port;
+        m->n_srvs++;
+        return;
     }
-    s->target = *target;
-    s->port = port;
+    if (mname_set_wire(&s->target, target->wire, target->len)) {
+        s->port = (uint16_t)port;
+    }
 }
 
 static void on_txt(oih_mdns_t *m, const dname_t *owner, const uint8_t *rdata, size_t rdlen)
 {
-    mdns_txt_t *t = find_txt(m, owner);
+    mdns_txt_t *t = find_txt_wire(m, owner->wire, owner->len);
     size_t off = 0;
     int want = 0;
 
@@ -527,9 +637,12 @@ static void on_txt(oih_mdns_t *m, const dname_t *owner, const uint8_t *rdata, si
         if (!mdns_grow((void **)&m->txts, &m->cap_txts, m->n_txts, m->max, sizeof(*m->txts))) {
             return;
         }
-        t = &m->txts[m->n_txts++];
+        t = &m->txts[m->n_txts];
         memset(t, 0, sizeof(*t));
-        t->owner = *owner;
+        if (!mname_set_wire(&t->owner, owner->wire, owner->len)) {
+            return;
+        }
+        m->n_txts++;
     }
     txt_clear(t);
     while (off < rdlen && want < MDNS_MAX_TXT) {
@@ -570,7 +683,7 @@ static void on_txt(oih_mdns_t *m, const dname_t *owner, const uint8_t *rdata, si
 /* 调用者保证 m->n_hosts < m->max 或可以淘汰：表满时淘汰一个不被任何 SRV 引用的主机 */
 static mdns_host_t *host_slot(oih_mdns_t *m, const dname_t *name)
 {
-    mdns_host_t *h = find_host(m, name);
+    mdns_host_t *h = find_host_wire(m, name->wire, name->len);
     int i, j;
 
     if (h) {
@@ -580,33 +693,46 @@ static mdns_host_t *host_slot(oih_mdns_t *m, const dname_t *name)
         if (!mdns_grow((void **)&m->hosts, &m->cap_hosts, m->n_hosts, m->max, sizeof(*m->hosts))) {
             return NULL;
         }
-        h = &m->hosts[m->n_hosts++];
-    } else {
-        for (i = 0; i < m->n_hosts && !h; i++) {
-            bool referenced = false;
-            for (j = 0; j < m->n_srvs; j++) {
-                if (dname_equal(&m->srvs[j].target, &m->hosts[i].name)) {
-                    referenced = true;
-                    break;
-                }
-            }
-            if (!referenced) {
-                h = &m->hosts[i];
-            }
-        }
-        if (!h) {
+        h = &m->hosts[m->n_hosts];
+        memset(h, 0, sizeof(*h));
+        if (!mname_set_wire(&h->name, name->wire, name->len)) {
             return NULL;
         }
+        m->n_hosts++;
+        return h;
     }
+    for (i = 0; i < m->n_hosts && !h; i++) {
+        bool referenced = false;
+        for (j = 0; j < m->n_srvs; j++) {
+            if (mname_equal(&m->srvs[j].target, &m->hosts[i].name)) {
+                referenced = true;
+                break;
+            }
+        }
+        if (!referenced) {
+            h = &m->hosts[i];
+        }
+    }
+    if (!h) {
+        return NULL;
+    }
+    mname_free(&h->name);
     memset(h, 0, sizeof(*h));
-    h->name = *name;
+    if (!mname_set_wire(&h->name, name->wire, name->len)) {
+        return NULL;
+    }
     return h;
 }
 
 static void on_addr(oih_mdns_t *m, const dname_t *owner, const uint8_t *addr, bool v6)
 {
-    mdns_host_t *h = host_slot(m, owner);
+    mdns_host_t *h;
     int i;
+    /* 只记录已被本查询 SRV 引用的主机地址，避免局域网上无关设备的 A/AAAA 广播把 hosts 表填满。 */
+    if (!find_host_wire(m, owner->wire, owner->len) && !srv_references_host(m, owner)) {
+        return;
+    }
+    h = host_slot(m, owner);
     if (!h) {
         return;
     }
@@ -728,19 +854,15 @@ static cJSON *addr_array(const uint8_t *addrs, int n, size_t width, uint8_t fami
 
 int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array)
 {
-    struct {
-        char name[MDNS_MAX_WIRE * 4 + 8];
-        char host[MDNS_MAX_WIRE * 4 + 8];
-        char esc[1280]; /* 一条 TXT 最长 255 字节，转义后不超过 255×4 */
-    } *scratch;
+    char *tmp;
     int added = 0, i, k;
 
-    if (m->n_insts <= 0) {
+    if (!m || m->n_insts <= 0) {
         return 0;
     }
-    /* 三块转义缓冲合计约 3.3 KiB，放堆上避免在嵌入式处理线程栈上打穿栈保护。 */
-    scratch = malloc(sizeof(*scratch));
-    if (!scratch) {
+    /* 单块 1032 字节转义缓冲顺序复用于 name / host / txt，比先前 3.3 KiB 省下 2.3 KiB 片内堆。 */
+    tmp = (char *)malloc(MDNS_MAX_WIRE * 4 + 8);
+    if (!tmp) {
         return 0;
     }
 
@@ -754,44 +876,48 @@ int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array)
 
         if (m->enumerate) {
             /* 只有 PTR：名字是服务类型的全名（去掉末尾的点） */
-            dname_to_text(inst->name.wire, inst->name.len, scratch->name, sizeof(scratch->name));
+            dname_to_text(inst->name.wire, inst->name.len, tmp, MDNS_MAX_WIRE * 4 + 8);
         } else {
-            srv = find_srv(m, &inst->name);
+            srv = find_srv_wire(m, inst->name.wire, inst->name.len);
             if (srv) {
-                h = find_host(m, &srv->target);
+                h = find_host_wire(m, srv->target.wire, srv->target.len);
             }
             /* 与 zeroconf 一致：至少解析出一个地址的实例才返回 */
             if (!srv || !h || h->n4 + h->n6 == 0) {
                 continue;
             }
-            txt = find_txt(m, &inst->name);
+            txt = find_txt_wire(m, inst->name.wire, inst->name.len);
             /* 实例名 = 全名去掉 ".<service>.<domain>." */
-            if (dname_has_suffix(&inst->name, &m->qname, &prefix) && prefix > 0) {
-                dname_to_text(inst->name.wire, prefix, scratch->name, sizeof(scratch->name));
+            if (wire_has_suffix(inst->name.wire, inst->name.len, &m->qname, &prefix) && prefix > 0) {
+                dname_to_text(inst->name.wire, prefix, tmp, MDNS_MAX_WIRE * 4 + 8);
             } else {
-                dname_to_text(inst->name.wire, inst->name.len, scratch->name, sizeof(scratch->name));
+                dname_to_text(inst->name.wire, inst->name.len, tmp, MDNS_MAX_WIRE * 4 + 8);
             }
-            dname_to_text(srv->target.wire, srv->target.len, scratch->host, sizeof(scratch->host));
         }
-        nlen = strlen(scratch->name);
-        if (nlen > 0 && scratch->name[nlen - 1] == '.') {
-            scratch->name[nlen - 1] = '\0';
+        nlen = strlen(tmp);
+        if (nlen > 0 && tmp[nlen - 1] == '.') {
+            tmp[nlen - 1] = '\0';
         }
 
         o = cJSON_CreateObject();
         if (!o) {
             break;
         }
-        cJSON_AddStringToObject(o, "name", scratch->name);
+        cJSON_AddStringToObject(o, "name", tmp);
         cJSON_AddStringToObject(o, "type", m->service);
         cJSON_AddStringToObject(o, "domain", m->domain);
-        cJSON_AddStringToObject(o, "hostname", srv ? scratch->host : "");
+        if (srv) {
+            dname_to_text(srv->target.wire, srv->target.len, tmp, MDNS_MAX_WIRE * 4 + 8);
+            cJSON_AddStringToObject(o, "hostname", tmp);
+        } else {
+            cJSON_AddStringToObject(o, "hostname", "");
+        }
         cJSON_AddNumberToObject(o, "port", srv ? srv->port : 0);
         if (txt && txt->n > 0) {
             text = cJSON_CreateArray();
             for (k = 0; k < txt->n; k++) {
-                escape_text(txt->strs[k], scratch->esc, sizeof(scratch->esc), false);
-                cJSON_AddItemToArray(text, cJSON_CreateString(scratch->esc));
+                escape_text(txt->strs[k], tmp, MDNS_MAX_WIRE * 4 + 8, false);
+                cJSON_AddItemToArray(text, cJSON_CreateString(tmp));
             }
         } else {
             text = cJSON_CreateNull();
@@ -804,8 +930,213 @@ int oih_mdns_append_results(const oih_mdns_t *m, cJSON *array)
         cJSON_AddItemToArray(array, o);
         added++;
     }
-    free(scratch);
+    free(tmp);
     return added;
+}
+
+/* ---- 直接流式输出 models.MDNSResult JSON（不构造 cJSON 树，大幅降低片内峰值堆占用） ---- */
+
+static int emit_lit(int (*emit)(const char *, size_t, void *), void *user, const char *s)
+{
+    return emit(s, strlen(s), user);
+}
+
+static int emit_json_str(int (*emit)(const char *, size_t, void *), void *user, const char *s)
+{
+    static const char hex[] = "0123456789abcdef";
+    const char *p = s ? s : "";
+    const char *run = p;
+
+    if (emit("\"", 1, user) != 0) {
+        return -1;
+    }
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        char esc[6];
+        size_t elen = 0;
+        switch (c) {
+        case '"':  esc[0] = '\\'; esc[1] = '"';  elen = 2; break;
+        case '\\': esc[0] = '\\'; esc[1] = '\\'; elen = 2; break;
+        case '\b': esc[0] = '\\'; esc[1] = 'b';  elen = 2; break;
+        case '\f': esc[0] = '\\'; esc[1] = 'f';  elen = 2; break;
+        case '\n': esc[0] = '\\'; esc[1] = 'n';  elen = 2; break;
+        case '\r': esc[0] = '\\'; esc[1] = 'r';  elen = 2; break;
+        case '\t': esc[0] = '\\'; esc[1] = 't';  elen = 2; break;
+        default:
+            if (c < 0x20u) {
+                esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+                esc[4] = hex[(c >> 4) & 0x0Fu];
+                esc[5] = hex[c & 0x0Fu];
+                elen = 6;
+            }
+            break;
+        }
+        if (elen > 0) {
+            if (p > run && emit(run, (size_t)(p - run), user) != 0) {
+                return -1;
+            }
+            if (emit(esc, elen, user) != 0) {
+                return -1;
+            }
+            p++;
+            run = p;
+        } else {
+            p++;
+        }
+    }
+    if (p > run && emit(run, (size_t)(p - run), user) != 0) {
+        return -1;
+    }
+    return emit("\"", 1, user);
+}
+
+static int emit_addr_json_array(int (*emit)(const char *, size_t, void *), void *user, const uint8_t *addrs, int n,
+                                size_t width, uint8_t family)
+{
+    int i;
+    if (n <= 0) {
+        return emit("null", 4, user);
+    }
+    if (emit("[", 1, user) != 0) {
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        oih_addr_t a;
+        char text[64];
+        if (i > 0 && emit(",", 1, user) != 0) {
+            return -1;
+        }
+        memset(&a, 0, sizeof(a));
+        a.family = family;
+        memcpy(a.ip, addrs + (size_t)i * width, width);
+        if (emit_json_str(emit, user, oih_addr_ip_str(&a, text, sizeof(text))) != 0) {
+            return -1;
+        }
+    }
+    return emit("]", 1, user);
+}
+
+int oih_mdns_format_results_json(const oih_mdns_t *m, int (*emit)(const char *data, size_t len, void *user),
+                                 void *user, bool *first_item)
+{
+    char *tmp;
+    int added = 0, i, k;
+    bool first = first_item ? *first_item : true;
+
+    if (!m || !emit || m->n_insts <= 0) {
+        return 0;
+    }
+    tmp = (char *)malloc(MDNS_MAX_WIRE * 4 + 8);
+    if (!tmp) {
+        return -1;
+    }
+
+    for (i = 0; i < m->n_insts; i++) {
+        const mdns_inst_t *inst = &m->insts[i];
+        const mdns_srv_t *srv = NULL;
+        const mdns_txt_t *txt = NULL;
+        const mdns_host_t *h = NULL;
+        size_t prefix = 0, nlen;
+        char num[32];
+
+        if (m->enumerate) {
+            dname_to_text(inst->name.wire, inst->name.len, tmp, MDNS_MAX_WIRE * 4 + 8);
+        } else {
+            srv = find_srv_wire(m, inst->name.wire, inst->name.len);
+            if (srv) {
+                h = find_host_wire(m, srv->target.wire, srv->target.len);
+            }
+            if (!srv || !h || h->n4 + h->n6 == 0) {
+                continue;
+            }
+            txt = find_txt_wire(m, inst->name.wire, inst->name.len);
+            if (wire_has_suffix(inst->name.wire, inst->name.len, &m->qname, &prefix) && prefix > 0) {
+                dname_to_text(inst->name.wire, prefix, tmp, MDNS_MAX_WIRE * 4 + 8);
+            } else {
+                dname_to_text(inst->name.wire, inst->name.len, tmp, MDNS_MAX_WIRE * 4 + 8);
+            }
+        }
+        nlen = strlen(tmp);
+        if (nlen > 0 && tmp[nlen - 1] == '.') {
+            tmp[nlen - 1] = '\0';
+        }
+
+        if (!first && emit(",", 1, user) != 0) {
+            goto fail;
+        }
+        first = false;
+        if (emit_lit(emit, user, "{\"name\":") != 0 || emit_json_str(emit, user, tmp) != 0 ||
+            emit_lit(emit, user, ",\"type\":") != 0 || emit_json_str(emit, user, m->service) != 0 ||
+            emit_lit(emit, user, ",\"domain\":") != 0 || emit_json_str(emit, user, m->domain) != 0 ||
+            emit_lit(emit, user, ",\"hostname\":") != 0) {
+            goto fail;
+        }
+        if (srv) {
+            dname_to_text(srv->target.wire, srv->target.len, tmp, MDNS_MAX_WIRE * 4 + 8);
+            if (emit_json_str(emit, user, tmp) != 0) {
+                goto fail;
+            }
+        } else if (emit("\"\"", 2, user) != 0) {
+            goto fail;
+        }
+        snprintf(num, sizeof(num), ",\"port\":%d,\"text\":", srv ? (int)srv->port : 0);
+        if (emit_lit(emit, user, num) != 0) {
+            goto fail;
+        }
+        if (txt && txt->n > 0) {
+            if (emit("[", 1, user) != 0) {
+                goto fail;
+            }
+            for (k = 0; k < txt->n; k++) {
+                if (k > 0 && emit(",", 1, user) != 0) {
+                    goto fail;
+                }
+                escape_text(txt->strs[k], tmp, MDNS_MAX_WIRE * 4 + 8, false);
+                if (emit_json_str(emit, user, tmp) != 0) {
+                    goto fail;
+                }
+            }
+            if (emit("]", 1, user) != 0) {
+                goto fail;
+            }
+        } else if (emit("null", 4, user) != 0) {
+            goto fail;
+        }
+        snprintf(num, sizeof(num), ",\"ttl\":%lu,\"addripv4\":", (unsigned long)inst->ttl);
+        if (emit_lit(emit, user, num) != 0) {
+            goto fail;
+        }
+        if (h) {
+            if (emit_addr_json_array(emit, user, &h->v4[0][0], h->n4, 4, OIH_AF_INET) != 0) {
+                goto fail;
+            }
+        } else if (emit("null", 4, user) != 0) {
+            goto fail;
+        }
+        if (emit_lit(emit, user, ",\"addripv6\":") != 0) {
+            goto fail;
+        }
+        if (h) {
+            if (emit_addr_json_array(emit, user, &h->v6[0][0], h->n6, 16, OIH_AF_INET6) != 0) {
+                goto fail;
+            }
+        } else if (emit("null", 4, user) != 0) {
+            goto fail;
+        }
+        if (emit("}", 1, user) != 0) {
+            goto fail;
+        }
+        added++;
+    }
+    if (first_item) {
+        *first_item = first;
+    }
+    free(tmp);
+    return added;
+
+fail:
+    free(tmp);
+    return -1;
 }
 
 /* ---------------- Matter 发现结果（PROTOCOL §6.5） ---------------- */
@@ -906,7 +1237,7 @@ void oih_mdns_append_matter(const oih_mdns_t *m, cJSON *devices, const char *kin
     }
     for (i = 0; i < m->n_insts; i++) {
         const mdns_inst_t *inst = &m->insts[i];
-        const mdns_srv_t *srv = find_srv(m, &inst->name);
+        const mdns_srv_t *srv = find_srv_wire(m, inst->name.wire, inst->name.len);
         const mdns_host_t *h;
         const mdns_txt_t *txt;
         cJSON *obj, *existing, *addrs, *tmap;
@@ -914,10 +1245,10 @@ void oih_mdns_append_matter(const oih_mdns_t *m, cJSON *devices, const char *kin
         size_t prefix = 0;
         int a;
 
-        if (!srv || srv->port <= 0 || srv->port > 65535) {
+        if (!srv || srv->port == 0) {
             continue; /* 没有 SRV、不知道端口的实例不列出 */
         }
-        if (dname_has_suffix(&inst->name, &m->qname, &prefix) && prefix > 0) {
+        if (wire_has_suffix(inst->name.wire, inst->name.len, &m->qname, &prefix) && prefix > 0) {
             dname_to_plain(inst->name.wire, prefix, instance, sizeof(instance));
         } else {
             dname_to_plain(inst->name.wire, inst->name.len, instance, sizeof(instance));
@@ -927,8 +1258,8 @@ void oih_mdns_append_matter(const oih_mdns_t *m, cJSON *devices, const char *kin
             !oih_utf8_valid((const uint8_t *)host, strlen(host))) {
             continue;
         }
-        h = find_host(m, &srv->target);
-        txt = find_txt(m, &inst->name);
+        h = find_host_wire(m, srv->target.wire, srv->target.len);
+        txt = find_txt_wire(m, inst->name.wire, inst->name.len);
         obj = cJSON_CreateObject();
         addrs = cJSON_CreateArray();
         tmap = cJSON_CreateObject();
@@ -1005,10 +1336,10 @@ void oih_mdns_append_matter(const oih_mdns_t *m, cJSON *devices, const char *kin
 /* 在每块 IPv4 网卡上各发一份组播。不指定出口时 macOS 上 sendto(224.0.0.251) 会失败。 */
 static void send_mdns(oih_sock_t *sock, const oih_addr_t *group, const uint8_t *pkt, size_t len)
 {
-    oih_netif_addr_t ifs[16];
+    oih_netif_addr_t ifs[OIH_MDNS_MAX_IFADDRS];
     int n, i, sent = 0;
 
-    n = oih_pal_netif_addrs(ifs, 16);
+    n = oih_pal_netif_addrs(ifs, OIH_MDNS_MAX_IFADDRS);
     for (i = 0; i < n; i++) {
         if (ifs[i].addr.family != OIH_AF_INET) {
             continue;
@@ -1042,10 +1373,10 @@ static void send_mdns(oih_sock_t *sock, const oih_addr_t *group, const uint8_t *
 
 static int join_mdns(oih_sock_t *sock, const oih_addr_t *group)
 {
-    oih_netif_addr_t ifs[16];
+    oih_netif_addr_t ifs[OIH_MDNS_MAX_IFADDRS];
     int n, i, joined = 0;
 
-    n = oih_pal_netif_addrs(ifs, 16);
+    n = oih_pal_netif_addrs(ifs, OIH_MDNS_MAX_IFADDRS);
     for (i = 0; i < n; i++) {
         if (ifs[i].addr.family != OIH_AF_INET) {
             continue;
@@ -1065,8 +1396,8 @@ static int join_mdns(oih_sock_t *sock, const oih_addr_t *group)
 /* 本机是否有可用于链路本地组播（ff02::fb）的 IPv6 非回环接口 */
 static bool has_ipv6_link_local(void)
 {
-    oih_netif_addr_t ifs[16];
-    int n = oih_pal_netif_addrs(ifs, 16), i;
+    oih_netif_addr_t ifs[OIH_MDNS_MAX_IFADDRS];
+    int n = oih_pal_netif_addrs(ifs, OIH_MDNS_MAX_IFADDRS), i;
 
     for (i = 0; i < n; i++) {
         uint32_t scope;
@@ -1087,16 +1418,16 @@ static bool has_ipv6_link_local(void)
 /* Matter 设备经常只在 IPv6 链路本地组播（ff02::fb）上应答。 */
 static void send_mdns_v6(oih_sock_t *sock, const uint8_t *pkt, size_t len)
 {
-    oih_netif_addr_t ifs[16];
+    oih_netif_addr_t ifs[OIH_MDNS_MAX_IFADDRS];
     oih_addr_t group;
-    uint32_t seen[16];
+    uint32_t seen[OIH_MDNS_MAX_IFADDRS];
     int n, i, nseen = 0;
 
     if (!sock || oih_addr_parse("ff02::fb", MDNS_PORT, &group) != OIH_OK) {
         return;
     }
-    n = oih_pal_netif_addrs(ifs, 16);
-    for (i = 0; i < n && nseen < 16; i++) {
+    n = oih_pal_netif_addrs(ifs, OIH_MDNS_MAX_IFADDRS);
+    for (i = 0; i < n && nseen < OIH_MDNS_MAX_IFADDRS; i++) {
         uint32_t scope;
         int k;
         if (ifs[i].loopback || ifs[i].addr.family != OIH_AF_INET6) {
@@ -1133,6 +1464,8 @@ typedef struct browse_wait {
     uint64_t deadline;
     uint64_t next_query;
     uint64_t next_followup;
+    oih_mdns_abort_fn abort_fn;
+    void *abort_user;
     int done;
     int rc;
     struct browse_wait *next;
@@ -1180,7 +1513,7 @@ static void waiter_unlink(browse_wait_t *me)
     }
 }
 
-/* 调用者持有 s_br.mx。到点的查找标成完成并唤醒；返回还没到点的条数。 */
+/* 调用者持有 s_br.mx。到点或被中断的查找标成完成并唤醒；返回还没完成的条数。 */
 static int expire_waiters(uint64_t now)
 {
     browse_wait_t *w;
@@ -1190,17 +1523,61 @@ static int expire_waiters(uint64_t now)
         if (w->done) {
             continue;
         }
-        if (now >= w->deadline) {
+        if (w->abort_fn && w->abort_fn(w->abort_user)) {
+            w->rc = -1;
+            w->done = 1;
+            woke = 1;
+        } else if (now >= w->deadline) {
             w->done = 1;
             woke = 1;
         } else {
             active++;
         }
     }
-    if (woke) {
+    if (woke && s_br.cv) {
         oih_cond_broadcast(s_br.cv);
     }
     return active;
+}
+
+void oih_mdns_browse_abort_all(void)
+{
+    oih_mutex_t *mx = __atomic_load_n(&s_br.mx, __ATOMIC_ACQUIRE);
+    browse_wait_t *w;
+    int active = 0;
+    bool woke = false;
+
+    if (!mx) {
+        return;
+    }
+    oih_mutex_lock(mx);
+    for (w = s_br.waiters; w; w = w->next) {
+        if (w->done) {
+            continue;
+        }
+        if (w->abort_fn && w->abort_fn(w->abort_user)) {
+            w->rc = -1;
+            w->done = 1;
+            woke = true;
+        } else {
+            active++;
+        }
+    }
+    if (woke) {
+        if (s_br.cv) {
+            oih_cond_broadcast(s_br.cv);
+        }
+        /* 若已无未中断的等待者，立刻 shutdown 共享套接字以立即唤醒阻塞中的 recvfrom 并关闭回收。 */
+        if (active == 0) {
+            if (s_br.v4) {
+                oih_sock_shutdown(s_br.v4);
+            }
+            if (s_br.v6) {
+                oih_sock_shutdown(s_br.v6);
+            }
+        }
+    }
+    oih_mutex_unlock(mx);
 }
 
 static void finish_waiters(int rc)
@@ -1210,30 +1587,42 @@ static void finish_waiters(int rc)
     oih_mutex_lock(s_br.mx);
     for (w = s_br.waiters; w; w = w->next) {
         if (!w->done) {
-            w->rc = rc;
+            w->rc = (w->abort_fn && w->abort_fn(w->abort_user)) ? -1 : rc;
             w->done = 1;
         }
     }
     s_br.pumping = 0;
-    oih_cond_broadcast(s_br.cv);
+    if (s_br.cv) {
+        oih_cond_broadcast(s_br.cv);
+    }
     oih_mutex_unlock(s_br.mx);
 }
 
 static void session_close(void)
 {
-    if (s_br.v4) {
-        oih_sock_shutdown(s_br.v4);
-        oih_sock_close(s_br.v4);
-        s_br.v4 = NULL;
-    }
-    if (s_br.v6) {
-        oih_sock_shutdown(s_br.v6);
-        oih_sock_close(s_br.v6);
-        s_br.v6 = NULL;
-    }
-    free(s_br.buf);
+    oih_sock_t *v4, *v6;
+    uint8_t *buf;
+
+    /* 先在 s_br.mx 下清空指针再 close，保证并发的 oih_mdns_browse_abort_all() 不会触碰已释放套接字。 */
+    oih_mutex_lock(s_br.mx);
+    v4 = s_br.v4;
+    v6 = s_br.v6;
+    buf = s_br.buf;
+    s_br.v4 = NULL;
+    s_br.v6 = NULL;
     s_br.buf = NULL;
     s_br.ready = false;
+    oih_mutex_unlock(s_br.mx);
+
+    if (v4) {
+        oih_sock_shutdown(v4);
+        oih_sock_close(v4);
+    }
+    if (v6) {
+        oih_sock_shutdown(v6);
+        oih_sock_close(v6);
+    }
+    free(buf);
 }
 
 static int session_open(void)
@@ -1242,19 +1631,19 @@ static int session_open(void)
     oih_addr_t group, bind5353;
     browse_wait_t *w;
     uint8_t *buf;
-    uint64_t now;
-    int prepare_ms = 1;
+    uint64_t now, prep_deadline;
+    int prepare_ms = 1, active;
     bool need_v6 = has_ipv6_link_local();
     int want = need_v6 ? 2 : 1;
-    bool legacy = false;
+    bool legacy = false, prepared = false;
 
-    buf = (uint8_t *)malloc(MDNS_MAX_PKT);
-    if (!buf || oih_addr_parse(MDNS_GROUP, MDNS_PORT, &group) != OIH_OK) {
-        free(buf);
-        return 0;
-    }
     oih_mutex_lock(s_br.mx);
     now = oih_pal_now_ms();
+    active = expire_waiters(now);
+    if (active == 0) {
+        oih_mutex_unlock(s_br.mx);
+        return 0;
+    }
     for (w = s_br.waiters; w; w = w->next) {
         if (!w->done && w->deadline > now) {
             int left = (int)(w->deadline - now);
@@ -1264,13 +1653,43 @@ static int session_open(void)
         }
     }
     oih_mutex_unlock(s_br.mx);
+
+    if (oih_addr_parse(MDNS_GROUP, MDNS_PORT, &group) != OIH_OK) {
+        return 0;
+    }
     if (prepare_ms > 30000) {
         prepare_ms = 30000;
     }
-    /* 有可用的 IPv6 链路本地接口时才预留并打开 IPv6 套接字；先一起预留，避免只拿到一个再卡住。 */
-    oih_pal_socket_purpose("mDNS 查询");
-    if (!oih_pal_socket_prepare(want, prepare_ms)) {
-        free(buf);
+    /* 分短片等待套接字名额，确保被其他请求抢占时能在 50 ms 内立即放弃，不干等整段 prepare_ms。 */
+    prep_deadline = now + (uint64_t)prepare_ms;
+    for (;;) {
+        uint64_t t = oih_pal_now_ms();
+        int slice;
+        oih_mutex_lock(s_br.mx);
+        active = expire_waiters(t);
+        oih_mutex_unlock(s_br.mx);
+        if (active == 0) {
+            return 0;
+        }
+        slice = t < prep_deadline ? (int)(prep_deadline - t) : 1;
+        if (slice > 50) {
+            slice = 50;
+        }
+        oih_pal_socket_purpose("mDNS 查询");
+        if (oih_pal_socket_prepare(want, slice)) {
+            prepared = true;
+            break;
+        }
+        if (oih_pal_now_ms() >= prep_deadline) {
+            break;
+        }
+    }
+    if (!prepared) {
+        return 0;
+    }
+    buf = (uint8_t *)malloc(MDNS_MAX_PKT);
+    if (!buf) {
+        oih_pal_socket_cancel(want);
         return 0;
     }
     /* 优先绑 5353 并加入组播组：很多应答（包括 macOS 的 mDNSResponder）只组播回 5353，
@@ -1305,12 +1724,25 @@ static int session_open(void)
         free(buf);
         return 0;
     }
+    oih_mutex_lock(s_br.mx);
+    if (expire_waiters(oih_pal_now_ms()) == 0) {
+        oih_mutex_unlock(s_br.mx);
+        if (v4) {
+            oih_sock_close(v4);
+        }
+        if (v6) {
+            oih_sock_close(v6);
+        }
+        free(buf);
+        return 0;
+    }
     s_br.v4 = v4;
     s_br.v6 = v6;
     s_br.buf = buf;
     s_br.group = group;
     s_br.legacy = legacy;
     s_br.ready = true;
+    oih_mutex_unlock(s_br.mx);
     return 1;
 }
 
@@ -1382,23 +1814,37 @@ static void feed_waiters(const uint8_t *buf, int n)
     }
 }
 
-static void recv_session(oih_sock_t **sock, int wait_ms)
+static void recv_session(oih_sock_t **slot, int wait_ms)
 {
+    oih_sock_t *sock;
+    uint8_t *buf;
     int got;
 
-    if (!*sock || wait_ms <= 0 || !s_br.buf) {
+    oih_mutex_lock(s_br.mx);
+    sock = *slot;
+    buf = s_br.buf;
+    oih_mutex_unlock(s_br.mx);
+    if (!sock || wait_ms <= 0 || !buf) {
         return;
     }
-    got = oih_sock_recvfrom(*sock, s_br.buf, MDNS_MAX_PKT, NULL, wait_ms);
+    got = oih_sock_recvfrom(sock, buf, MDNS_MAX_PKT, NULL, wait_ms);
     if (got == OIH_ERR) {
-        oih_sock_shutdown(*sock);
-        oih_sock_close(*sock);
-        *sock = NULL;
+        oih_sock_t *dead = NULL;
+        oih_mutex_lock(s_br.mx);
+        if (*slot == sock) {
+            dead = *slot;
+            *slot = NULL;
+        }
+        oih_mutex_unlock(s_br.mx);
+        if (dead) {
+            oih_sock_shutdown(dead);
+            oih_sock_close(dead);
+        }
         return;
     }
     if (got > 0) {
         oih_mutex_lock(s_br.mx);
-        feed_waiters(s_br.buf, got);
+        feed_waiters(buf, got);
         oih_mutex_unlock(s_br.mx);
     }
 }
@@ -1409,6 +1855,7 @@ static void browse_pump(browse_wait_t *self)
     for (;;) {
         uint64_t now;
         int active, wait, half;
+        bool has_v6;
 
         oih_mutex_lock(s_br.mx);
         now = oih_pal_now_ms();
@@ -1427,7 +1874,7 @@ static void browse_pump(browse_wait_t *self)
             return;
         }
         if (self->done) {
-            /* 自己的时间到了，套接字留给还没查完的那几次。 */
+            /* 自己的时间到了或已被中断，套接字留给还没查完的那几次。 */
             s_br.pumping = 0;
             oih_cond_broadcast(s_br.cv);
             oih_mutex_unlock(s_br.mx);
@@ -1459,29 +1906,33 @@ static void browse_pump(browse_wait_t *self)
         if (wait < 1) {
             wait = 1;
         }
+        has_v6 = s_br.v6 != NULL;
         oih_mutex_unlock(s_br.mx);
 
-        half = s_br.v6 ? wait / 2 : wait;
+        half = has_v6 ? wait / 2 : wait;
         if (half < 1) {
             half = 1;
         }
         recv_session(&s_br.v4, half);
-        if (s_br.v6) {
+        if (has_v6) {
             int left = wait - half;
             if (left < 1) {
                 left = 1;
             }
             recv_session(&s_br.v6, left);
         }
+        oih_mutex_lock(s_br.mx);
         if (!s_br.v4 && !s_br.v6) {
+            oih_mutex_unlock(s_br.mx);
             session_close();
-            finish_waiters(1); /* 套接字中途没了，已经查过的时间算数 */
+            finish_waiters(1); /* 套接字中途没了（含被抢占中断），已中断的保持 rc=-1 */
             return;
         }
+        oih_mutex_unlock(s_br.mx);
     }
 }
 
-int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
+int oih_mdns_browse_many_ex(oih_mdns_t **browsers, int n, int duration_ms, oih_mdns_abort_fn abort_fn, void *abort_user)
 {
     browse_wait_t me;
     oih_mutex_t *mx;
@@ -1489,6 +1940,9 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
 
     if (n <= 0 || duration_ms <= 0) {
         return 0;
+    }
+    if (abort_fn && abort_fn(abort_user)) {
+        return -1;
     }
     if (duration_ms > 30000) {
         duration_ms = 30000;
@@ -1500,6 +1954,8 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
     memset(&me, 0, sizeof(me));
     me.browsers = browsers;
     me.n = n;
+    me.abort_fn = abort_fn;
+    me.abort_user = abort_user;
     me.rc = 1;
     oih_mutex_lock(mx);
     if (!s_br.cv) {
@@ -1508,6 +1964,10 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
     if (!s_br.cv) {
         oih_mutex_unlock(mx);
         return 0;
+    }
+    if (abort_fn && abort_fn(abort_user)) {
+        oih_mutex_unlock(mx);
+        return -1;
     }
     me.deadline = oih_pal_now_ms() + (uint64_t)duration_ms;
     me.next_followup = oih_pal_now_ms() + 100;
@@ -1527,6 +1987,11 @@ int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
     rc = me.rc;
     oih_mutex_unlock(mx);
     return rc;
+}
+
+int oih_mdns_browse_many(oih_mdns_t **browsers, int n, int duration_ms)
+{
+    return oih_mdns_browse_many_ex(browsers, n, duration_ms, NULL, NULL);
 }
 
 int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJSON *array)

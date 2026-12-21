@@ -396,6 +396,132 @@ static void test_browse_coalesce(void)
     CHECK(long_one.done_at - t0 < 1300);
 }
 
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} str_acc_t;
+
+static int acc_emit(const char *s, size_t n, void *user)
+{
+    str_acc_t *a = (str_acc_t *)user;
+    if (a->len + n + 1 > a->cap) {
+        size_t ncap = a->cap ? a->cap * 2 : 256u;
+        char *p;
+        while (ncap < a->len + n + 1) {
+            ncap *= 2;
+        }
+        p = (char *)realloc(a->buf, ncap);
+        if (!p) {
+            return -1;
+        }
+        a->buf = p;
+        a->cap = ncap;
+    }
+    memcpy(a->buf + a->len, s, n);
+    a->len += n;
+    a->buf[a->len] = '\0';
+    return 0;
+}
+
+/* 流式 JSON 输出必须与 cJSON 路径逐字节一致；且局域网无关主机的 A/AAAA 不得污染结果。 */
+static void test_format_json_and_filter_unrelated(void)
+{
+    static const char *const alien_host[] = { "alien-printer", "local", NULL };
+    oih_mdns_t *m = oih_mdns_new("_http._tcp", "local");
+    pkt_t alien, p;
+    cJSON *arr = cJSON_CreateArray();
+    char *expected;
+    str_acc_t acc;
+    bool first = true;
+    size_t rd;
+
+    REQUIRE(m && arr);
+    /* 先塞入大量无关主机的 A 记录：不匹配任何 SRV 目标时应被忽略 */
+    begin_response(&alien, 1, 0);
+    put_name(&alien, alien_host, -1);
+    rd = rr_header(&alien, 1, 120);
+    put8(&alien, 10);
+    put8(&alien, 9);
+    put8(&alien, 8);
+    put8(&alien, 7);
+    rr_end(&alien, rd);
+    oih_mdns_input(m, alien.buf, alien.len);
+
+    build_full_response(&p, true);
+    oih_mdns_input(m, p.buf, p.len);
+
+    CHECK(oih_mdns_append_results(m, arr) == 1);
+    expected = cJSON_PrintUnformatted(arr);
+    REQUIRE(expected != NULL);
+
+    memset(&acc, 0, sizeof(acc));
+    REQUIRE(acc_emit("[", 1, &acc) == 0);
+    CHECK(oih_mdns_format_results_json(m, acc_emit, &acc, &first) == 1);
+    CHECK(!first);
+    REQUIRE(acc_emit("]", 1, &acc) == 0);
+    CHECK(strcmp(acc.buf, expected) == 0);
+
+    free(acc.buf);
+    free(expected);
+    cJSON_Delete(arr);
+    oih_mdns_free(m);
+}
+
+/* oih_mdns_browse_many_ex 收到中止信号并调用 oih_mdns_browse_abort_all() 后必须毫秒级退出。 */
+struct abort_arg {
+    int ms;
+    int rc;
+    uint64_t done_at;
+    int flag;
+};
+
+static bool check_abort_flag(void *user)
+{
+    return __atomic_load_n(&((struct abort_arg *)user)->flag, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void browse_abortable(void *arg)
+{
+    struct abort_arg *a = (struct abort_arg *)arg;
+    oih_mdns_t *m = oih_mdns_new("_oih-abort._tcp", "local");
+
+    a->rc = m ? oih_mdns_browse_many_ex(&m, 1, a->ms, check_abort_flag, a) : 0;
+    a->done_at = oih_pal_now_ms();
+    oih_mdns_free(m);
+}
+
+static void test_browse_abort(void)
+{
+    struct abort_arg a;
+    oih_thread_t *th;
+    uint64_t t0;
+    oih_mdns_t *m;
+
+    /* 1. 预先已置中止标记：立刻返回 -1，不开套接字 */
+    memset(&a, 0, sizeof(a));
+    a.flag = 1;
+    m = oih_mdns_new("_oih-abort._tcp", "local");
+    REQUIRE(m != NULL);
+    t0 = oih_pal_now_ms();
+    CHECK(oih_mdns_browse_many_ex(&m, 1, 5000, check_abort_flag, &a) == -1);
+    CHECK(oih_pal_now_ms() - t0 < 100);
+    oih_mdns_free(m);
+
+    /* 2. 浏览中途被其他请求抢占：5 秒浏览在几百毫秒内立即返回 -1 */
+    memset(&a, 0, sizeof(a));
+    a.ms = 5000;
+    t0 = oih_pal_now_ms();
+    th = oih_thread_create(browse_abortable, &a, 32768);
+    REQUIRE(th != NULL);
+    oih_pal_sleep_ms(80);
+    __atomic_store_n(&a.flag, 1, __ATOMIC_RELEASE);
+    oih_mdns_browse_abort_all();
+    oih_thread_join(th);
+    CHECK(a.rc == -1);
+    CHECK(a.done_at - t0 < 800);
+}
+
 int main(void)
 {
     test_init();
@@ -405,5 +531,7 @@ int main(void)
     RUN(test_enumerate);
     RUN(test_malformed);
     RUN(test_browse_coalesce);
+    RUN(test_format_json_and_filter_unrelated);
+    RUN(test_browse_abort);
     TEST_MAIN_END();
 }

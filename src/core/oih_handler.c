@@ -95,6 +95,7 @@ static void join_and_destroy(oih_gateway_t *gw, oih_stream_t *io, oih_stream_t *
     oih_pump_t *pump = oih_pump_start(io, target, buf_to_target, buf_from_target, 0);
 
     oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
+    oih_gw_non_mdns_end(gw, resv);
     if (pump) {
         oih_pump_run(pump);
     }
@@ -474,7 +475,9 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
                 OIH_LOGW(TAG, "工作连接跳转次数过多，放弃");
                 return;
             }
+            oih_gw_non_mdns_begin(gw, resv, 300);
             io = new_work_conn(gw, srv);
+            oih_gw_non_mdns_end(gw, resv);
             if (!io) {
                 return;
             }
@@ -486,48 +489,54 @@ void oih_handle_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, i
             OIH_LOGW(TAG, "未提供的能力: %s", m.type);
             log_disabled(gw, &m);
             oih_stream_destroy(io);
-        } else if (oih_msg_is(&m, OIH_MT_CONNECT_TCP)) {
-            do_connect_tcp(gw, io, &m, resv);
-        } else if (oih_msg_is(&m, OIH_MT_CONNECT_STCP)) {
-            do_connect_stcp(gw, io, &m, resv);
-        } else if (oih_msg_is(&m, OIH_MT_CONNECT_UDP)) {
-            do_connect_udp(gw, io, &m, resv);
-        } else if (oih_msg_is(&m, OIH_MT_CONNECT_WS)) {
-            do_connect_ws(gw, io, &m, false, resv);
-        } else if (oih_msg_is(&m, OIH_MT_CONNECT_WSS)) {
-            do_connect_ws(gw, io, &m, true, resv);
-        } else if (oih_msg_is(&m, OIH_MT_CONNECT_SERIAL)) {
-            do_connect_serial(gw, io, &m, resv);
-#if defined(OIH_ENABLE_SSH) && OIH_ENABLE_SSH
-        } else if (oih_msg_is(&m, OIH_MT_CONNECT_SSH)) {
-            do_connect_ssh(gw, io, &m, resv);
-#endif
         } else if (oih_msg_is(&m, OIH_MT_NEW_SERVICE)) {
+            /* NewService 在 oih_service_handle 内解析 Type 后决定是否抢占 mDNSFind。 */
             oih_service_handle(gw, srv, io, &m, depth, resv);
-        } else if (oih_msg_is(&m, OIH_MT_NEW_SUB_SESSION)) {
-            oih_msg_free(&m);
-            do_sub_session(gw, srv, io, depth, resv);
         } else if (oih_msg_is(&m, OIH_MT_PING)) {
             if (oih_msg_write(io, OIH_MT_PONG, NULL) != 0) {
                 OIH_LOGW(TAG, "发送Pong失败");
             }
             oih_stream_destroy(io);
-        } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_SERVER)) {
-            oih_p2p_handle(gw, srv, io, &m, true, depth, resv);
-        } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_CLIENT)) {
-            oih_p2p_handle(gw, srv, io, &m, false, depth, resv);
-        } else if (oih_msg_is(&m, OIH_MT_CHECK_STATUS_REQUEST)) {
-            /* 端口探测只做短连接不建数据泵，归还 stream_need 预留免卡并发流 */
-            oih_gw_mem_hold(gw, resv, 0);
-            oih_check_status_handle(gw, io, &m);
-        } else if (oih_msg_is(&m, OIH_MT_DELETE_GATEWAY_JWT)) {
-            oih_msg_free(&m);
-            do_delete_jwt(gw, srv, io);
         } else {
-            /* 不该出现在网关侧的消息类型：关流 */
-            OIH_LOGW(TAG, "不支持的消息类型: %s", m.type);
-            oih_stream_destroy(io);
+            /* 其他所有类型的请求：无 PSRAM 下立刻中断在途 mDNSFind 并回收资源供本请求使用。 */
+            oih_gw_non_mdns_begin(gw, resv, 300);
+            if (oih_msg_is(&m, OIH_MT_CONNECT_TCP)) {
+                do_connect_tcp(gw, io, &m, resv);
+            } else if (oih_msg_is(&m, OIH_MT_CONNECT_STCP)) {
+                do_connect_stcp(gw, io, &m, resv);
+            } else if (oih_msg_is(&m, OIH_MT_CONNECT_UDP)) {
+                do_connect_udp(gw, io, &m, resv);
+            } else if (oih_msg_is(&m, OIH_MT_CONNECT_WS)) {
+                do_connect_ws(gw, io, &m, false, resv);
+            } else if (oih_msg_is(&m, OIH_MT_CONNECT_WSS)) {
+                do_connect_ws(gw, io, &m, true, resv);
+            } else if (oih_msg_is(&m, OIH_MT_CONNECT_SERIAL)) {
+                do_connect_serial(gw, io, &m, resv);
+#if defined(OIH_ENABLE_SSH) && OIH_ENABLE_SSH
+            } else if (oih_msg_is(&m, OIH_MT_CONNECT_SSH)) {
+                do_connect_ssh(gw, io, &m, resv);
+#endif
+            } else if (oih_msg_is(&m, OIH_MT_NEW_SUB_SESSION)) {
+                oih_msg_free(&m);
+                do_sub_session(gw, srv, io, depth, resv);
+            } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_SERVER)) {
+                oih_p2p_handle(gw, srv, io, &m, true, depth, resv);
+            } else if (oih_msg_is(&m, OIH_MT_REQ_P2P_AS_CLIENT)) {
+                oih_p2p_handle(gw, srv, io, &m, false, depth, resv);
+            } else if (oih_msg_is(&m, OIH_MT_CHECK_STATUS_REQUEST)) {
+                /* 端口探测只做短连接不建数据泵，归还 stream_need 预留免卡并发流 */
+                oih_gw_mem_hold(gw, resv, 0);
+                oih_check_status_handle(gw, io, &m);
+            } else if (oih_msg_is(&m, OIH_MT_DELETE_GATEWAY_JWT)) {
+                oih_msg_free(&m);
+                do_delete_jwt(gw, srv, io);
+            } else {
+                /* 不该出现在网关侧的消息类型：关流 */
+                OIH_LOGW(TAG, "不支持的消息类型: %s", m.type);
+                oih_stream_destroy(io);
+            }
         }
+        oih_gw_non_mdns_end(gw, resv);
         oih_msg_free(&m);
         return;
     }

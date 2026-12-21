@@ -89,10 +89,17 @@ struct oih_gateway {
 
     oih_server_t *servers;
     bool stopping;
+    bool stopping_atomic; /* 与 stopping 同步，供无锁中断回调读取 */
     /* oih_gateway_reconnect 每次加一。登录线程拿它和拨号前的值比较：
      * 变了就丢掉还绑在旧路径上的连接，并且不等断线退避。 */
     uint32_t net_kick;
     int n_threads; /* 存活的服务器线程与处理线程数 */
+
+    /* 无外置 PSRAM 受限模式下对 mDNSFind 浏览的并发限制与抢占（受 mx 保护；mdns_preempt_gen 同时原子访问） */
+    uint32_t mdns_preempt_gen;    /* 收到其他类型请求或内存闸门受阻时原子递增，立即中断在途 mDNSFind */
+    int mdns_active;              /* 当前正在执行的 mDNSFind 数量（无 PSRAM 下最多 1 个） */
+    int non_mdns_busy;            /* 正在启动/建连/执行短 RPC 的非 mDNS 请求数量 */
+    uint64_t mdns_yield_until_ms; /* 发生抢占后的短保护窗口，避免客户端连续 mDNSFind 立刻回抢内存 */
 
     /* 存活的 yamux 会话注册表：停止、重连或删除服务器时逐个 shutdown */
     oih_session_rec_t *sessions;
@@ -151,7 +158,30 @@ bool oih_server_last_ip(oih_server_t *srv, char *out, size_t cap);
 typedef struct {
     size_t bytes;
     bool held;
+    bool non_mdns_busy; /* 已计入 gw->non_mdns_busy，进入稳态转发/会话或流结束时归还 */
 } oih_mem_resv_t;
+
+/* 是否处于无外置 PSRAM 的片内受限模式（桌面与带 PSRAM 板子恒为 false）。 */
+static inline bool oih_gw_is_no_psram(const oih_gateway_t *gw)
+{
+    return gw && ((gw->cfg.mem.available && !oih_pal_queue_external()) || gw->cfg.single_work_session);
+}
+
+/* 非 mDNS 请求到来时调用（仅无 PSRAM 生效）：记入 non_mdns_busy 并立刻中断所有在途 mDNSFind，
+ * 最多等待 wait_ms 毫秒让其释放套接字与堆内存。 */
+void oih_gw_non_mdns_begin(oih_gateway_t *gw, oih_mem_resv_t *resv, int wait_ms);
+/* 非 mDNS 请求进入稳态转发/会话或结束时调用：解除 non_mdns_busy（幂等）。 */
+void oih_gw_non_mdns_end(oih_gateway_t *gw, oih_mem_resv_t *resv);
+/* 主动中断所有在途 mDNSFind 并等待其释放资源（至多 wait_ms 毫秒）。 */
+void oih_gw_preempt_mdns(oih_gateway_t *gw, int wait_ms);
+
+/* mDNSFind 进入登记：允许执行时写入当前抢占代际 *gen_out 并返回 true；
+ * 若被其他类型请求抢占、已有并发 mDNSFind 或片内余量不足则返回 false（*why_out 写明原因）。 */
+bool oih_gw_mdns_enter(oih_gateway_t *gw, uint32_t *gen_out, const char **why_out);
+/* 无锁检查本次 mDNSFind 是否已被抢占或网关正在停止（可安全用于 oih_mdns_browse_many_ex 回调）。 */
+bool oih_gw_mdns_aborted(const oih_gateway_t *gw, uint32_t gen);
+/* mDNSFind 退出登记：在释放完浏览状态、结果缓冲与流之后调用，立即唤醒等待中的其他请求。 */
+void oih_gw_mdns_leave(oih_gateway_t *gw);
 
 /* 一条新流开工之前调用。内存够（或没设闸门）时返回 true，*resv 是为它记下的预留（没设闸门为 0）；
  * 不够就等，直到够了、流到达后满了 wait_ms、流已作废（被复位、会话关闭）或网关停止，

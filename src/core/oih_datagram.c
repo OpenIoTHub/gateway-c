@@ -558,6 +558,7 @@ bool oih_datagram_serve(oih_gateway_t *gw, oih_stream_t *io, const char *config,
     }
     if (resv) {
         oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
+        oih_gw_non_mdns_end(gw, resv);
     }
     /* 能力参数 bind（§6.4）：Result 总带 IPv4 套接字实际的端口；没有 IPv4 套接字时只能是 {} */
     if (d->v4 && oih_sock_local_addr(d->v4, &local) == OIH_OK) {

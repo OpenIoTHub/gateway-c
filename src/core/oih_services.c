@@ -541,48 +541,177 @@ static SVC_NOINLINE void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, cons
 
 /* ---------------- mDNSFind ---------------- */
 
-static cJSON *string_array(char **items, int n)
+/* 紧凑动态 JSON 文本缓冲：mDNSFind 直接流式拼出 JSON 数组文本，不再构造整棵 cJSON 树，
+ * 配合零堆分配的 oih_msg_write_json_response，把峰值片内堆占用从数十 KiB 压到数 KiB。 */
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+    bool oom;
+} mdns_jbuf_t;
+
+static int jb_emit(const char *s, size_t n, void *user)
 {
-    cJSON *arr;
+    mdns_jbuf_t *jb = (mdns_jbuf_t *)user;
+    if (jb->oom) {
+        return -1;
+    }
+    if (jb->len + n + 1 > jb->cap) {
+        size_t ncap = jb->cap ? jb->cap * 2 : 256u;
+        char *p;
+        while (ncap < jb->len + n + 1) {
+            if (ncap > (size_t)1u << 26) {
+                jb->oom = true;
+                return -1;
+            }
+            ncap *= 2;
+        }
+        p = (char *)realloc(jb->data, ncap);
+        if (!p) {
+            jb->oom = true;
+            return -1;
+        }
+        jb->data = p;
+        jb->cap = ncap;
+    }
+    if (n > 0) {
+        memcpy(jb->data + jb->len, s, n);
+        jb->len += n;
+    }
+    jb->data[jb->len] = '\0';
+    return 0;
+}
+
+static int jb_lit(mdns_jbuf_t *jb, const char *s)
+{
+    return jb_emit(s, strlen(s), jb);
+}
+
+static int jb_str(mdns_jbuf_t *jb, const char *s)
+{
+    static const char hex[] = "0123456789abcdef";
+    const char *p = s ? s : "";
+    const char *run = p;
+
+    if (jb_emit("\"", 1, jb) != 0) {
+        return -1;
+    }
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        char esc[6];
+        size_t elen = 0;
+        switch (c) {
+        case '"':  esc[0] = '\\'; esc[1] = '"';  elen = 2; break;
+        case '\\': esc[0] = '\\'; esc[1] = '\\'; elen = 2; break;
+        case '\b': esc[0] = '\\'; esc[1] = 'b';  elen = 2; break;
+        case '\f': esc[0] = '\\'; esc[1] = 'f';  elen = 2; break;
+        case '\n': esc[0] = '\\'; esc[1] = 'n';  elen = 2; break;
+        case '\r': esc[0] = '\\'; esc[1] = 'r';  elen = 2; break;
+        case '\t': esc[0] = '\\'; esc[1] = 't';  elen = 2; break;
+        default:
+            if (c < 0x20u) {
+                esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+                esc[4] = hex[(c >> 4) & 0x0Fu];
+                esc[5] = hex[c & 0x0Fu];
+                elen = 6;
+            }
+            break;
+        }
+        if (elen > 0) {
+            if (p > run && jb_emit(run, (size_t)(p - run), jb) != 0) {
+                return -1;
+            }
+            if (jb_emit(esc, elen, jb) != 0) {
+                return -1;
+            }
+            p++;
+            run = p;
+        } else {
+            p++;
+        }
+    }
+    if (p > run && jb_emit(run, (size_t)(p - run), jb) != 0) {
+        return -1;
+    }
+    return jb_emit("\"", 1, jb);
+}
+
+static int jb_str_array(mdns_jbuf_t *jb, char **items, int n)
+{
     int i;
     if (n <= 0 || !items) {
-        return cJSON_CreateNull(); /* 与 Go 的 nil 切片一致 */
+        return jb_emit("null", 4, jb); /* 与 Go 的 nil 切片一致 */
     }
-    arr = cJSON_CreateArray();
+    if (jb_emit("[", 1, jb) != 0) {
+        return -1;
+    }
     for (i = 0; i < n; i++) {
-        cJSON_AddItemToArray(arr, cJSON_CreateString(items[i] ? items[i] : ""));
+        if (i > 0 && jb_emit(",", 1, jb) != 0) {
+            return -1;
+        }
+        if (jb_str(jb, items[i] ? items[i] : "") != 0) {
+            return -1;
+        }
     }
-    return arr;
+    return jb_emit("]", 1, jb);
 }
 
-/* 一条 models.MDNSResult */
-static cJSON *mdns_result(const char *name, const char *type, const char *domain, const char *hostname, int port,
-                          cJSON *text, uint32_t ttl, cJSON *ipv4, cJSON *ipv6)
+static int jb_mdns_entry(mdns_jbuf_t *jb, bool *first, const char *name, const char *type, const char *domain,
+                         const char *hostname, int port, char **text, int n_text, uint32_t ttl, char **ipv4,
+                         int n_ipv4, char **ipv6, int n_ipv6)
 {
-    cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "name", name ? name : "");
-    cJSON_AddStringToObject(o, "type", type ? type : "");
-    cJSON_AddStringToObject(o, "domain", domain ? domain : "");
-    cJSON_AddStringToObject(o, "hostname", hostname ? hostname : "");
-    cJSON_AddNumberToObject(o, "port", port);
-    cJSON_AddItemToObject(o, "text", text ? text : cJSON_CreateNull());
-    cJSON_AddNumberToObject(o, "ttl", (double)ttl);
-    cJSON_AddItemToObject(o, "addripv4", ipv4 ? ipv4 : cJSON_CreateNull());
-    cJSON_AddItemToObject(o, "addripv6", ipv6 ? ipv6 : cJSON_CreateNull());
-    return o;
+    char num[32];
+
+    if (!*first && jb_emit(",", 1, jb) != 0) {
+        return -1;
+    }
+    *first = false;
+    if (jb_lit(jb, "{\"name\":") != 0 || jb_str(jb, name) != 0 || jb_lit(jb, ",\"type\":") != 0 ||
+        jb_str(jb, type) != 0 || jb_lit(jb, ",\"domain\":") != 0 || jb_str(jb, domain) != 0 ||
+        jb_lit(jb, ",\"hostname\":") != 0 || jb_str(jb, hostname) != 0) {
+        return -1;
+    }
+    snprintf(num, sizeof(num), ",\"port\":%d,\"text\":", port);
+    if (jb_lit(jb, num) != 0 || jb_str_array(jb, text, n_text) != 0) {
+        return -1;
+    }
+    snprintf(num, sizeof(num), ",\"ttl\":%lu,\"addripv4\":", (unsigned long)ttl);
+    if (jb_lit(jb, num) != 0 || jb_str_array(jb, ipv4, n_ipv4) != 0 || jb_lit(jb, ",\"addripv6\":") != 0 ||
+        jb_str_array(jb, ipv6, n_ipv6) != 0 || jb_emit("}", 1, jb) != 0) {
+        return -1;
+    }
+    return 0;
 }
 
-static SVC_NOINLINE void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, const char *config)
+typedef struct {
+    const oih_gateway_t *gw;
+    uint32_t gen;
+} mdns_abort_ctx_t;
+
+static bool mdns_abort_check(void *user)
+{
+    const mdns_abort_ctx_t *c = (const mdns_abort_ctx_t *)user;
+    return oih_gw_mdns_aborted(c->gw, c->gen);
+}
+
+/* 接管并释放 io（在 oih_gw_mdns_leave 之前完成所有堆/流/预留释放，保证抢占方立刻拿到回收的资源）。 */
+static SVC_NOINLINE void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, const char *config, oih_mem_resv_t *resv)
 {
     cJSON *cfg = cJSON_Parse(config);
     char service[128], domain[128];
-    cJSON *arr;
-    char *text;
-    int i, j, seconds, browsed;
+    const char *why = NULL;
+    uint32_t gen = 0;
+    oih_mdns_t *m = NULL;
+    mdns_jbuf_t jb;
+    bool first = true;
+    int i, j, seconds, browsed = 0;
 
+    memset(&jb, 0, sizeof(jb));
     if (!cJSON_IsObject(cfg)) {
         cJSON_Delete(cfg);
+        oih_gw_mem_settle(gw, resv);
         svc_reply(gw, io, "mDNSFind", 1, "Failed", "invalid mDNSFind config");
+        oih_stream_destroy(io);
         return;
     }
     oih_strlcpy(service, sizeof(service), oih_json_str(cfg, "Service", ""));
@@ -590,57 +719,128 @@ static SVC_NOINLINE void svc_mdns_find(oih_gateway_t *gw, oih_stream_t *io, cons
     seconds = oih_json_int(cfg, "Second", 0);
     cJSON_Delete(cfg);
 
-    /* 与 Go 版一致：浏览 Second×250ms，然后追加本机注册的服务 */
-    arr = cJSON_CreateArray();
-    if (!arr) {
-        svc_reply(gw, io, "mDNSFind", 1, "Failed", "out of memory");
+    if (!oih_gw_mdns_enter(gw, &gen, &why)) {
+        OIH_LOGI(TAG, "mDNSFind %s.%s 立即让出: %s", service, domain, why);
+        oih_gw_mem_settle(gw, resv);
+        if (!__atomic_load_n(&gw->stopping_atomic, __ATOMIC_ACQUIRE)) {
+            svc_reply(gw, io, "mDNSFind", 1, "Failed", why);
+        }
+        oih_stream_destroy(io);
         return;
     }
+
     if (seconds > 120) {
         seconds = 120;
     }
-    browsed = oih_mdns_browse(service, domain, seconds * 250, arr);
-    OIH_LOGI(TAG, "mDNSFind %s.%s: 浏览到 %d 条", service, domain, browsed);
-    oih_mutex_lock(gw->mx);
-    if (strcmp(service, "_services._dns-sd._udp") == 0) {
-        /* 列出服务类型：每种已注册的类型一条 */
-        for (i = 0; i < gw->n_services; i++) {
-            char name[192];
-            bool seen = false;
-            for (j = 0; j < i; j++) {
-                if (strcmp(gw->services[j].service, gw->services[i].service) == 0) {
-                    seen = true;
-                    break;
+    if (seconds > 0 && service[0]) {
+        mdns_abort_ctx_t actx = { gw, gen };
+        m = oih_mdns_new(service, domain);
+        if (m) {
+            int brc = oih_mdns_browse_many_ex(&m, 1, seconds * 250, mdns_abort_check, &actx);
+            if (brc < 0 || oih_gw_mdns_aborted(gw, gen)) {
+                oih_mdns_free(m);
+                m = NULL;
+                OIH_LOGI(TAG, "mDNSFind %s.%s 已被其他请求中断，立即释放资源", service, domain);
+                oih_gw_mem_settle(gw, resv);
+                if (!__atomic_load_n(&gw->stopping_atomic, __ATOMIC_ACQUIRE)) {
+                    svc_reply(gw, io, "mDNSFind", 1, "Failed", "preempted by higher-priority request");
                 }
+                oih_stream_destroy(io);
+                oih_gw_mdns_leave(gw);
+                return;
             }
-            if (seen) {
-                continue;
-            }
-            snprintf(name, sizeof(name), "%s.local", gw->services[i].service);
-            cJSON_AddItemToArray(arr, mdns_result(name, "_services._dns-sd._udp", "local", "", 0, NULL, 0, NULL, NULL));
-        }
-    } else {
-        for (i = 0; i < gw->n_services; i++) {
-            const oih_service_rec_t *r = &gw->services[i];
-            if (service[0] && r->service && strcmp(r->service, service) != 0) {
-                continue;
-            }
-            cJSON_AddItemToArray(arr, mdns_result(r->instance, r->service, r->domain, r->hostname, r->port,
-                                                  string_array(r->text, r->n_text), r->ttl,
-                                                  string_array(r->ipv4, r->n_ipv4),
-                                                  string_array(r->ipv6, r->n_ipv6)));
         }
     }
-    oih_mutex_unlock(gw->mx);
 
-    text = cJSON_PrintUnformatted(arr);
-    cJSON_Delete(arr);
-    if (text) {
-        svc_reply(gw, io, "mDNSFind", 0, "Success", text);
-        free(text);
+    if (oih_gw_mdns_aborted(gw, gen)) {
+        oih_mdns_free(m);
+        oih_gw_mem_settle(gw, resv);
+        if (!__atomic_load_n(&gw->stopping_atomic, __ATOMIC_ACQUIRE)) {
+            svc_reply(gw, io, "mDNSFind", 1, "Failed", "preempted by higher-priority request");
+        }
+        oih_stream_destroy(io);
+        oih_gw_mdns_leave(gw);
+        return;
+    }
+
+    if (jb_emit("[", 1, &jb) == 0 && m) {
+        int n = oih_mdns_format_results_json(m, jb_emit, &jb, &first);
+        if (n >= 0) {
+            browsed = n;
+        } else {
+            jb.oom = true;
+        }
+    }
+    /* 先释放浏览器结果表，再合并本机服务与写回流，避免两者同时占堆。 */
+    oih_mdns_free(m);
+    m = NULL;
+
+    if (oih_gw_mdns_aborted(gw, gen)) {
+        free(jb.data);
+        oih_gw_mem_settle(gw, resv);
+        if (!__atomic_load_n(&gw->stopping_atomic, __ATOMIC_ACQUIRE)) {
+            svc_reply(gw, io, "mDNSFind", 1, "Failed", "preempted by higher-priority request");
+        }
+        oih_stream_destroy(io);
+        oih_gw_mdns_leave(gw);
+        return;
+    }
+
+    OIH_LOGI(TAG, "mDNSFind %s.%s: 浏览到 %d 条", service, domain, browsed);
+    if (!jb.oom) {
+        oih_mutex_lock(gw->mx);
+        if (strcmp(service, "_services._dns-sd._udp") == 0) {
+            /* 列出服务类型：每种已注册的类型一条 */
+            for (i = 0; i < gw->n_services && !jb.oom; i++) {
+                char name[192];
+                bool seen = false;
+                for (j = 0; j < i; j++) {
+                    if (strcmp(gw->services[j].service, gw->services[i].service) == 0) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) {
+                    continue;
+                }
+                snprintf(name, sizeof(name), "%s.local", gw->services[i].service);
+                jb_mdns_entry(&jb, &first, name, "_services._dns-sd._udp", "local", "", 0, NULL, 0, 0, NULL, 0, NULL,
+                              0);
+            }
+        } else {
+            for (i = 0; i < gw->n_services && !jb.oom; i++) {
+                const oih_service_rec_t *r = &gw->services[i];
+                if (service[0] && r->service && strcmp(r->service, service) != 0) {
+                    continue;
+                }
+                jb_mdns_entry(&jb, &first, r->instance, r->service, r->domain, r->hostname, r->port, r->text, r->n_text,
+                              r->ttl, r->ipv4, r->n_ipv4, r->ipv6, r->n_ipv6);
+            }
+        }
+        oih_mutex_unlock(gw->mx);
+        jb_emit("]", 1, &jb);
+    }
+
+    if (oih_gw_mdns_aborted(gw, gen)) {
+        free(jb.data);
+        oih_gw_mem_settle(gw, resv);
+        if (!__atomic_load_n(&gw->stopping_atomic, __ATOMIC_ACQUIRE)) {
+            svc_reply(gw, io, "mDNSFind", 1, "Failed", "preempted by higher-priority request");
+        }
+        oih_stream_destroy(io);
+        oih_gw_mdns_leave(gw);
+        return;
+    }
+
+    if (!jb.oom && jb.data) {
+        svc_reply(gw, io, "mDNSFind", 0, "Success", jb.data);
     } else {
         svc_reply(gw, io, "mDNSFind", 1, "Failed", "out of memory");
     }
+    free(jb.data);
+    oih_stream_destroy(io);
+    oih_gw_mem_settle(gw, resv);
+    oih_gw_mdns_leave(gw);
 }
 
 /* ---------------- ListenMulticastUDP ---------------- */
@@ -728,6 +928,7 @@ static SVC_NOINLINE bool svc_listen_multicast(oih_gateway_t *gw, oih_stream_t *i
     oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, "ListenMulticastUDP", true, "");
     pump = oih_pump_start(io, &ms->base, 2048, gw->cfg.udp_max_datagram, 0);
     oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need); /* 转发要的内存已经分配完：预留降到在途数据的那一份 */
+    oih_gw_non_mdns_end(gw, resv);
     if (pump) {
         oih_pump_run(pump);
     }
@@ -801,6 +1002,7 @@ static bool svc_tuntap(oih_gateway_t *gw, oih_stream_t *io, const char *type, oi
     /* 网卡→流方向的缓冲要装得下一个完整的帧 */
     pump = oih_pump_start(io, &ts->base, gw->cfg.pump_buf, gw->cfg.udp_max_datagram, 0);
     oih_gw_mem_hold(gw, resv, gw->cfg.mem.flow_need);
+    oih_gw_non_mdns_end(gw, resv);
     if (pump) {
         oih_pump_run(pump);
     }
@@ -1135,67 +1337,73 @@ void oih_service_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, 
         OIH_LOGW(TAG, "未提供的子服务: %s", type);
         oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, OIH_ACCESS_ERR_DISABLED);
         oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
-    } else if (strcmp(type, "GetGatewayInfo") == 0) {
-        oih_gw_mem_hold(gw, resv, 0);
-        svc_gateway_info(gw, io); /* Config 忽略 */
-    } else if (strcmp(type, "GetSystemStatus") == 0) {
-        oih_gw_mem_hold(gw, resv, 0);
-        svc_system_status(gw, io);
-    } else if (strcmp(type, "serialList") == 0) {
-        oih_gw_mem_hold(gw, resv, 0);
-        svc_serial_list(gw, io);
-    } else if (strcmp(type, "scanPort") == 0) {
-        svc_scan_port(gw, io, config);
     } else if (strcmp(type, "mDNSFind") == 0) {
-        /* 处理线程栈已分配，mDNS 浏览结果表按需增长且共享单对 UDP 套接字；
-         * 从 mem_pending 降到 mem_held（4 KiB 留给查询结果与 JSON 缓冲），避免 2 秒等待期间
+        /* 处理线程栈已分配，mDNS 浏览结果表紧凑按需增长且共享单对 UDP 套接字；
+         * 从 mem_pending 降到 mem_held（4 KiB 留给查询结果与 JSON 缓冲），避免等待期间
          * mem_pending 重复记账导致 gw_mem_ok 误拒同会话的新流。 */
         oih_gw_mem_hold(gw, resv, 4096u);
-        svc_mdns_find(gw, io, config);
-    } else if (strcmp(type, "GetIPv6Addr") == 0) {
-        oih_gw_mem_hold(gw, resv, 0);
-        svc_get_ipv6_addr(gw, io, config);
-    } else if (strcmp(type, "DirectP2P") == 0) {
-        if (oih_p2p_direct_handle(gw, srv, io, config, depth, resv)) {
-            free(config);
-            return; /* io 已在内部释放 */
-        }
-    } else if (strcmp(type, "ListenMulticastUDP") == 0) {
-        if (svc_listen_multicast(gw, io, config, &why, resv)) {
-            free(config);
-            return; /* io 已释放 */
-        }
-        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, why);
-    } else if (strcmp(type, "datagram") == 0) {
-        if (oih_datagram_serve(gw, io, config, resv)) {
-            free(config);
-            return; /* io 已释放 */
-        }
+        svc_mdns_find(gw, io, config, resv);
+        free(config);
+        return; /* io 与 resv 已在内部释放 */
+    } else {
+        /* 非 mDNSFind 的任何子服务：无 PSRAM 下立刻中断在途 mDNSFind 并回收其资源。 */
+        oih_gw_non_mdns_begin(gw, resv, 300);
+        if (strcmp(type, "GetGatewayInfo") == 0) {
+            oih_gw_mem_hold(gw, resv, 0);
+            svc_gateway_info(gw, io); /* Config 忽略 */
+        } else if (strcmp(type, "GetSystemStatus") == 0) {
+            oih_gw_mem_hold(gw, resv, 0);
+            svc_system_status(gw, io);
+        } else if (strcmp(type, "serialList") == 0) {
+            oih_gw_mem_hold(gw, resv, 0);
+            svc_serial_list(gw, io);
+        } else if (strcmp(type, "scanPort") == 0) {
+            svc_scan_port(gw, io, config);
+        } else if (strcmp(type, "GetIPv6Addr") == 0) {
+            oih_gw_mem_hold(gw, resv, 0);
+            svc_get_ipv6_addr(gw, io, config);
+        } else if (strcmp(type, "DirectP2P") == 0) {
+            if (oih_p2p_direct_handle(gw, srv, io, config, depth, resv)) {
+                free(config);
+                return; /* io 已在内部释放 */
+            }
+        } else if (strcmp(type, "ListenMulticastUDP") == 0) {
+            if (svc_listen_multicast(gw, io, config, &why, resv)) {
+                free(config);
+                return; /* io 已释放 */
+            }
+            oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, why);
+        } else if (strcmp(type, "datagram") == 0) {
+            if (oih_datagram_serve(gw, io, config, resv)) {
+                free(config);
+                return; /* io 已释放 */
+            }
 #if !defined(OIH_DISABLE_MATTER)
-    } else if (strcmp(type, "matter") == 0) {
-        oih_gw_mem_hold(gw, resv, 10240u);
-        oih_matter_serve(gw, io, config);
+        } else if (strcmp(type, "matter") == 0) {
+            oih_gw_mem_hold(gw, resv, 10240u);
+            oih_matter_serve(gw, io, config);
 #endif
 #if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE
-    } else if (strcmp(type, "ble") == 0) {
-        if (oih_ble_serve(gw, gw->ble, io, config, resv)) {
-            free(config);
-            return; /* io 已释放 */
-        }
+        } else if (strcmp(type, "ble") == 0) {
+            if (oih_ble_serve(gw, gw->ble, io, config, resv)) {
+                free(config);
+                return; /* io 已释放 */
+            }
 #endif
 #if defined(OIH_ENABLE_TUNTAP) && OIH_ENABLE_TUNTAP
-    } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {
-        if (svc_tuntap(gw, io, type, resv)) {
-            free(config);
-            return; /* io 已释放 */
-        }
-        /* 创建失败（没有权限等）：直接关流（对端期待的是裸帧而不是应答消息） */
+        } else if (strcmp(type, "tap") == 0 || strcmp(type, "tun") == 0) {
+            if (svc_tuntap(gw, io, type, resv)) {
+                free(config);
+                return; /* io 已释放 */
+            }
+            /* 创建失败（没有权限等）：直接关流（对端期待的是裸帧而不是应答消息） */
 #endif
-    } else {
-        /* 不认识的类型，包括本实现不提供的扩展能力 files（§6.2）；
-         * 不含虚拟网卡支持的构建里 tap / tun 没有对应的能力位，已在上面按同样的方式应答 */
-        oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, "unknown service type");
-        oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
+        } else {
+            /* 不认识的类型，包括本实现不提供的扩展能力 files（§6.2）；
+             * 不含虚拟网卡支持的构建里 tap / tun 没有对应的能力位，已在上面按同样的方式应答 */
+            oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, "unknown service type");
+            oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
+        }
     }
     free(config);
     oih_stream_destroy(io);

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "oih/oih_log.h"
+#include "oih/oih_mdns.h"
 #include "oih/oih_net.h"
 #include "oih/oih_pal.h"
 #include "oih_internal.h"
@@ -402,6 +403,9 @@ int oih_gateway_reclaim_idle(oih_gateway_t *gw)
     if (!gw || !gw->mx) {
         return 0;
     }
+    if (oih_gw_is_no_psram(gw)) {
+        oih_gw_preempt_mdns(gw, 200);
+    }
     oih_pal_buffer_pool_flush();
     oih_mutex_lock(gw->mx);
     reclaimed = reclaim_idle_sessions_locked(gw);
@@ -413,6 +417,200 @@ int oih_gateway_reclaim_idle(oih_gateway_t *gw)
         OIH_LOGI(TAG, "主动回收了 %d 条空闲辅助会话以腾出内存", reclaimed);
     }
     return reclaimed;
+}
+
+/* ---------------- 无 PSRAM 下 mDNSFind 抢占与资源回收 ---------------- */
+
+#define MDNS_PREEMPT_YIELD_MS   1000u
+#define MDNS_HANDOFF_WAIT_MS    25u
+#define MDNS_NO_PSRAM_HEADROOM  6144u
+
+void oih_gw_preempt_mdns(oih_gateway_t *gw, int wait_ms)
+{
+    bool had_active;
+    uint64_t now;
+
+    if (!gw || !gw->mx) {
+        return;
+    }
+    oih_mutex_lock(gw->mx);
+    __atomic_add_fetch(&gw->mdns_preempt_gen, 1u, __ATOMIC_RELEASE);
+    had_active = gw->mdns_active > 0;
+    if (had_active) {
+        uint64_t until = oih_pal_now_ms() + MDNS_PREEMPT_YIELD_MS;
+        if (until > gw->mdns_yield_until_ms) {
+            gw->mdns_yield_until_ms = until;
+        }
+    }
+    oih_cond_broadcast(gw->cond);
+    oih_mutex_unlock(gw->mx);
+
+    if (!had_active) {
+        return;
+    }
+    OIH_LOGI(TAG, "收到其他类型请求，立即中断正在进行的 mDNS 扫描并回收资源");
+    oih_mdns_browse_abort_all();
+    if (wait_ms > 0) {
+        uint64_t deadline = oih_pal_now_ms() + (uint64_t)wait_ms;
+        oih_mutex_lock(gw->mx);
+        while (gw->mdns_active > 0 && !gw->stopping) {
+            now = oih_pal_now_ms();
+            if (now >= deadline) {
+                break;
+            }
+            oih_cond_timedwait(gw->cond, gw->mx, (uint32_t)(deadline - now));
+        }
+        oih_mutex_unlock(gw->mx);
+        if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+            /* 给 RTOS 空闲任务短暂窗口回收刚退出 mDNS 处理线程的片内任务栈与 TCB。 */
+            oih_pal_sleep_ms(20);
+        }
+    }
+    oih_pal_buffer_pool_flush();
+}
+
+void oih_gw_non_mdns_begin(oih_gateway_t *gw, oih_mem_resv_t *resv, int wait_ms)
+{
+    if (!oih_gw_is_no_psram(gw)) {
+        return;
+    }
+    oih_mutex_lock(gw->mx);
+    if (resv && !resv->non_mdns_busy) {
+        resv->non_mdns_busy = true;
+        gw->non_mdns_busy++;
+    }
+    oih_mutex_unlock(gw->mx);
+    oih_gw_preempt_mdns(gw, wait_ms);
+}
+
+void oih_gw_non_mdns_end(oih_gateway_t *gw, oih_mem_resv_t *resv)
+{
+    if (!gw || !gw->mx || !resv || !resv->non_mdns_busy) {
+        return;
+    }
+    oih_mutex_lock(gw->mx);
+    resv->non_mdns_busy = false;
+    if (gw->non_mdns_busy > 0) {
+        gw->non_mdns_busy--;
+    }
+    oih_cond_broadcast(gw->cond);
+    oih_mutex_unlock(gw->mx);
+}
+
+bool oih_gw_mdns_enter(oih_gateway_t *gw, uint32_t *gen_out, const char **why_out)
+{
+    uint64_t now;
+    bool no_psram = oih_gw_is_no_psram(gw);
+
+    if (why_out) {
+        *why_out = "canceled";
+    }
+    if (!gw || !gw->mx) {
+        return false;
+    }
+    oih_mutex_lock(gw->mx);
+    if (gw->stopping) {
+        if (why_out) {
+            *why_out = "gateway stopping";
+        }
+        oih_mutex_unlock(gw->mx);
+        return false;
+    }
+    if (!no_psram) {
+        gw->mdns_active++;
+        if (gen_out) {
+            *gen_out = __atomic_load_n(&gw->mdns_preempt_gen, __ATOMIC_ACQUIRE);
+        }
+        oih_mutex_unlock(gw->mx);
+        return true;
+    }
+    /* 无外置 PSRAM：若上一条顺序 mDNSFind 刚写完应答正在退场，短等至多 25 ms 完成交接；
+     * 若仍有其他请求在运行/等待或处于抢占保护窗内，立即放弃，不占片内内存和套接字。 */
+    if (gw->mdns_active > 0) {
+        uint64_t deadline = oih_pal_now_ms() + MDNS_HANDOFF_WAIT_MS;
+        while (gw->mdns_active > 0 && !gw->stopping && gw->non_mdns_busy == 0) {
+            now = oih_pal_now_ms();
+            if (now >= deadline) {
+                break;
+            }
+            oih_cond_timedwait(gw->cond, gw->mx, (uint32_t)(deadline - now));
+        }
+    }
+    now = oih_pal_now_ms();
+    if (gw->stopping) {
+        if (why_out) {
+            *why_out = "gateway stopping";
+        }
+        oih_mutex_unlock(gw->mx);
+        return false;
+    }
+    if (gw->non_mdns_busy > 0 || now < gw->mdns_yield_until_ms) {
+        if (why_out) {
+            *why_out = "preempted by higher-priority request";
+        }
+        oih_mutex_unlock(gw->mx);
+        return false;
+    }
+    if (gw->mdns_active > 0) {
+        if (why_out) {
+            *why_out = "mDNS busy";
+        }
+        oih_mutex_unlock(gw->mx);
+        return false;
+    }
+    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+        size_t avail = gw->cfg.mem.available(gw->cfg.mem.user);
+        size_t pending;
+        uint32_t waiting;
+        oih_mutex_lock(gw->mem_mx);
+        pending = gw->mem_pending + gw->mem_held;
+        waiting = gw->mem_stats.waiting;
+        oih_mutex_unlock(gw->mem_mx);
+        if (waiting > 0) {
+            if (why_out) {
+                *why_out = "preempted by waiting request";
+            }
+            oih_mutex_unlock(gw->mx);
+            return false;
+        }
+        if (avail < pending || avail - pending < gw->cfg.mem.reserve + MDNS_NO_PSRAM_HEADROOM) {
+            if (why_out) {
+                *why_out = "low memory";
+            }
+            oih_mutex_unlock(gw->mx);
+            return false;
+        }
+    }
+    gw->mdns_active++;
+    if (gen_out) {
+        *gen_out = __atomic_load_n(&gw->mdns_preempt_gen, __ATOMIC_ACQUIRE);
+    }
+    oih_mutex_unlock(gw->mx);
+    return true;
+}
+
+bool oih_gw_mdns_aborted(const oih_gateway_t *gw, uint32_t gen)
+{
+    if (!gw) {
+        return true;
+    }
+    if (__atomic_load_n(&gw->stopping_atomic, __ATOMIC_ACQUIRE)) {
+        return true;
+    }
+    return __atomic_load_n(&gw->mdns_preempt_gen, __ATOMIC_ACQUIRE) != gen;
+}
+
+void oih_gw_mdns_leave(oih_gateway_t *gw)
+{
+    if (!gw || !gw->mx) {
+        return;
+    }
+    oih_mutex_lock(gw->mx);
+    if (gw->mdns_active > 0) {
+        gw->mdns_active--;
+    }
+    oih_cond_broadcast(gw->cond);
+    oih_mutex_unlock(gw->mx);
 }
 
 void oih_gw_tls_dial_lock(oih_gateway_t *gw)
@@ -455,6 +653,7 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
 
     resv->bytes = 0;
     resv->held = false;
+    resv->non_mdns_busy = false;
     if (!g->available) {
         return true;
     }
@@ -505,9 +704,25 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
             break;
         }
         if (!oih_pal_queue_external()) {
+            bool had_mdns = gw->mdns_active > 0;
             /* 无外置内存且新流被挡在闸门外时，立即回收已经没有流的空闲辅助会话（工作连接/IPv6/P2P），
-             * 并对其余辅助会话发起探活，避免白等几分钟或十几秒。 */
+             * 并立即中断在途 mDNSFind 扫描以腾出线程栈、套接字与堆内存。 */
             (void)reclaim_idle_sessions_locked(gw);
+            if (had_mdns) {
+                uint64_t until = now + MDNS_PREEMPT_YIELD_MS;
+                __atomic_add_fetch(&gw->mdns_preempt_gen, 1u, __ATOMIC_RELEASE);
+                if (until > gw->mdns_yield_until_ms) {
+                    gw->mdns_yield_until_ms = until;
+                }
+                oih_cond_broadcast(gw->cond);
+                oih_mutex_unlock(gw->mx);
+                oih_mdns_browse_abort_all();
+                oih_pal_buffer_pool_flush();
+                oih_mutex_lock(gw->mx);
+                if (!gw->stopping && gw->mdns_active == 0) {
+                    continue;
+                }
+            }
         } else {
             probe_idle_sessions_locked(gw);
         }
@@ -618,6 +833,7 @@ bool oih_gw_mem_upgrade(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t need, si
 void oih_gw_mem_settle(oih_gateway_t *gw, oih_mem_resv_t *resv)
 {
     mem_resv_set(gw, resv, 0);
+    oih_gw_non_mdns_end(gw, resv);
 }
 
 /* P2P 会话的 KCP 收发队列每次要涨之前来问（oih_kcp_config_t 的 mem_room）：扣掉预留和余量之后
@@ -715,6 +931,10 @@ static bool gw_mem_ok(void *user, size_t bytes)
     ok = avail >= gw->mem_pending && avail - gw->mem_pending >= g->reserve + cost;
     if (!ok) {
         gw->mem_stats.denied++;
+        /* 无锁触发在途 mDNS 浏览中止（避免在 yamux 读线程持锁期间拿 gw->mx 或 s_br.mx）。 */
+        if (!oih_pal_queue_external()) {
+            __atomic_add_fetch(&gw->mdns_preempt_gen, 1u, __ATOMIC_RELEASE);
+        }
     }
     oih_mutex_unlock(gw->mem_mx);
     return ok;
@@ -1104,15 +1324,18 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
             }
             empty_since = 0;
             if (oih_pal_socket_budget() > 0 && oih_pal_socket_scarce()) {
+                bool preempt_mdns = false;
                 oih_mutex_lock(gw->mx);
                 if (!oih_pal_queue_external()) {
-            /* 无外置内存且新流被挡在闸门外时，立即回收已经没有流的空闲辅助会话（工作连接/IPv6/P2P），
-             * 并对其余辅助会话发起探活，避免白等几分钟或十几秒。 */
-            (void)reclaim_idle_sessions_locked(gw);
-        } else {
-            probe_idle_sessions_locked(gw);
-        }
+                    (void)reclaim_idle_sessions_locked(gw);
+                    preempt_mdns = gw->mdns_active > 0;
+                } else {
+                    probe_idle_sessions_locked(gw);
+                }
                 oih_mutex_unlock(gw->mx);
+                if (preempt_mdns) {
+                    oih_gw_preempt_mdns(gw, 100);
+                }
             }
             /* 内存闸门：不够开工就在这里等。等的时候本会话后面的新流留在 accept 队列里，按先后顺序来 */
             if (!oih_gw_mem_admit(gw, st, &resv)) {
@@ -1930,6 +2153,8 @@ int oih_gateway_stop(oih_gateway_t *gw, int wait_ms)
 
     oih_mutex_lock(gw->mx);
     gw->stopping = true;
+    __atomic_store_n(&gw->stopping_atomic, true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gw->mdns_preempt_gen, 1u, __ATOMIC_RELEASE);
     for (it = gw->servers; it; it = it->next) {
         it->stop = true;
         if (it->login_io && it->login_io->close) {
@@ -1942,6 +2167,11 @@ int oih_gateway_stop(oih_gateway_t *gw, int wait_ms)
     }
     close_pending_ipv6_locked(gw);
     oih_cond_broadcast(gw->cond);
+    oih_mutex_unlock(gw->mx);
+
+    oih_mdns_browse_abort_all();
+
+    oih_mutex_lock(gw->mx);
     while (gw->n_threads > 0) {
         uint64_t now = oih_pal_now_ms();
         if (now >= deadline) {

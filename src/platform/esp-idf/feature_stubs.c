@@ -64,6 +64,28 @@ oih_stream_t *oih_ws_dial(const char *url, const char *protocol, const char *ori
 
 /* 对应 oih_mdns.c：只为链接通过。组件的 CMakeLists.txt 这时定义 OIH_DISABLE_MDNS=1，
  * 核心不提供 mDNSFind（能力清单里没有 mdns，请求回 Unknown service type），不会走到这里 */
+oih_mdns_t *oih_mdns_new(const char *service, const char *domain)
+{
+    (void)service;
+    (void)domain;
+    return NULL;
+}
+
+void oih_mdns_free(oih_mdns_t *m)
+{
+    (void)m;
+}
+
+int oih_mdns_format_results_json(const oih_mdns_t *m, int (*emit)(const char *data, size_t len, void *user),
+                                 void *user, bool *first_item)
+{
+    (void)m;
+    (void)emit;
+    (void)user;
+    (void)first_item;
+    return 0;
+}
+
 int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJSON *array)
 {
     (void)service;
@@ -71,6 +93,21 @@ int oih_mdns_browse(const char *service, const char *domain, int duration_ms, cJ
     (void)duration_ms;
     (void)array;
     return 0;
+}
+
+int oih_mdns_browse_many_ex(oih_mdns_t **browsers, int n, int duration_ms, oih_mdns_abort_fn abort_fn,
+                            void *abort_user)
+{
+    (void)browsers;
+    (void)n;
+    (void)duration_ms;
+    (void)abort_fn;
+    (void)abort_user;
+    return 0;
+}
+
+void oih_mdns_browse_abort_all(void)
+{
 }
 
 #endif

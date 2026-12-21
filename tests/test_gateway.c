@@ -3012,6 +3012,167 @@ static void test_single_work_session(void)
     oih_gateway_free(gw);
 }
 
+/* 无 PSRAM 受限模式下的 mDNSFind 并发限制、立即抢占与内存闸门回收测试：
+ *   1. 常规顺序 mDNSFind 正常返回本机登记的服务（验证流式 JSON 应答与零堆 JsonResponse）；
+ *   2. 已有 1 条 mDNSFind 在扫描时，并发涌入的第 2 条 mDNSFind 立刻让出（mDNS busy），不叠加内存；
+ *   3. mDNSFind 扫描过程中进来其他类型请求（ConnectTCP / GetGatewayInfo），立即中断在途 mDNSFind 并回收资源；
+ *   4. 内存闸门紧张（仅够单流）时，后进来的 ConnectTCP 在 mem_admit 阶段就主动中断在途 mDNSFind，
+ *      回收其预留与资源后立即放行并完成转发。 */
+typedef struct {
+    oih_yamux_t *mux;
+    int seconds;
+    int code;
+    char result[128];
+    uint64_t done_at;
+    bool got_reply;
+} mdns_req_arg_t;
+
+static void mdns_req_thread(void *p)
+{
+    mdns_req_arg_t *a = (mdns_req_arg_t *)p;
+    oih_msg_t resp;
+    char cfg[128];
+
+    snprintf(cfg, sizeof(cfg), "{\"Service\":\"_oih-preempt._tcp\",\"Domain\":\"local\",\"Second\":%d}", a->seconds);
+    a->got_reply = call(a->mux, OIH_MT_NEW_SERVICE, service_body("mDNSFind", cfg), OIH_MT_JSON_RESPONSE, &resp);
+    a->done_at = oih_pal_now_ms();
+    if (a->got_reply) {
+        a->code = oih_msg_int(&resp, "Code", -1);
+        snprintf(a->result, sizeof(a->result), "%s", oih_msg_str(&resp, "Result", ""));
+        oih_msg_free(&resp);
+    }
+}
+
+static size_t mdns_tight_mem_avail(void *user)
+{
+    return (size_t)__atomic_load_n((size_t *)user, __ATOMIC_ACQUIRE);
+}
+
+static void test_mdns_preempt_no_psram(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_yamux_t *mux;
+    oih_service_entry_t svc;
+    static const char *const ipv4[] = { "127.0.0.1" };
+    static const char *const txt[] = { "name=esp32-test", "k=\"v\"" };
+    size_t fake_avail = 64u * 1024u;
+    oih_msg_t resp;
+    cJSON *arr;
+    mdns_req_arg_t r1, r2;
+    oih_thread_t *t1, *t2;
+    uint64_t t0;
+    int i;
+
+    oih_gateway_config_init(&cfg);
+    cfg.version = "9.9.9-test";
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 400;
+    cfg.single_work_session = true;
+    cfg.mem.available = mdns_tight_mem_avail;
+    cfg.mem.user = &fake_avail;
+    cfg.mem.stream_need = 16u * 1024u;
+    cfg.mem.flow_need = 4u * 1024u;
+    cfg.mem.reserve = 16u * 1024u;
+    cfg.mem.wait_ms = 3000;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+
+    memset(&svc, 0, sizeof(svc));
+    svc.instance = "esp32-web";
+    svc.service = "_http._tcp";
+    svc.domain = "local";
+    svc.hostname = "esp32.local.";
+    svc.port = 80;
+    svc.text = txt;
+    svc.n_text = 2;
+    svc.ttl = 120;
+    svc.addr_ipv4 = ipv4;
+    svc.n_ipv4 = 1;
+    REQUIRE(oih_gateway_register_service(gw, &svc) == OIH_OK);
+
+    REQUIRE(oih_gateway_add_server(gw, g_token, NULL) == OIH_OK);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+
+    /* 1. 常规顺序 mDNSFind 正常返回 JSON 数组与本机服务 */
+    REQUIRE(call(mux, OIH_MT_NEW_SERVICE, service_body("mDNSFind", "{\"Service\":\"_http._tcp\",\"Domain\":\"local\",\"Second\":1}"),
+                 OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    arr = cJSON_Parse(oih_msg_str(&resp, "Result", ""));
+    REQUIRE(cJSON_IsArray(arr));
+    CHECK(cJSON_GetArraySize(arr) >= 1);
+    cJSON_Delete(arr);
+    oih_msg_free(&resp);
+
+    /* 2. 并发 mDNSFind 突发：第 1 条扫描 4 秒，第 2 条立即让出（mDNS busy），不叠加内存 */
+    memset(&r1, 0, sizeof(r1));
+    memset(&r2, 0, sizeof(r2));
+    r1.mux = mux;
+    r1.seconds = 16; /* 4000 ms */
+    r2.mux = mux;
+    r2.seconds = 16;
+    t0 = oih_pal_now_ms();
+    t1 = oih_thread_create(mdns_req_thread, &r1, 0);
+    REQUIRE(t1 != NULL);
+    for (i = 0; i < 50; i++) {
+        int active;
+        oih_mutex_lock(gw->mx);
+        active = gw->mdns_active;
+        oih_mutex_unlock(gw->mx);
+        if (active > 0) {
+            break;
+        }
+        oih_pal_sleep_ms(10);
+    }
+    t2 = oih_thread_create(mdns_req_thread, &r2, 0);
+    REQUIRE(t2 != NULL);
+    oih_thread_join(t2);
+    CHECK(r2.got_reply);
+    CHECK(r2.code == 1);
+    CHECK(strstr(r2.result, "busy") != NULL);
+    CHECK(r2.done_at - t0 < 500);
+
+    /* 3. 第 1 条仍在扫描期间进来 ConnectTCP：立刻中断第 1 条 mDNSFind 并成功完成 TCP 转发 */
+    CHECK(tcp_echo_via(mux, 8192, 77));
+    oih_thread_join(t1);
+    CHECK(r1.got_reply);
+    CHECK(r1.code == 1);
+    CHECK(strstr(r1.result, "preempted") != NULL);
+    CHECK(r1.done_at - t0 < 1200); /* 远小于 4000 ms */
+
+    /* 4. 等 1 秒抢占保护窗过期，再测内存闸门受阻时 mem_admit 主动抢占在途 mDNSFind */
+    oih_pal_sleep_ms(1100);
+    /* 把可用内存卡在 35 KiB：mDNSFind（进入后 mem_held=4 KiB）占着时余量 31 KiB < stream_need(16K)+reserve(16K)=32 KiB，
+     * 后来的 ConnectTCP 会被挡在 mem_admit；mem_admit 立刻中断 mDNSFind 回收 4 KiB，随后 35 KiB >= 32 KiB 立刻放行！ */
+    __atomic_store_n(&fake_avail, 35u * 1024u, __ATOMIC_RELEASE);
+    memset(&r1, 0, sizeof(r1));
+    r1.mux = mux;
+    r1.seconds = 16; /* 4000 ms */
+    t0 = oih_pal_now_ms();
+    t1 = oih_thread_create(mdns_req_thread, &r1, 0);
+    REQUIRE(t1 != NULL);
+    for (i = 0; i < 50; i++) {
+        int active;
+        oih_mutex_lock(gw->mx);
+        active = gw->mdns_active;
+        oih_mutex_unlock(gw->mx);
+        if (active > 0) {
+            break;
+        }
+        oih_pal_sleep_ms(10);
+    }
+    CHECK(tcp_echo_via(mux, 8192, 78));
+    oih_thread_join(t1);
+    CHECK(r1.got_reply);
+    CHECK(r1.code == 1);
+    CHECK(r1.done_at - t0 < 1200);
+
+    oih_yamux_destroy(mux);
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_gateway_free(gw);
+}
+
 int main(void)
 {
     oih_gateway_config_t cfg;
@@ -3169,6 +3330,8 @@ int main(void)
     test_reclaim_idle();
     fprintf(stderr, "[ RUN ] single_work_session\n");
     test_single_work_session();
+    fprintf(stderr, "[ RUN ] mdns_preempt_no_psram\n");
+    test_mdns_preempt_no_psram();
 
     tcp_echo_stop(&echo);
     udp_srv_stop(&udp_echo);
