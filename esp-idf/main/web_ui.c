@@ -264,6 +264,7 @@ static esp_err_t status_get(httpd_req_t *req)
     }
     net_link_info(&link);
     cJSON_AddStringToObject(root, "version", OIH_GATEWAY_VERSION);
+    cJSON_AddStringToObject(root, "fw_version", esp_app_get_description()->version);
     cJSON_AddStringToObject(root, "target", CONFIG_IDF_TARGET);
     cJSON_AddStringToObject(root, "idf", esp_get_idf_version());
     cJSON_AddStringToObject(root, "build", esp_app_get_description()->date);
@@ -301,6 +302,13 @@ static esp_err_t status_get(httpd_req_t *req)
 #endif
 #if CONFIG_OIH_APP_OTA
     cJSON_AddBoolToObject(root, "ota", 1);
+    {
+        char idx_url[192];
+        cJSON_AddStringToObject(root, "flash", fw_update_flash_key());
+        if (fw_update_index_url(idx_url, sizeof(idx_url)) == 0) {
+            cJSON_AddStringToObject(root, "fw_index_url", idx_url);
+        }
+    }
 #else
     cJSON_AddBoolToObject(root, "ota", 0);
 #endif
@@ -462,6 +470,13 @@ static esp_err_t ota_page_get(httpd_req_t *req)
     cJSON_AddStringToObject(o, "time", desc->time);
 #if CONFIG_OIH_APP_OTA
     cJSON_AddBoolToObject(o, "ota", 1);
+    {
+        char idx_url[192];
+        cJSON_AddStringToObject(o, "flash", fw_update_flash_key());
+        if (fw_update_index_url(idx_url, sizeof(idx_url)) == 0) {
+            cJSON_AddStringToObject(o, "fw_index_url", idx_url);
+        }
+    }
 #else
     cJSON_AddBoolToObject(o, "ota", 0);
 #endif
@@ -1020,6 +1035,7 @@ static esp_err_t services_supported_get(httpd_req_t *req)
         return httpd_resp_send_500(req);
     }
     cJSON_AddStringToObject(root, "target", CONFIG_IDF_TARGET);
+    cJSON_AddStringToObject(root, "fw_version", esp_app_get_description()->version);
 #if CONFIG_SPIRAM
     cJSON_AddBoolToObject(root, "psram_supported", 1);
 #else
@@ -1027,6 +1043,13 @@ static esp_err_t services_supported_get(httpd_req_t *req)
 #endif
 #if CONFIG_OIH_APP_OTA
     cJSON_AddBoolToObject(root, "ota", 1);
+    {
+        char idx_url[192];
+        cJSON_AddStringToObject(root, "flash", fw_update_flash_key());
+        if (fw_update_index_url(idx_url, sizeof(idx_url)) == 0) {
+            cJSON_AddStringToObject(root, "fw_index_url", idx_url);
+        }
+    }
 #else
     cJSON_AddBoolToObject(root, "ota", 0);
 #endif

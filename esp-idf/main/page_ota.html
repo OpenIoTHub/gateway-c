@@ -279,10 +279,9 @@ function renderNet() {
   if (st && fwPhase && fwPhase.phase === "error") st.textContent = fwStatusText(fwPhase);
   paintMask();
 }
-/* 设备在后台联网检查，接口立即返回上一次的结果；带 checking 时过几秒再问一次拿新结果。
- * 还没有任何结果时仍显示「正在检查」。 */
+/* 先由浏览器访问发布清单；仅当检测到有可用更新时才请求网关 /api/firmware 做端侧确认，避免网关空耗内存。 */
 var fwCheckTries = 0;
-function checkFw() {
+function queryGatewayFw() {
   if (fwBusy) return;
   fetch("/api/firmware", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (f) {
     if (fwBusy) return;
@@ -293,7 +292,7 @@ function checkFw() {
     renderNet();
     if (pending) {
       fwCheckTries++;
-      setTimeout(checkFw, 3000);
+      setTimeout(queryGatewayFw, 3000);
     } else {
       fwCheckTries = 0;
     }
@@ -302,6 +301,40 @@ function checkFw() {
     fwInfo = { failed: true, update: false };
     renderNet();
   });
+}
+function checkFw() {
+  if (fwBusy) return;
+  if (BOOT && BOOT.fw_index_url && BOOT.target) {
+    OIH_WEB.checkFirmwareIndex({
+      target: BOOT.target,
+      version: BOOT.version || "",
+      flash: BOOT.flash || "4mb",
+      indexUrl: BOOT.fw_index_url
+    }).then(function (res) {
+      if (fwBusy) return;
+      if (res && res.ok && res.update) {
+        fwCheckTries = 0;
+        queryGatewayFw();
+        return;
+      }
+      if (res && res.ok) {
+        fwInfo = res;
+      } else if (res && res.error) {
+        fwInfo = { error: res.error, update: false };
+      } else {
+        fwInfo = { failed: true, update: false };
+      }
+      renderNet();
+    });
+    return;
+  }
+  if (BOOT && Object.prototype.hasOwnProperty.call(BOOT, "fw_index_url")) {
+    fwInfo = { failed: true, update: false };
+    renderNet();
+    return;
+  }
+  fwCheckTries = 0;
+  queryGatewayFw();
 }
 function readFwLines(resp, onLine) {
   if (!resp.body || typeof TextDecoder === "undefined") {

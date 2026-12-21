@@ -1083,9 +1083,10 @@ function renderFw() {
   }
   paintMask();
 }
-/* 设备在后台联网检查，接口立即返回上一次的结果；带 checking 时过几秒再问一次拿新结果。 */
+/* 先由浏览器访问发布清单；仅当检测到有可用更新时才请求网关 /api/firmware 做端侧确认，避免网关空耗内存。 */
+var fwMeta = null;
 var fwCheckTries = 0;
-function checkFw() {
+function queryGatewayFw() {
   if (fwBusy) return;
   fetch("/api/firmware", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (f) {
     if (fwBusy) return;
@@ -1093,11 +1094,30 @@ function checkFw() {
     renderFw();
     if (f.checking && fwCheckTries < 20) {
       fwCheckTries++;
-      setTimeout(checkFw, 3000);
+      setTimeout(queryGatewayFw, 3000);
     } else {
       fwCheckTries = 0;
     }
   }).catch(function () {});
+}
+function checkFw() {
+  if (fwBusy) return;
+  if (fwMeta && fwMeta.indexUrl && fwMeta.target) {
+    OIH_WEB.checkFirmwareIndex(fwMeta).then(function (res) {
+      if (fwBusy) return;
+      if (res && res.ok && res.update) {
+        fwCheckTries = 0;
+        queryGatewayFw();
+        return;
+      }
+      fwInfo = res || { failed: true, update: false };
+      renderFw();
+    });
+    return;
+  }
+  if (fwMeta) return;
+  fwCheckTries = 0;
+  queryGatewayFw();
 }
 function readFwLines(resp, onLine) {
   if (!resp.body || typeof TextDecoder === "undefined") {
@@ -1284,8 +1304,15 @@ function loadSupportedServices() {
     if (!r.ok) throw new Error("supported");
     return r.json();
   }).then(function (info) {
+    fwMeta = {
+      target: info && info.target ? info.target : "",
+      version: info && info.fw_version ? info.fw_version : "",
+      flash: info && info.flash ? info.flash : "4mb",
+      indexUrl: info && info.fw_index_url ? info.fw_index_url : ""
+    };
     applySupportedServices(info && Array.isArray(info.services) ? info.services : [], info && typeof info.ota === "boolean" ? info.ota : true);
   }).catch(function () {
+    fwMeta = null;
     /* 兼容未提供 /api/services/supported 的旧固件：按全量服务探测 */
     applySupportedServices(["espcam", "nas", "zbthread"], true);
   });

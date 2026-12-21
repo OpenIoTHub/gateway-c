@@ -131,6 +131,11 @@ int fw_update_busy(void)
     return s_busy;
 }
 
+const char *fw_update_flash_key(void)
+{
+    return OIH_FW_FLASH_KEY;
+}
+
 static void set_msg(char *msg, size_t cap, const char *s)
 {
     if (!msg || cap == 0) {
@@ -384,6 +389,11 @@ static int resolve_index_url(const char *base_url, const char *flash_key, char *
     prefix = (size_t)(slash - base_url + 1);
     n = snprintf(out, cap, "%.*sindex-%s.json", (int)prefix, base_url, flash_key);
     return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+int fw_update_index_url(char *out, size_t cap)
+{
+    return resolve_index_url(CONFIG_OIH_APP_FW_INDEX_URL, OIH_FW_FLASH_KEY, out, cap);
 }
 
 /* 后台检查只试一次（页面会再问）；真要升级时多试几次，免得一次卡住的请求就让升级失败。 */
@@ -1072,6 +1082,19 @@ esp_err_t fw_update_progress(char *out, size_t cap)
 int fw_update_busy(void)
 {
     return 0;
+}
+
+const char *fw_update_flash_key(void)
+{
+    return "";
+}
+
+int fw_update_index_url(char *out, size_t cap)
+{
+    if (out && cap > 0) {
+        out[0] = '\0';
+    }
+    return -1;
 }
 
 esp_err_t fw_update_progress(char *out, size_t cap)

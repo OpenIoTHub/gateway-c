@@ -13,6 +13,12 @@
 /* 正在下载或写入时为 1。手动上传应避开这段时间。 */
 int fw_update_busy(void);
 
+/* 本固件的 Flash 规格标识（"4mb" / "8mb" / "16mb" / "32mb" / "64mb" / "128mb"，未启用 OTA 时返回 ""）。 */
+const char *fw_update_flash_key(void);
+
+/* 写出本固件实际对照的发布清单 URL（4MB 为 index.json，其余为 index-<flash>.json）。成功返回 0。 */
+int fw_update_index_url(char *out, size_t cap);
+
 /* 写出当前升级进度的一行 JSON：busy，以及进行中的 phase / pct / msg。
  * 没有进行中的任务（含已经结束或失败）时 busy 为 false。 */
 esp_err_t fw_update_progress(char *out, size_t cap);

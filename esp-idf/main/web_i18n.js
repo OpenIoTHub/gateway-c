@@ -1185,6 +1185,86 @@ var OIH_WEB = (function () {
     }
   }
 
+  function fwVerOk(s) {
+    return typeof s === "string" && /^[0-9A-Za-z._+-]{1,31}$/.test(s);
+  }
+
+  function fwDateVer(s) {
+    return typeof s === "string" && /^\d{8}-/.test(s);
+  }
+
+  function fwShouldUpdate(current, latest) {
+    if (!current) return true;
+    if (current === latest) return false;
+    if (fwDateVer(current) && fwDateVer(latest) && current.slice(0, 8) > latest.slice(0, 8)) return false;
+    return true;
+  }
+
+  function evalFirmwareIndex(data, meta) {
+    var chip = meta && typeof meta.target === "string" ? meta.target : "";
+    var flash = meta && typeof meta.flash === "string" && meta.flash ? meta.flash.toLowerCase() : "4mb";
+    var current = meta && typeof meta.version === "string" ? meta.version : "";
+    var file, maxSize, top, chips, i, it, app, sz;
+    if (!/^[a-z0-9]{2,16}$/.test(chip)) {
+      return { ok: false, update: false, error: "固件清单无效" };
+    }
+    if (flash === "4mb") {
+      maxSize = 4 * 1024 * 1024;
+      file = "gateway-c-" + chip + "-app.bin";
+    } else if (flash === "8mb") {
+      maxSize = 4 * 1024 * 1024;
+      file = "gateway-c-" + chip + "-8mb-app.bin";
+    } else if (flash === "16mb" || flash === "32mb" || flash === "64mb" || flash === "128mb") {
+      maxSize = 8 * 1024 * 1024;
+      file = "gateway-c-" + chip + "-" + flash + "-app.bin";
+    } else {
+      return { ok: false, update: false, error: "固件清单无效" };
+    }
+    if (!data || typeof data !== "object" || !fwVerOk(data.version) || !Array.isArray(data.chips)) {
+      return { ok: false, update: false, error: "固件清单无效" };
+    }
+    top = data.version;
+    chips = data.chips;
+    for (i = 0; i < chips.length; i++) {
+      it = chips[i];
+      if (!it || typeof it !== "object" || it.chip !== chip) continue;
+      if (!fwVerOk(it.version) || it.version !== top) {
+        return { ok: false, update: false, error: "固件清单无效" };
+      }
+      app = it.app;
+      sz = app && typeof app.size === "number" ? app.size : NaN;
+      if (!app || typeof app !== "object" || app.path !== file ||
+          !Number.isFinite(sz) || Math.floor(sz) !== sz || sz < 32 || sz > maxSize) {
+        return { ok: false, update: false, error: "固件清单无效" };
+      }
+      return {
+        ok: true,
+        current: current,
+        latest: top,
+        update: fwShouldUpdate(current, top),
+        chip: chip,
+        flash: flash.toUpperCase(),
+        size: sz,
+        error: ""
+      };
+    }
+    return { ok: false, update: false, error: "站点上没有本芯片的固件" };
+  }
+
+  function checkFirmwareIndex(meta) {
+    if (!meta || !meta.indexUrl || !meta.target || typeof fetch !== "function") {
+      return Promise.resolve({ ok: false, failed: true, update: false });
+    }
+    return fetch(meta.indexUrl, { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("http");
+      return r.json();
+    }).then(function (data) {
+      return evalFirmwareIndex(data, meta);
+    }).catch(function () {
+      return { ok: false, failed: true, update: false };
+    });
+  }
+
   return {
     text: text,
     fmt: fmt,
@@ -1196,6 +1276,8 @@ var OIH_WEB = (function () {
     setMode: function (next) { mode = next; },
     lang: langNow,
     packs: packs,
-    replies: replies
+    replies: replies,
+    evalFirmwareIndex: evalFirmwareIndex,
+    checkFirmwareIndex: checkFirmwareIndex
   };
 })();
