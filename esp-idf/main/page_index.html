@@ -11,6 +11,7 @@ h2{text-align:center;margin:8px 0}
 .bar label{margin-right:6px}
 .card{border:1px solid #ddd;border-radius:10px;padding:12px;margin:12px 0;overflow-wrap:anywhere}
 img{display:block;width:min(70vw,300px);height:auto;margin:8px auto}
+[hidden]{display:none!important}
 .ok{color:#07c160}.bad{color:#d33}.tip{color:green;text-align:center;margin:6px 0}
 .qr-warn{background:#fffaf0;border:1px solid #f0c36d;color:#b45309;border-radius:8px;padding:8px 10px;font-size:.88em;line-height:1.45;margin:6px 0}
 select,textarea,input,button{width:100%;box-sizing:border-box;font-size:1em;padding:8px;margin:4px 0;border-radius:8px;border:1px solid #bbb}
@@ -248,8 +249,12 @@ function toggleQr(btn) {
   if (img) {
     if (open && !img.getAttribute("src")) img.setAttribute("src", img.dataset.src || "");
     img.hidden = !open;
+    img.style.display = open ? "block" : "none";
   }
-  if (tip) tip.hidden = !open;
+  if (tip) {
+    tip.hidden = !open;
+    tip.style.display = open ? "" : "none";
+  }
   if (btn) btn.textContent = open ? L("qrHide") : L("qrShow");
 }
 function load() {
