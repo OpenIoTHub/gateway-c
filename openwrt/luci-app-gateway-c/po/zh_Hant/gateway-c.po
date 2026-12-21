@@ -33,6 +33,14 @@ msgstr "已連線"
 msgid "Connecting…"
 msgstr "正在連線…"
 
+#: htdocs/luci-static/resources/view/gateway-c.js:97
+msgid "Copied"
+msgstr "已複製"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:97
+msgid "Copy"
+msgstr "複製"
+
 #: htdocs/luci-static/resources/view/gateway-c.js:273
 msgid "Count"
 msgstr "次數"

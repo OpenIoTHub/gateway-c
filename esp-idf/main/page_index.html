@@ -13,7 +13,7 @@ h2{text-align:center;margin:8px 0}
 img{display:block;width:min(70vw,300px);height:auto;margin:8px auto}
 .ok{color:#07c160}.bad{color:#d33}.tip{color:green;text-align:center;margin:6px 0}
 select,textarea,input,button{width:100%;box-sizing:border-box;font-size:1em;padding:8px;margin:4px 0;border-radius:8px;border:1px solid #bbb}
-button{background:#07c160;color:#fff;border:0}button.d{background:#d33;width:auto;padding:4px 10px}
+button{background:#07c160;color:#fff;border:0}button.d{background:#d33;width:auto;padding:4px 10px}button.c{background:#555;width:auto;padding:3px 9px;font-size:.85em}.mono{font-family:ui-monospace,monospace}
 button:disabled{opacity:.55}
 button.alt{background:#444}#wbox{display:none}
 #fw-mask{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:24px}
@@ -233,6 +233,9 @@ function apply() {
 function tipHtml() {
   return esc(L("tipLead")) + '<a href="https://m.malink.cn/s/RNzqia">' + esc(L("appName")) + "</a>" + esc(L("tipMid"));
 }
+function copyId(btn) {
+  OIH_WEB.copyText(btn && btn.dataset ? btn.dataset.copy : "", btn);
+}
 function load() {
   fetch("/status").then(function (r) { return r.json(); }).then(function (s) {
     var g = JSON.stringify(s.servers.map(function (v) { return v.run_id; }));
@@ -244,7 +247,9 @@ function load() {
         h += '<div class="card"><img src="/DisplayQrHandler?id=' + encodeURIComponent(v.run_id) + '" alt="' + esc(L("qrAlt")) + '">'
           + '<div class="tip">' + tipHtml() + "</div>"
           + "<div>" + esc(L("serverLabel")) + " " + esc(v.host) + ":" + v.tcp_port + ' <b id="on' + i + '"></b></div>'
-          + "<small>" + esc(v.run_id) + '</small> <button class="d" data-id="' + esc(v.run_id) + '" onclick="delTk(this.dataset.id)">' + esc(L("del")) + "</button></div>";
+          + '<small class="mono">' + esc(OIH_WEB.maskId(v.run_id)) + '</small> '
+          + '<button class="c" type="button" data-copy="' + esc(v.run_id) + '" onclick="copyId(this)">' + esc(L("copy")) + '</button> '
+          + '<button class="d" type="button" data-id="' + esc(v.run_id) + '" onclick="delTk(this.dataset.id)">' + esc(L("del")) + "</button></div>";
       });
       if (!s.servers.length) h = '<div class="card">' + esc(L("noLogin")) + "</div>";
       document.getElementById("servers").innerHTML = h;
@@ -254,9 +259,10 @@ function load() {
       cf += '<div style="margin:8px 0">' + esc(c.host) + ":" + c.tcp_port
         + (c.active ? ' <b class="ok">' + esc(L("badgeCurrent")) + "</b>" : "")
         + (c.online ? ' <b class="ok">' + esc(L("badgeOnline")) + "</b>" : ' <span class="bad">' + esc(L("badgeNotLogged")) + "</span>")
-        + "<br><small>" + esc(c.run_id) + "</small> ";
-      if (!c.active) cf += '<button class="d" data-id="' + esc(c.run_id) + '" onclick="useCfg(this.dataset.id)">' + esc(L("use")) + "</button> ";
-      cf += '<button class="d" data-id="' + esc(c.run_id) + '" onclick="delTk(this.dataset.id)">' + esc(L("del")) + "</button></div>";
+        + '<br><small class="mono">' + esc(OIH_WEB.maskId(c.run_id)) + '</small> '
+        + '<button class="c" type="button" data-copy="' + esc(c.run_id) + '" onclick="copyId(this)">' + esc(L("copy")) + "</button> ";
+      if (!c.active) cf += '<button class="d" type="button" data-id="' + esc(c.run_id) + '" onclick="useCfg(this.dataset.id)">' + esc(L("use")) + "</button> ";
+      cf += '<button class="d" type="button" data-id="' + esc(c.run_id) + '" onclick="delTk(this.dataset.id)">' + esc(L("del")) + "</button></div>";
     });
     cel = document.getElementById("cfgs");
     if (cel) cel.innerHTML = cf || esc(L("cfgEmpty"));
@@ -268,7 +274,8 @@ function load() {
       }
     });
     document.getElementById("info").innerHTML = esc(F("infoLine", { version: s.version, target: s.target, idf: s.idf }))
-      + "<br>" + esc(F("infoId", { id: s.uuid }))
+      + "<br>" + esc(F("infoId", { id: OIH_WEB.maskId(s.uuid) }))
+      + (s.uuid ? ' <button class="c" type="button" data-copy="' + esc(s.uuid) + '" onclick="copyId(this)">' + esc(L("copy")) + "</button>" : "")
       + "<br>" + esc(F("infoUp", { n: s.uptime }))
       + "<br>" + esc(F("infoHeap", { free: s.heap_free, min: s.heap_min }))
       + (s.psram ? "<br>" + esc(F("infoPsram", { size: s.psram, free: s.psram_free })) : "");

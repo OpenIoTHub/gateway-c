@@ -15,6 +15,8 @@ button{background:#07c160;color:#fff;border:0}
 #wps{display:none;background:#1677ff}
 #st,#how{color:#444;line-height:1.45}
 small{color:#888}
+.id-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px}
+button.c{background:#555;width:auto;padding:3px 9px;font-size:.85em;margin:0}
 </style>
 </head>
 <body>
@@ -28,7 +30,7 @@ small{color:#888}
 <textarea id="token" rows="3" placeholder="Gateway token (optional; you can also enter it on the admin page after the device is online)"></textarea>
 <button id="btn-save" onclick="save()">Save and connect</button>
 <button id="wps" onclick="wps()">Use the router's WPS</button>
-<small id="gid"></small>
+<div class="id-row"><small id="gid"></small><button id="btn-copy-gid" class="c" type="button" onclick="copyGid()" style="display:none">Copy</button></div>
 <div id="band"></div>
 <script src="/web_i18n.js"></script>
 <script>
@@ -48,10 +50,18 @@ function apply() {
   document.getElementById("token").placeholder = L("portalToken");
   document.getElementById("btn-save").textContent = L("portalSave");
   document.getElementById("wps").textContent = L("portalWps");
-  document.getElementById("gid").textContent = F("portalId", { id: BOOT.uuid });
+  document.getElementById("gid").textContent = F("portalId", { id: OIH_WEB.maskId(BOOT.uuid) });
+  var copyBtn = document.getElementById("btn-copy-gid");
+  if (copyBtn) {
+    copyBtn.textContent = L("copy");
+    copyBtn.style.display = BOOT.uuid ? "inline-block" : "none";
+  }
   if (methods.length || apName) renderHow();
   else document.getElementById("how").textContent = L("portalHow");
   if (!scanDone) document.getElementById("st").textContent = L("portalScan");
+}
+function copyGid() {
+  OIH_WEB.copyText(BOOT.uuid, document.getElementById("btn-copy-gid"));
 }
 function renderHow() {
   var how = document.getElementById("how");

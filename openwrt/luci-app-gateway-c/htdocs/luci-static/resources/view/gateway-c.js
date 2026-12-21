@@ -76,6 +76,57 @@ function badge(text, color) {
 	return E('strong', { 'style': 'color:' + color }, [ text ]);
 }
 
+function maskId(id) {
+	var s = id == null ? '' : String(id).trim();
+	if (s.length <= 14)
+		return s;
+	return s.slice(0, 8) + '…' + s.slice(-4);
+}
+
+function copyText(text, btn) {
+	var s = text == null ? '' : String(text);
+	if (!s)
+		return;
+
+	function done(ok) {
+		if (!btn)
+			return;
+		btn.textContent = ok ? _('Copied') : _('Copy');
+		window.setTimeout(function() {
+			if (btn)
+				btn.textContent = _('Copy');
+		}, 1500);
+	}
+
+	function fallback() {
+		try {
+			var ta = document.createElement('textarea');
+			ta.value = s;
+			ta.setAttribute('readonly', '');
+			ta.style.position = 'fixed';
+			ta.style.top = '-9999px';
+			ta.style.opacity = '0';
+			document.body.appendChild(ta);
+			ta.select();
+			if (ta.setSelectionRange)
+				ta.setSelectionRange(0, s.length);
+			var ok = document.execCommand && document.execCommand('copy');
+			document.body.removeChild(ta);
+			done(!!ok);
+		}
+		catch (e) {
+			done(false);
+		}
+	}
+
+	if (navigator.clipboard && navigator.clipboard.writeText) {
+		navigator.clipboard.writeText(s).then(function() { done(true); }, fallback);
+	}
+	else {
+		fallback();
+	}
+}
+
 function setContent(node, children) {
 	while (node.firstChild)
 		node.removeChild(node.firstChild);
@@ -87,6 +138,9 @@ function setContent(node, children) {
 return view.extend({
 	/* The QR code only changes when the gateway gets a new identity. */
 	qrSvg: null,
+
+	/* Rendered runId; avoid resetting the Copy button on every poll tick. */
+	renderedRunId: null,
 
 	/* The rendered page; the status and log nodes are looked up in it. */
 	root: null,
@@ -122,7 +176,23 @@ return view.extend({
 			!registered ? badge(_('Not registered yet'), '#d08000') :
 			st.online ? badge(_('Connected'), 'green') : badge(_('Connecting…'), '#d08000'));
 		row('version', reachable ? '%s (%s/%s)'.format(st.version, st.os, st.arch) : '-');
-		row('id', registered ? String(st.runId) : '-');
+		var runId = registered ? String(st.runId || '') : '';
+		if (this.renderedRunId !== runId) {
+			this.renderedRunId = runId;
+			if (runId !== '') {
+				row('id', [
+					E('code', { 'style': 'margin-right:0.5em' }, [ maskId(runId) ]),
+					E('button', {
+						'type': 'button',
+						'class': 'btn cbi-button',
+						'click': function(ev) { copyText(runId, ev.currentTarget); }
+					}, [ _('Copy') ])
+				]);
+			}
+			else {
+				row('id', '-');
+			}
+		}
 		row('host', registered ? String(st.serverHost) : '-');
 		row('uptime', reachable ? formatUptime(+st.uptime || 0) : '-');
 		row('caps', reachable && Array.isArray(st.capabilities) ? st.capabilities.join(' ') : '-');
@@ -204,6 +274,7 @@ return view.extend({
 						ui.hideModal();
 						return callReset().then(function() {
 							self.qrSvg = null;
+							self.renderedRunId = null;
 							return self.fetchState();
 						}).then(function(data) {
 							self.update(data);

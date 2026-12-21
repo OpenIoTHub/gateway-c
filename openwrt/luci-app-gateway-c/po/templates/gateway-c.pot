@@ -29,6 +29,14 @@ msgstr ""
 msgid "Connecting…"
 msgstr ""
 
+#: htdocs/luci-static/resources/view/gateway-c.js:97
+msgid "Copied"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:97
+msgid "Copy"
+msgstr ""
+
 #: htdocs/luci-static/resources/view/gateway-c.js:273
 msgid "Count"
 msgstr ""

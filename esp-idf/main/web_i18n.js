@@ -44,6 +44,9 @@ var OIH_WEB = (function () {
       badgeNotLogged: "Not logged in",
       use: "Use",
       del: "Delete",
+      copy: "Copy",
+      copied: "Copied",
+      copyFail: "Copy failed",
       serverLabel: "Server",
       confirmDel: "Delete this configuration? It cannot be selected again.",
       confirmUse: "Log in with this configuration? The current one logs out but stays in the list.",
@@ -211,6 +214,9 @@ var OIH_WEB = (function () {
       badgeNotLogged: "未登录",
       use: "使用",
       del: "删除",
+      copy: "复制",
+      copied: "已复制",
+      copyFail: "复制失败",
       serverLabel: "服务器",
       confirmDel: "删除后这份配置无法再选，确定删除？",
       confirmUse: "改用这份配置登录？当前登录的配置会退出，但仍保留在列表里。",
@@ -378,6 +384,9 @@ var OIH_WEB = (function () {
       badgeNotLogged: "未登入",
       use: "使用",
       del: "刪除",
+      copy: "複製",
+      copied: "已複製",
+      copyFail: "複製失敗",
       serverLabel: "伺服器",
       confirmDel: "刪除後這份設定無法再選，確定刪除？",
       confirmUse: "改用這份設定登入？目前登入的設定會登出，但仍留在清單裡。",
@@ -545,6 +554,9 @@ var OIH_WEB = (function () {
       badgeNotLogged: "未ログイン",
       use: "使う",
       del: "削除",
+      copy: "コピー",
+      copied: "コピーしました",
+      copyFail: "コピーに失敗しました",
       serverLabel: "サーバー",
       confirmDel: "この設定を削除しますか？削除すると再び選べません。",
       confirmUse: "この設定でログインしますか？今のログインは外れますが、一覧には残ります。",
@@ -712,6 +724,9 @@ var OIH_WEB = (function () {
       badgeNotLogged: "로그인 안 됨",
       use: "사용",
       del: "삭제",
+      copy: "복사",
+      copied: "복사됨",
+      copyFail: "복사 실패",
       serverLabel: "서버",
       confirmDel: "이 구성을 삭제할까요? 삭제하면 다시 선택할 수 없습니다.",
       confirmUse: "이 구성으로 로그인할까요? 현재 로그인은 끝나지만 목록에는 남습니다.",
@@ -1048,13 +1063,61 @@ var OIH_WEB = (function () {
   };
 
   var patterns = [
-    { re: /^已添加 (.+)（服务器 (.+):(\d+)）$/, key: "added", vars: function (m) { return { id: m[1], host: m[2], port: m[3] }; } },
-    { re: /^已更新 (.+)（服务器 (.+):(\d+)）$/, key: "updated", vars: function (m) { return { id: m[1], host: m[2], port: m[3] }; } },
+    { re: /^已添加 (.+)（服务器 (.+):(\d+)）$/, key: "added", vars: function (m) { return { id: maskId(m[1]), host: m[2], port: m[3] }; } },
+    { re: /^已更新 (.+)（服务器 (.+):(\d+)）$/, key: "updated", vars: function (m) { return { id: maskId(m[1]), host: m[2], port: m[3] }; } },
     { re: /^已保存的配置已满（(\d+)），请先删除一个$/, key: "full", vars: function (m) { return { n: m[1] }; } },
-    { re: /^申请失败：([\s\S]*)$/, key: "reqFail", vars: function (m, code) { return { detail: exact(m[1], code) || m[1] }; } },
+    { re: /^申请失败：([\s\S]*)$/, key: "reqFail", vars: function (m, code) { return { detail: exact(m[1], code) || maskUuids(m[1]) }; } },
     { re: /^正在进入配网，热点 (.+)。断电再开机会继续连接原来的 Wi-Fi。$/, key: "reprov", vars: function (m) { return { ap: m[1] }; } },
-    { re: /^已改用 (.+) 登录$/, key: "switched", vars: function (m) { return { id: m[1] }; } }
+    { re: /^已改用 (.+) 登录$/, key: "switched", vars: function (m) { return { id: maskId(m[1]) }; } }
   ];
+
+  function maskId(id) {
+    var s = id == null ? "" : String(id).trim();
+    if (s.length <= 14) return s;
+    return s.slice(0, 8) + "…" + s.slice(-4);
+  }
+
+  function maskUuids(s) {
+    if (s == null) return "";
+    return String(s).replace(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g, function (m) {
+      return maskId(m);
+    });
+  }
+
+  function copyText(val, btn) {
+    var s = val == null ? "" : String(val);
+    if (!s) return;
+    function done(ok) {
+      if (!btn) return;
+      btn.textContent = text(ok ? "copied" : "copyFail");
+      setTimeout(function () {
+        if (btn) btn.textContent = text("copy");
+      }, 1500);
+    }
+    function fallback() {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = s;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        if (ta.setSelectionRange) ta.setSelectionRange(0, s.length);
+        var ok = document.execCommand && document.execCommand("copy");
+        document.body.removeChild(ta);
+        done(!!ok);
+      } catch (e) {
+        done(false);
+      }
+    }
+    if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(s).then(function () { done(true); }, fallback);
+    } else {
+      fallback();
+    }
+  }
 
   function match(tag) {
     var parts, primary, i;
@@ -1141,7 +1204,7 @@ var OIH_WEB = (function () {
     if (s == null) return "";
     s = String(s);
     code = langNow();
-    if (code === "zh") return s;
+    if (code === "zh") return maskUuids(s);
     hit = exact(s, code);
     if (hit) return hit;
     for (i = 0; i < patterns.length; i++) {
@@ -1149,7 +1212,7 @@ var OIH_WEB = (function () {
       if (!found) continue;
       return fmt(patterns[i].key, patterns[i].vars(found, code));
     }
-    return s;
+    return maskUuids(s);
   }
 
   function bind(select, onChange) {
@@ -1278,6 +1341,9 @@ var OIH_WEB = (function () {
     packs: packs,
     replies: replies,
     evalFirmwareIndex: evalFirmwareIndex,
-    checkFirmwareIndex: checkFirmwareIndex
+    checkFirmwareIndex: checkFirmwareIndex,
+    maskId: maskId,
+    maskUuids: maskUuids,
+    copyText: copyText
   };
 })();
