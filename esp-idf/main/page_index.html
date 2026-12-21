@@ -12,6 +12,7 @@ h2{text-align:center;margin:8px 0}
 .card{border:1px solid #ddd;border-radius:10px;padding:12px;margin:12px 0;overflow-wrap:anywhere}
 img{display:block;width:min(70vw,300px);height:auto;margin:8px auto}
 .ok{color:#07c160}.bad{color:#d33}.tip{color:green;text-align:center;margin:6px 0}
+.qr-warn{background:#fffaf0;border:1px solid #f0c36d;color:#b45309;border-radius:8px;padding:8px 10px;font-size:.88em;line-height:1.45;margin:6px 0}
 select,textarea,input,button{width:100%;box-sizing:border-box;font-size:1em;padding:8px;margin:4px 0;border-radius:8px;border:1px solid #bbb}
 button{background:#07c160;color:#fff;border:0}button.d{background:#d33;width:auto;padding:4px 10px}button.c{background:#555;width:auto;padding:3px 9px;font-size:.85em}.mono{font-family:ui-monospace,monospace}
 button:disabled{opacity:.55}
@@ -150,6 +151,7 @@ details summary{cursor:pointer;font-size:.92em;margin:6px 0;color:#444}
 <script src="/web_i18n.js"></script>
 <script>
 var sig = null;
+var qrOpen = {};
 function L(key) { return OIH_WEB.text(key); }
 function F(key, vars) { return OIH_WEB.fmt(key, vars); }
 function esc(s) {
@@ -236,6 +238,20 @@ function tipHtml() {
 function copyId(btn) {
   OIH_WEB.copyText(btn && btn.dataset ? btn.dataset.copy : "", btn);
 }
+function toggleQr(btn) {
+  var id = btn && btn.dataset ? btn.dataset.id : "";
+  var idx = btn && btn.dataset ? btn.dataset.idx : "";
+  var img = document.getElementById("qrimg" + idx);
+  var tip = document.getElementById("qrtip" + idx);
+  var open = !qrOpen[id];
+  qrOpen[id] = open;
+  if (img) {
+    if (open && !img.getAttribute("src")) img.setAttribute("src", img.dataset.src || "");
+    img.hidden = !open;
+  }
+  if (tip) tip.hidden = !open;
+  if (btn) btn.textContent = open ? L("qrHide") : L("qrShow");
+}
 function load() {
   fetch("/status").then(function (r) { return r.json(); }).then(function (s) {
     var g = JSON.stringify(s.servers.map(function (v) { return v.run_id; }));
@@ -244,8 +260,13 @@ function load() {
       sig = g;
       h = "";
       s.servers.forEach(function (v, i) {
-        h += '<div class="card"><img src="/DisplayQrHandler?id=' + encodeURIComponent(v.run_id) + '" alt="' + esc(L("qrAlt")) + '">'
-          + '<div class="tip">' + tipHtml() + "</div>"
+        var open = !!qrOpen[v.run_id];
+        var qrUrl = "/DisplayQrHandler?id=" + encodeURIComponent(v.run_id);
+        h += '<div class="card">'
+          + '<div class="qr-warn">' + esc(L("qrWarn")) + "</div>"
+          + '<button type="button" class="alt" data-id="' + esc(v.run_id) + '" data-idx="' + i + '" onclick="toggleQr(this)">' + esc(open ? L("qrHide") : L("qrShow")) + "</button>"
+          + '<img id="qrimg' + i + '" data-src="' + qrUrl + '"' + (open ? ' src="' + qrUrl + '"' : " hidden") + ' alt="' + esc(L("qrAlt")) + '">'
+          + '<div id="qrtip' + i + '" class="tip"' + (open ? "" : " hidden") + ">" + tipHtml() + "</div>"
           + "<div>" + esc(L("serverLabel")) + " " + esc(v.host) + ":" + v.tcp_port + ' <b id="on' + i + '"></b></div>'
           + '<small class="mono">' + esc(OIH_WEB.maskId(v.run_id)) + '</small> '
           + '<button class="c" type="button" data-copy="' + esc(v.run_id) + '" onclick="copyId(this)">' + esc(L("copy")) + '</button> '

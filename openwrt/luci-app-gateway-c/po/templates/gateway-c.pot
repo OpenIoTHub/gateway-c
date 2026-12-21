@@ -49,6 +49,18 @@ msgstr ""
 msgid "Disabled features"
 msgstr ""
 
+#: htdocs/luci-static/resources/view/gateway-c.js:305
+msgid "Do not share or leak this QR code; anyone with it may add or access your gateway."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:176
+msgid "Hide QR code"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/gateway-c.js:176
+msgid "Show QR code"
+msgstr ""
+
 #: htdocs/luci-static/resources/view/gateway-c.js:294
 msgid "Enable"
 msgstr ""

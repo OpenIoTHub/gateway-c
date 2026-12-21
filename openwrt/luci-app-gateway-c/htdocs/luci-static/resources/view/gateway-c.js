@@ -139,6 +139,9 @@ return view.extend({
 	/* The QR code only changes when the gateway gets a new identity. */
 	qrSvg: null,
 
+	/* Keep QR hidden until the user explicitly opens it. */
+	qrVisible: false,
+
 	/* Rendered runId; avoid resetting the Copy button on every poll tick. */
 	renderedRunId: null,
 
@@ -159,6 +162,44 @@ return view.extend({
 			L.resolveDefault(callStatus(), {}),
 			L.resolveDefault(callAccessLog(), {})
 		]);
+	},
+
+	syncQrView: function() {
+		var img = this.node('gwc-qr'),
+		    warn = this.node('gwc-qr-warn'),
+		    btn = this.node('gwc-qr-toggle');
+
+		if (!img || !warn || !btn)
+			return;
+
+		if (this.qrSvg) {
+			warn.style.display = '';
+			btn.style.display = '';
+			btn.textContent = this.qrVisible ? _('Hide QR code') : _('Show QR code');
+			if (this.qrVisible) {
+				/* An <img> never runs scripts inside the SVG. */
+				img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(this.qrSvg);
+				img.style.display = '';
+			}
+			else {
+				img.removeAttribute('src');
+				img.style.display = 'none';
+			}
+		}
+		else {
+			this.qrVisible = false;
+			warn.style.display = 'none';
+			btn.style.display = 'none';
+			img.removeAttribute('src');
+			img.style.display = 'none';
+		}
+	},
+
+	handleToggleQr: function() {
+		if (!this.qrSvg)
+			return;
+		this.qrVisible = !this.qrVisible;
+		this.syncQrView();
 	},
 
 	updateStatus: function(running, st) {
@@ -206,10 +247,8 @@ return view.extend({
 		if (registered && typeof(st.qrSvg) == 'string' && st.qrSvg != '') {
 			if (this.qrSvg !== st.qrSvg) {
 				this.qrSvg = st.qrSvg;
-				/* An <img> never runs scripts inside the SVG. */
-				img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(st.qrSvg);
 			}
-			img.style.display = '';
+			this.syncQrView();
 			setContent(hint, [
 				_('Scan this QR code with the OpenIoTHub app to add this gateway to your account.'),
 				E('br'),
@@ -219,7 +258,7 @@ return view.extend({
 		}
 		else {
 			this.qrSvg = null;
-			img.style.display = 'none';
+			this.syncQrView();
 			setContent(hint, !running ? _('The gateway is not running. Enable it below, then press "Save & Apply".') :
 				!reachable ? _('Waiting for the gateway to start…') :
 				_('The gateway is asking the server for an identity. This needs Internet access; the QR code appears here as soon as it succeeds.'));
@@ -274,6 +313,7 @@ return view.extend({
 						ui.hideModal();
 						return callReset().then(function() {
 							self.qrSvg = null;
+							self.qrVisible = false;
 							self.renderedRunId = null;
 							return self.fetchState();
 						}).then(function(data) {
@@ -299,6 +339,17 @@ return view.extend({
 			E('h3', {}, [ _('Status') ]),
 			E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:1.5em;align-items:flex-start' }, [
 				E('div', { 'style': 'flex:0 0 260px;max-width:100%;text-align:center' }, [
+					E('p', {
+						'id': 'gwc-qr-warn',
+						'style': 'display:none;background:#fffaf0;border:1px solid #f0c36d;color:#b45309;padding:8px;border-radius:4px;font-size:0.9em;margin:0 0 8px'
+					}, [ _('Do not share or leak this QR code; anyone with it may add or access your gateway.') ]),
+					E('button', {
+						'id': 'gwc-qr-toggle',
+						'type': 'button',
+						'class': 'btn cbi-button cbi-button-action',
+						'style': 'display:none;margin-bottom:10px',
+						'click': ui.createHandlerFn(this, 'handleToggleQr')
+					}, [ _('Show QR code') ]),
 					E('img', {
 						'id': 'gwc-qr',
 						'alt': _('QR code to add this gateway'),

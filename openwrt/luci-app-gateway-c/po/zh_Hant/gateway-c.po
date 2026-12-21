@@ -53,6 +53,18 @@ msgstr "除錯"
 msgid "Disabled features"
 msgstr "關閉的功能"
 
+#: htdocs/luci-static/resources/view/gateway-c.js:305
+msgid "Do not share or leak this QR code; anyone with it may add or access your gateway."
+msgstr "請勿將此 QR code 截圖或洩漏給他人，以免他人加入或存取您的閘道。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:176
+msgid "Hide QR code"
+msgstr "隱藏 QR code"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:176
+msgid "Show QR code"
+msgstr "點擊顯示 QR code"
+
 #: htdocs/luci-static/resources/view/gateway-c.js:294
 msgid "Enable"
 msgstr "啟用"

@@ -53,6 +53,18 @@ msgstr "디버그"
 msgid "Disabled features"
 msgstr "끈 기능"
 
+#: htdocs/luci-static/resources/view/gateway-c.js:305
+msgid "Do not share or leak this QR code; anyone with it may add or access your gateway."
+msgstr "이 QR 코드를 캡처하거나 타인에게 공유하지 마세요. 권한 없는 사용자가 게이트웨이에 접근할 수 있습니다."
+
+#: htdocs/luci-static/resources/view/gateway-c.js:176
+msgid "Hide QR code"
+msgstr "QR 코드 숨기기"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:176
+msgid "Show QR code"
+msgstr "QR 코드 표시"
+
 #: htdocs/luci-static/resources/view/gateway-c.js:294
 msgid "Enable"
 msgstr "사용"

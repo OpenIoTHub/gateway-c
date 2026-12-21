@@ -646,7 +646,8 @@ static void test_http(void)
     resp = http_fetch(port, "GET", "/");
     CHECK(strncmp(resp, "HTTP/1.1 200 ", 13) == 0);
     CHECK(strstr(resp, "Content-Type: text/html; charset=utf-8\r\n") != NULL);
-    CHECK(strstr(resp, "src=\"/DisplayQrHandler\"") != NULL);
+    CHECK(strstr(resp, "data-src=\"/DisplayQrHandler\"") != NULL);
+    CHECK(strstr(resp, "id=\"qr-toggle\"") != NULL);
     CHECK(strstr(resp, "class=\"tip\"") != NULL);
     CHECK(strstr(resp, "Access log") != NULL);
     CHECK(strstr(resp, "访问日志") != NULL); /* 简体文案在页面里，由浏览器按语言选用 */

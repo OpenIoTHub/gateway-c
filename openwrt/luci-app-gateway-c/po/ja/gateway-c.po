@@ -53,6 +53,18 @@ msgstr "デバッグ"
 msgid "Disabled features"
 msgstr "無効にする機能"
 
+#: htdocs/luci-static/resources/view/gateway-c.js:305
+msgid "Do not share or leak this QR code; anyone with it may add or access your gateway."
+msgstr "この QR コードをスクリーンショットしたり他人に共有しないでください。不正にゲートウェイへアクセスされる恐れがあります。"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:176
+msgid "Hide QR code"
+msgstr "QR コードを隠す"
+
+#: htdocs/luci-static/resources/view/gateway-c.js:176
+msgid "Show QR code"
+msgstr "QR コードを表示"
+
 #: htdocs/luci-static/resources/view/gateway-c.js:294
 msgid "Enable"
 msgstr "有効"
