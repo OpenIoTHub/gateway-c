@@ -461,16 +461,24 @@ static esp_err_t save_post(httpd_req_t *req)
     if (!body) {
         return httpd_resp_send_500(req);
     }
-    while (got < (int)req->content_len) {
-        int n = httpd_req_recv(req, body + got, (size_t)((int)req->content_len - got));
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
+    {
+        int timeouts = 0;
+        while (got < (int)req->content_len) {
+            int n = httpd_req_recv(req, body + got, (size_t)((int)req->content_len - got));
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                if (++timeouts >= 3) {
+                    free(body);
+                    return ESP_FAIL;
+                }
+                continue;
+            }
+            if (n <= 0) {
+                free(body);
+                return ESP_FAIL;
+            }
+            timeouts = 0;
+            got += n;
         }
-        if (n <= 0) {
-            free(body);
-            return ESP_FAIL;
-        }
-        got += n;
     }
     body[got] = '\0';
     o = cJSON_Parse(body);

@@ -37,6 +37,8 @@ void oih_esp_thread_counts(uint32_t *alive, uint32_t *peak, uint32_t *failed);
 /* 线程池（栈在 PSRAM 时）：现在停着等活的任务数、交给停着的任务的线程数、为线程新建的任务数。
  * 参数可为 NULL。 */
 void oih_esp_thread_pool_stats(uint32_t *idle, uint32_t *reused, uint32_t *created);
+/* 主动唤醒并退出停在线程池里的空闲任务，归还片内 TCB 与 lwIP 线程信号量；返回回收的任务数。 */
+int oih_esp_thread_pool_drain(void);
 
 /* ---- 多核 ----
  * 网关线程不绑核，双核芯片（ESP32、ESP32-S3）上由调度器分到两个核。每个线程在开始和结束时
@@ -91,11 +93,13 @@ void oih_esp_ble_set_mem_hooks(oih_esp_ble_prepare_fn prepare, oih_esp_ble_done_
 /* ---- 不经网关名额的套接字 ----
  * 内置网页（esp_http_server）同时保持的连接数。它另外固定占 3 个：监听、控制口的收和发。
  * 检查、下载固件的 HTTPS 客户端再占 1 个。oih_pal_socket_budget 从 lwIP 的套接字表里扣掉这些。
- * 网页连接数要盖住浏览器对同一地址的 6 条并发连接再留一条余量：以前只有 3 条时，页面一并发
- * LRU 就不停踢掉保活连接，实测一半的请求要重建连接重发。 */
-#define OIH_ESP_WEB_MAX_CONNS   7
-#define OIH_ESP_WEB_FIXED_SOCKS 3
-#define OIH_ESP_FW_CLIENT_SOCKS 1
+ * 无 PSRAM 留 7 条（盖住单个浏览器的 6 条并发保活连接再留一条余量）；有 PSRAM 时扩到 10 条
+ * （配合 sdkconfig.defaults.psram 的 LWIP_MAX_SOCKETS=52，仍为网关留出 38 条套接字名额），
+ * 支持多标签页 / 小程序与网页并发访问内置 API，不再频繁 LRU 踢掉正在保活的连接。 */
+#define OIH_ESP_WEB_MAX_CONNS       7
+#define OIH_ESP_WEB_MAX_CONNS_PSRAM 10
+#define OIH_ESP_WEB_FIXED_SOCKS     3
+#define OIH_ESP_FW_CLIENT_SOCKS     1
 
 #ifdef __cplusplus
 }

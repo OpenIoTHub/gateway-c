@@ -27,6 +27,7 @@ static const char *TAG = "datagram";
 /* 访问端常常开了 datagram 就不再关流。套接字表很小的时候，两边都没有报文就自己关掉；
  * 套接字紧缺时再收紧空闲回收时间，尽早归还 IPv4/IPv6 UDP 套接字。 */
 #define DG_IDLE_MS        15000u
+#define DG_PSRAM_IDLE_MS  60000u
 #define DG_SCARCE_IDLE_MS 5000u
 
 typedef struct {
@@ -72,7 +73,8 @@ static bool dg_idle(dg_t *d)
     if (oih_pal_socket_budget() <= 0) {
         return false;
     }
-    limit = oih_pal_socket_scarce() ? DG_SCARCE_IDLE_MS : DG_IDLE_MS;
+    limit = oih_pal_socket_scarce() ? DG_SCARCE_IDLE_MS
+                                    : (oih_pal_queue_external() ? DG_PSRAM_IDLE_MS : DG_IDLE_MS);
     last = __atomic_load_n(&d->active_ms, __ATOMIC_RELAXED);
     now = oih_pal_now_ms();
     return now > last && now - last >= limit;

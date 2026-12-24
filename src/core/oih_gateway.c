@@ -196,8 +196,9 @@ oih_gateway_t *oih_gateway_new(const oih_gateway_config_t *cfg)
         gw->cfg.mem.stall_ms = 0;
     }
     if (gw->cfg.mem.available) {
-        /* 等内存的流不能把会话的读线程一直堵着：交给 yamux 去复位这样的流 */
-        if (gw->cfg.mux.unread_stall_timeout_ms == 0) {
+        /* 无外置内存时接收缓冲远小于 256 KiB 窗口，等内存的流发来数据会堵住会话读线程，
+         * 交给 yamux 限时复位；有外置 PSRAM 时接收缓冲可放大到窗口上限且不限制并发，不误杀慢流。 */
+        if (gw->cfg.mux.unread_stall_timeout_ms == 0 && !oih_gw_has_external_ram(gw)) {
             gw->cfg.mux.unread_stall_timeout_ms = (uint32_t)gw->cfg.mem.stall_ms;
         }
         if (gw->cfg.mem.flow_need > gw->cfg.mem.stream_need) {
@@ -347,24 +348,25 @@ int oih_gw_spawn(oih_gateway_t *gw, oih_thread_fn fn, void *arg, size_t stack)
 #define MEM_POLL_MS 50
 /* 有流在等内存时，探一下闲了这么久的会话，这么久没有应答就关掉。
  * 要赶在等待的流因为数据堵住会话被复位之前（mem.stall_ms，缺省 2 秒）。 */
-#define MEM_PROBE_IDLE_MS    200u
-#define MEM_PROBE_TIMEOUT_MS 800u
+#define MEM_PROBE_IDLE_MS          200u
+#define MEM_PROBE_TIMEOUT_MS       800u
+/* 有 PSRAM 时仅对无流空会话保守探活，避免跨公网/无线瞬时抖动误杀承载活跃 API 的工作会话。 */
+#define MEM_PROBE_PSRAM_IDLE_MS    2000u
+#define MEM_PROBE_PSRAM_TIMEOUT_MS 3000u
 
 static bool is_direct_kind(oih_session_kind_t kind)
 {
     return kind == OIH_SESS_P2P || kind == OIH_SESS_IPV6;
 }
 
-/* 访问端丢下的 P2P 会话和子会话（关 P2P 时对端什么都不发）还占着线程和内存，等保活发现要好几秒，
- * 新流等不了那么久（P2P 的访问端只等 3 秒应答）。死掉的会话很快关闭、把内存还出来；活着的马上应答，不受影响。
- * 登录用的主会话不探：它断了要重新登录，误判的代价大，有自己的保活。调用者持 gw->mx。 */
-static void probe_idle_sessions_locked(oih_gateway_t *gw)
+/* 有 PSRAM 且套接字紧缺时只对当前无流的空辅助会话保守探活，不干扰承载在途请求的活跃会话。调用者持 gw->mx。 */
+static void probe_empty_aux_sessions_locked(oih_gateway_t *gw)
 {
     int i;
 
     for (i = 0; i < gw->n_sessions; i++) {
-        if (gw->sessions[i].kind != OIH_SESS_MAIN) {
-            oih_yamux_probe(gw->sessions[i].sess, MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
+        if (gw->sessions[i].kind != OIH_SESS_MAIN && oih_yamux_num_streams(gw->sessions[i].sess) == 0) {
+            oih_yamux_probe(gw->sessions[i].sess, MEM_PROBE_PSRAM_IDLE_MS, MEM_PROBE_PSRAM_TIMEOUT_MS);
         }
     }
 }
@@ -461,7 +463,7 @@ void oih_gw_preempt_mdns(oih_gateway_t *gw, int wait_ms)
             oih_cond_timedwait(gw->cond, gw->mx, (uint32_t)(deadline - now));
         }
         oih_mutex_unlock(gw->mx);
-        if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+        if (gw->cfg.mem.available && !oih_gw_has_external_ram(gw)) {
             /* 给 RTOS 空闲任务短暂窗口回收刚退出 mDNS 处理线程的片内任务栈与 TCB。 */
             oih_pal_sleep_ms(20);
         }
@@ -558,7 +560,7 @@ bool oih_gw_mdns_enter(oih_gateway_t *gw, uint32_t *gen_out, const char **why_ou
         oih_mutex_unlock(gw->mx);
         return false;
     }
-    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+    if (gw->cfg.mem.available && !oih_gw_has_external_ram(gw)) {
         size_t avail = gw->cfg.mem.available(gw->cfg.mem.user);
         size_t pending;
         uint32_t waiting;
@@ -615,14 +617,14 @@ void oih_gw_mdns_leave(oih_gateway_t *gw)
 
 void oih_gw_tls_dial_lock(oih_gateway_t *gw)
 {
-    if (gw && gw->tls_mx && gw->cfg.mem.available && !oih_pal_queue_external()) {
+    if (gw && gw->tls_mx && gw->cfg.mem.available && !oih_gw_has_external_ram(gw)) {
         oih_mutex_lock(gw->tls_mx);
     }
 }
 
 void oih_gw_tls_dial_unlock(oih_gateway_t *gw)
 {
-    if (gw && gw->tls_mx && gw->cfg.mem.available && !oih_pal_queue_external()) {
+    if (gw && gw->tls_mx && gw->cfg.mem.available && !oih_gw_has_external_ram(gw)) {
         oih_mutex_unlock(gw->tls_mx);
     }
 }
@@ -686,15 +688,23 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
                 break; /* 访问端不要了，或会话没了 */
             }
         }
-        /* 已放行的流还没分配完的那部分、存活的流留给在途数据的那一份，都不能再分给别人 */
-        oih_mutex_lock(gw->mem_mx);
-        pending = gw->mem_pending + gw->mem_held;
-        if (avail >= pending && avail - pending >= g->stream_need + g->reserve) {
-            gw->mem_pending += g->stream_need;
-            resv->bytes = g->stream_need;
-            admitted = true;
+        /* 已放行的流还没分配完的那部分、存活的流留给在途数据的那一份，都不能再分给别人。
+         * 有外置 PSRAM 时同时校验外置内存总容量（stream_buf_init + pump_buf），只防总内存超出系统总量。 */
+        {
+            bool ext_ok = true;
+            if (oih_gw_has_external_ram(gw) && g->buffer_charge) {
+                size_t ext_need = (size_t)gw->cfg.mux.stream_buf_init + gw->cfg.pump_buf;
+                (void)g->buffer_charge(g->user, ext_need, &ext_ok);
+            }
+            oih_mutex_lock(gw->mem_mx);
+            pending = gw->mem_pending + gw->mem_held;
+            if (ext_ok && avail >= pending && avail - pending >= g->stream_need + g->reserve) {
+                gw->mem_pending += g->stream_need;
+                resv->bytes = g->stream_need;
+                admitted = true;
+            }
+            oih_mutex_unlock(gw->mem_mx);
         }
-        oih_mutex_unlock(gw->mem_mx);
         if (admitted) {
             break;
         }
@@ -703,7 +713,7 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
             why = g->wait_ms > 0 ? "waited long enough" : "waiting is disabled";
             break;
         }
-        if (!oih_pal_queue_external()) {
+        if (!oih_gw_has_external_ram(gw)) {
             bool had_mdns = gw->mdns_active > 0;
             /* 无外置内存且新流被挡在闸门外时，立即回收已经没有流的空闲辅助会话（工作连接/IPv6/P2P），
              * 并立即中断在途 mDNSFind 扫描以腾出线程栈、套接字与堆内存。 */
@@ -724,7 +734,8 @@ bool oih_gw_mem_admit(oih_gateway_t *gw, oih_yamux_stream_t *st, oih_mem_resv_t 
                 }
             }
         } else {
-            probe_idle_sessions_locked(gw);
+            /* 有外置内存时仅在真正触及总内存上限时刷空缓冲池归还堆，不发短超时探活误杀活跃会话。 */
+            oih_pal_buffer_pool_flush();
         }
         if (!waited) {
             waited = true;
@@ -862,20 +873,44 @@ static size_t gw_mem_room(void *user)
     return avail - pending - g->reserve;
 }
 
-/* 转发的空闲判断来问（oih_pump_set_mem_check）：此刻还放得下两条新流吗。
- * 放不下就算紧张，安静够久的转发让出内存。yamux 在内存不够时直接拒绝新流、不排队，
- * 所以不能等到有流在闸门前等了才让。 */
+/* 转发的空闲判断来问（oih_pump_set_mem_check）：
+ *   - 无 PSRAM 时：片内空闲放不下两条新流就算紧张，安静够久的转发尽快让出内存；
+ *   - 有 PSRAM 时：不提前拆 HTTP 保活连接，只在真正触及系统总内存上限（有流在闸门排队、
+ *     外置 PSRAM 放不下新流、或片内跌破安全底线）时才返回 true。 */
 static bool gw_mem_tight(void *user)
 {
     oih_gateway_t *gw = (oih_gateway_t *)user;
     const oih_mem_gate_t *g = &gw->cfg.mem;
     size_t avail = g->available(g->user);
     size_t pending;
+    uint32_t waiting;
 
     oih_mutex_lock(gw->mem_mx);
     pending = gw->mem_pending + gw->mem_held;
+    waiting = gw->mem_stats.waiting;
     oih_mutex_unlock(gw->mem_mx);
+    if (oih_gw_has_external_ram(gw)) {
+        if (waiting > 0) {
+            return true;
+        }
+        if (g->buffer_charge) {
+            bool ext_ok = true;
+            (void)g->buffer_charge(g->user, (size_t)gw->cfg.mux.stream_buf_init + gw->cfg.pump_buf, &ext_ok);
+            if (!ext_ok) {
+                return true;
+            }
+        }
+        return avail < pending || avail - pending < g->stream_need + g->reserve;
+    }
     return avail < pending || avail - pending < 2u * g->stream_need + g->reserve;
+}
+
+bool oih_gw_mem_tight(oih_gateway_t *gw)
+{
+    if (!gw || !gw->cfg.mem.available) {
+        return false;
+    }
+    return gw_mem_tight(gw);
 }
 
 /* 分级内存压力（0 宽松 / 1 偏紧 / 2 紧急有流排队），仅对无 PSRAM 片内内存启用快速让出 */
@@ -886,7 +921,7 @@ static int gw_mem_pressure(void *user)
     size_t avail, pending;
     uint32_t waiting;
 
-    if (!g->available || oih_pal_queue_external()) {
+    if (!g->available || oih_gw_has_external_ram(gw)) {
         return 0;
     }
     avail = g->available(g->user);
@@ -907,7 +942,8 @@ static int gw_mem_pressure(void *user)
  * 拿走 bytes 字节之后余量还在吗。调用者持有会话或流的锁，这里只拿 mem_mx。
  * 只扣已放行、还没分配完的预留，不扣留给在途数据的那一份（mem_held）：那是各条流都忙到顶时才用得上的数，
  * 为它把一两千字节的排队缓冲也挡在外面，等内存的新流就排不了队、只能被拒绝。
- * buffer_charge 非空时，落在外置内存里的那部分不从 available() 扣，外置内存不够同样拒绝。 */
+ * buffer_charge 非空时，落在外置内存里的那部分不从 available() 扣（cost == 0 时直接放行），
+ * 外置内存不够同样拒绝。 */
 static bool gw_mem_ok(void *user, size_t bytes)
 {
     oih_gateway_t *gw = (oih_gateway_t *)user;
@@ -926,13 +962,16 @@ static bool gw_mem_ok(void *user, size_t bytes)
         oih_mutex_unlock(gw->mem_mx);
         return false;
     }
+    if (cost == 0) {
+        return true;
+    }
     avail = g->available(g->user);
     oih_mutex_lock(gw->mem_mx);
     ok = avail >= gw->mem_pending && avail - gw->mem_pending >= g->reserve + cost;
     if (!ok) {
         gw->mem_stats.denied++;
         /* 无锁触发在途 mDNS 浏览中止（避免在 yamux 读线程持锁期间拿 gw->mx 或 s_br.mx）。 */
-        if (!oih_pal_queue_external()) {
+        if (!oih_gw_has_external_ram(gw)) {
             __atomic_add_fetch(&gw->mdns_preempt_gen, 1u, __ATOMIC_RELEASE);
         }
     }
@@ -1273,6 +1312,8 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
                 wait = gw->cfg.single_work_session ? 150 : -1;
             } else if (gw->cfg.single_work_session && kind == OIH_SESS_WORK) {
                 wait = 150;
+            } else if (oih_gw_has_external_ram(gw)) {
+                wait = 2000;
             } else {
                 wait = (oih_pal_socket_budget() > 0 || gw->cfg.mem.available) ? 500 : 5000;
             }
@@ -1292,11 +1333,12 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
                 if (depth > 0 && oih_yamux_num_streams(sess) == 0 &&
                     !(gw->cfg.single_work_session && is_direct_kind(kind))) {
                     uint64_t now = oih_pal_now_ms();
-                    bool mem_tight = gw->cfg.mem.available && !oih_pal_queue_external() && gw_mem_tight(gw);
+                    bool has_ext = oih_gw_has_external_ram(gw);
+                    bool mem_tight = gw->cfg.mem.available && !has_ext && gw_mem_tight(gw);
                     bool mem_waiting = false;
                     bool scarce;
                     uint64_t idle_limit;
-                    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+                    if (gw->cfg.mem.available && !has_ext) {
                         oih_mutex_lock(gw->mem_mx);
                         mem_waiting = gw->mem_stats.waiting > 0;
                         oih_mutex_unlock(gw->mem_mx);
@@ -1309,8 +1351,9 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
                         empty_since = now;
                     }
                     if (scarce || mem_waiting) {
-                        /* 套接字紧缺或片内内存紧张时主动探活：对端已静默断开的会话在 ~800ms 内回收。 */
-                        oih_yamux_probe(sess, MEM_PROBE_IDLE_MS, MEM_PROBE_TIMEOUT_MS);
+                        /* 套接字紧缺或片内内存紧张时主动探活：有 PSRAM 用保守时限，无 PSRAM 在 ~800ms 内回收死会话。 */
+                        oih_yamux_probe(sess, has_ext ? MEM_PROBE_PSRAM_IDLE_MS : MEM_PROBE_IDLE_MS,
+                                        has_ext ? MEM_PROBE_PSRAM_TIMEOUT_MS : MEM_PROBE_TIMEOUT_MS);
                     }
                     if (now - empty_since >= idle_limit) {
                         OIH_LOGI(TAG, "工作连接上没有流，关闭");
@@ -1326,11 +1369,11 @@ void oih_serve_session(oih_gateway_t *gw, oih_server_t *srv, oih_yamux_t *sess, 
             if (oih_pal_socket_budget() > 0 && oih_pal_socket_scarce()) {
                 bool preempt_mdns = false;
                 oih_mutex_lock(gw->mx);
-                if (!oih_pal_queue_external()) {
+                if (!oih_gw_has_external_ram(gw)) {
                     (void)reclaim_idle_sessions_locked(gw);
                     preempt_mdns = gw->mdns_active > 0;
                 } else {
-                    probe_idle_sessions_locked(gw);
+                    probe_empty_aux_sessions_locked(gw);
                 }
                 oih_mutex_unlock(gw->mx);
                 if (preempt_mdns) {

@@ -435,7 +435,7 @@ static SVC_NOINLINE void svc_scan_port(oih_gateway_t *gw, oih_stream_t *io, cons
     ctx.end = end;
     ctx.timeout_ms = gw->cfg.scan_timeout_ms > 0 ? gw->cfg.scan_timeout_ms : OIH_SCAN_TIMEOUT_MS;
     workers = gw->cfg.scan_workers > 0 ? gw->cfg.scan_workers : 1;
-    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+    if (gw->cfg.mem.available && !oih_gw_has_external_ram(gw)) {
         /* 无外置内存时在当前处理线程内顺序扫描，避免再起多个扫描线程叠加栈与并发 TCP 套接字。 */
         workers = 1;
     }
@@ -1243,7 +1243,7 @@ static SVC_NOINLINE void svc_get_ipv6_addr(oih_gateway_t *gw, oih_stream_t *io, 
     }
     /* 无外置内存时，IPv6 直连确认片内能放下新会话及余量；受限单 P2P 模式下建连后会立刻回收
      * 登录主连接与工作连接，只需保留会话本身 + 余量即可，不再多扣整条 stream_need。 */
-    if (gw->cfg.mem.available && !oih_pal_queue_external()) {
+    if (gw->cfg.mem.available && !oih_gw_has_external_ram(gw)) {
         size_t avail = gw->cfg.mem.available(gw->cfg.mem.user);
         size_t pending;
         size_t sess_need = 2u * ((gw->cfg.mux.thread_stack ? gw->cfg.mux.thread_stack : 4096u) + 512u) +
@@ -1338,10 +1338,10 @@ void oih_service_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, 
         oih_gateway_access_record(gw, OIH_ACCESS_SERVICE, type, false, OIH_ACCESS_ERR_DISABLED);
         oih_msg_write_json_response(io, 1, "Failed", "Unknown service type");
     } else if (strcmp(type, "mDNSFind") == 0) {
-        /* 处理线程栈已分配，mDNS 浏览结果表紧凑按需增长且共享单对 UDP 套接字；
-         * 从 mem_pending 降到 mem_held（4 KiB 留给查询结果与 JSON 缓冲），避免等待期间
-         * mem_pending 重复记账导致 gw_mem_ok 误拒同会话的新流。 */
-        oih_gw_mem_hold(gw, resv, 4096u);
+        /* 无 PSRAM 时从 mem_pending 降到 4 KiB mem_held（留给查询结果与 JSON 缓冲）；
+         * 有 PSRAM 时结果与缓冲均可落入外置内存，不再额外占用片内 mem_held，避免并发 mDNSFind
+         * 叠加虚假片内预留阻塞其他代理 API 请求。 */
+        oih_gw_mem_hold(gw, resv, oih_gw_has_external_ram(gw) ? 0u : 4096u);
         svc_mdns_find(gw, io, config, resv);
         free(config);
         return; /* io 与 resv 已在内部释放 */
@@ -1380,7 +1380,7 @@ void oih_service_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, 
             }
 #if !defined(OIH_DISABLE_MATTER)
         } else if (strcmp(type, "matter") == 0) {
-            oih_gw_mem_hold(gw, resv, 10240u);
+            oih_gw_mem_hold(gw, resv, oih_gw_has_external_ram(gw) ? 0u : 10240u);
             oih_matter_serve(gw, io, config);
 #endif
 #if defined(OIH_ENABLE_BLE) && OIH_ENABLE_BLE

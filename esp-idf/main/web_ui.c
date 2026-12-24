@@ -92,27 +92,46 @@ static bool authorized(httpd_req_t *req)
     return false;
 }
 
-/* 读取不超过 cap-1 字节的请求体并补 '\0'。返回长度，<0 失败（已发送应答）。 */
+/* 读取不超过 cap-1 字节的请求体并补 '\0'。
+ * 返回：>=0 成功长度；-1 为空请求体（已回 400 且流仍对齐，可保活）；
+ * -2 为过长/超时/断连（单线程 httpd 必须立即返回 ESP_FAIL 关掉连接，避免卡死或污染后续保活请求）。 */
 static int read_body(httpd_req_t *req, char *buf, size_t cap)
 {
     int got = 0;
+    int timeouts = 0;
 
-    if (req->content_len <= 0 || (size_t)req->content_len >= cap) {
+    if (req->content_len <= 0) {
         send_text(req, "400 Bad Request", "请求体为空或过长");
         return -1;
+    }
+    if ((size_t)req->content_len >= cap) {
+        oih_web_send_whole(req, "400 Bad Request", "text/plain; charset=utf-8", "Connection: close\r\n",
+                           "请求体为空或过长", strlen("请求体为空或过长"));
+        return -2;
     }
     while (got < (int)req->content_len) {
         int n = httpd_req_recv(req, buf + got, (size_t)((int)req->content_len - got));
         if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 3) {
+                oih_web_send_whole(req, "408 Request Timeout", "text/plain; charset=utf-8", "Connection: close\r\n",
+                                   "读取请求超时", strlen("读取请求超时"));
+                return -2;
+            }
             continue;
         }
         if (n <= 0) {
-            return -1;
+            return -2;
         }
+        timeouts = 0;
         got += n;
     }
     buf[got] = '\0';
     return got;
+}
+
+static esp_err_t body_err_rc(int n)
+{
+    return n == -1 ? ESP_OK : ESP_FAIL;
 }
 
 /* 去掉首尾空白，返回新的起点 */
@@ -418,9 +437,12 @@ static esp_err_t token_post(httpd_req_t *req)
     if (!body) {
         return httpd_resp_send_500(req);
     }
-    if (read_body(req, body, OIH_STORE_TOKEN_CAP + 16) < 0) {
-        free(body);
-        return ESP_OK;
+    {
+        int bn = read_body(req, body, OIH_STORE_TOKEN_CAP + 16);
+        if (bn < 0) {
+            free(body);
+            return body_err_rc(bn);
+        }
     }
     token = trim(body);
     if (strncmp(token, "token=", 6) == 0) {
@@ -435,12 +457,14 @@ static esp_err_t token_delete_post(httpd_req_t *req)
 {
     char body[96];
     char *run_id;
+    int bn;
 
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (read_body(req, body, sizeof(body)) < 0) {
-        return ESP_OK;
+    bn = read_body(req, body, sizeof(body));
+    if (bn < 0) {
+        return body_err_rc(bn);
     }
     run_id = trim(body);
     if (app_gateway_remove(run_id) != 0) {
@@ -613,19 +637,29 @@ static esp_err_t ota_post(httpd_req_t *req)
     ESP_LOGI(TAG, "开始升级：%d 字节 → 分区 %s", (int)req->content_len, upd->label);
     err = ota_call_begin(upd, &handle);
     remaining = (int)req->content_len;
-    while (err == ESP_OK && remaining > 0) {
-        int n = httpd_req_recv(req, buf, remaining < 2048 ? (size_t)remaining : 2048);
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
+    {
+        int timeouts = 0;
+        while (err == ESP_OK && remaining > 0) {
+            int n = httpd_req_recv(req, buf, remaining < 2048 ? (size_t)remaining : 2048);
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                if (++timeouts >= 6) {
+                    ESP_LOGW(TAG, "升级中断：上传长时间无数据");
+                    ota_call_abort(handle);
+                    free(buf);
+                    return ESP_FAIL;
+                }
+                continue;
+            }
+            if (n <= 0) {
+                ESP_LOGW(TAG, "升级中断：上传连接断开");
+                ota_call_abort(handle);
+                free(buf);
+                return ESP_FAIL;
+            }
+            timeouts = 0;
+            err = ota_call_write(handle, buf, (size_t)n); /* 开头的镜像头不属于本芯片时在这里报错 */
+            remaining -= n;
         }
-        if (n <= 0) {
-            ESP_LOGW(TAG, "升级中断：上传连接断开");
-            ota_call_abort(handle);
-            free(buf);
-            return ESP_FAIL;
-        }
-        err = ota_call_write(handle, buf, (size_t)n); /* 开头的镜像头不属于本芯片时在这里报错 */
-        remaining -= n;
     }
     free(buf);
     if (err != ESP_OK) {
@@ -682,8 +716,11 @@ static esp_err_t ota_fetch_post(httpd_req_t *req)
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
-        return ESP_OK;
+    if (req->content_len > 0) {
+        int bn = read_body(req, (char[32]){ 0 }, 32);
+        if (bn < 0) {
+            return body_err_rc(bn);
+        }
     }
     rc = fw_update_begin(msg, sizeof(msg));
     if (rc == ESP_ERR_INVALID_STATE) {
@@ -740,8 +777,11 @@ static esp_err_t reboot_post(httpd_req_t *req)
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
-        return ESP_OK;
+    if (req->content_len > 0) {
+        int bn = read_body(req, (char[32]){ 0 }, 32);
+        if (bn < 0) {
+            return body_err_rc(bn);
+        }
     }
     ESP_LOGI(TAG, "经网页重启");
     send_text(req, "200 OK", "设备正在重启…");
@@ -777,8 +817,11 @@ static esp_err_t wifi_post(httpd_req_t *req)
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (read_body(req, body, sizeof(body)) < 0) {
-        return ESP_OK;
+    {
+        int bn = read_body(req, body, sizeof(body));
+        if (bn < 0) {
+            return body_err_rc(bn);
+        }
     }
     o = cJSON_Parse(body);
     ssid = o ? cJSON_GetObjectItemCaseSensitive(o, "ssid") : NULL;
@@ -810,8 +853,11 @@ static esp_err_t reprovision_post(httpd_req_t *req)
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
-        return ESP_OK;
+    if (req->content_len > 0) {
+        int bn = read_body(req, (char[32]){ 0 }, 32);
+        if (bn < 0) {
+            return body_err_rc(bn);
+        }
     }
     prov_ap_name(ap, sizeof(ap));
     snprintf(msg, sizeof(msg), "正在进入配网，热点 %s。断电再开机会继续连接原来的 Wi-Fi。", ap);
@@ -830,12 +876,14 @@ static esp_err_t config_use_post(httpd_req_t *req)
     char body[96];
     char msg[160];
     char *run_id;
+    int bn;
 
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (read_body(req, body, sizeof(body)) < 0) {
-        return ESP_OK;
+    bn = read_body(req, body, sizeof(body));
+    if (bn < 0) {
+        return body_err_rc(bn);
     }
     run_id = trim(body);
     if (app_gateway_use(run_id, msg, sizeof(msg)) != 0) {
@@ -879,8 +927,11 @@ static esp_err_t cloud_login_post(httpd_req_t *req)
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (req->content_len > 0 && read_body(req, (char[32]){ 0 }, 32) < 0) {
-        return ESP_OK;
+    if (req->content_len > 0) {
+        int bn = read_body(req, (char[32]){ 0 }, 32);
+        if (bn < 0) {
+            return body_err_rc(bn);
+        }
     }
 #if CONFIG_OIH_APP_CLOUD_LOGIN
     {
@@ -975,6 +1026,15 @@ static esp_err_t access_log_get(httpd_req_t *req)
             if (limit < 100000) {
                 limit = limit * 10 + (val[i] - '0');
             }
+        }
+    }
+    if (oih_pal_queue_external()) {
+        size_t jlen = 0;
+        char *json = oih_gateway_access_log_json(app_gateway(), limit, &jlen);
+        if (json) {
+            rc = send_json(req, NULL, json, jlen);
+            free(json);
+            return rc;
         }
     }
     cap = oih_gateway_access_log_capacity(app_gateway());
@@ -1087,13 +1147,45 @@ static void stream_one_service(oih_web_stream_t *st, cJSON *obj, bool *first)
     free(text);
 }
 
-/* 逐项生成并流式发送每个内置服务 JSON，每项写完立即释放 cJSON 与文本缓冲，降低瞬时堆峰值。 */
+/* 有外置 PSRAM 时直接构造完整 JSON 并带精确 Content-Length 一次合并写出（无 chunked 拆包）；
+ * 无 PSRAM 时逐项生成并流式发送每个内置服务 JSON，每项写完立即释放 cJSON 与文本缓冲，降低瞬时堆峰值。 */
 static esp_err_t services_get(httpd_req_t *req)
 {
     oih_web_stream_t st;
     bool first = true;
     bool first_type = true;
     esp_err_t rc;
+
+    if (oih_pal_queue_external()) {
+        cJSON *root = cJSON_CreateObject();
+        cJSON *arr;
+        cJSON *item;
+        if (root) {
+            add_supported_services_array(root, "supported_types");
+#if CONFIG_OIH_APP_OTA
+            cJSON_AddBoolToObject(root, "ota", 1);
+#else
+            cJSON_AddBoolToObject(root, "ota", 0);
+#endif
+            arr = cJSON_AddArrayToObject(root, "services");
+            if (arr) {
+                item = svc_espcam_status_cjson(true);
+                if (item) {
+                    cJSON_AddItemToArray(arr, item);
+                }
+                item = svc_nas_status_cjson(true);
+                if (item) {
+                    cJSON_AddItemToArray(arr, item);
+                }
+                item = svc_zbthread_status_cjson(true);
+                if (item) {
+                    cJSON_AddItemToArray(arr, item);
+                }
+                return send_cjson(req, "200 OK", root);
+            }
+            cJSON_Delete(root);
+        }
+    }
 
     rc = oih_web_stream_begin_chunked(&st, req, "200 OK", "application/json; charset=utf-8",
                                       "Cache-Control: no-store\r\n");
@@ -1134,12 +1226,14 @@ static esp_err_t service_espcam_post(httpd_req_t *req)
     char body[1024];
     char err[160];
     cJSON *resp;
+    int bn;
 
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (read_body(req, body, sizeof(body)) < 0) {
-        return ESP_OK;
+    bn = read_body(req, body, sizeof(body));
+    if (bn < 0) {
+        return body_err_rc(bn);
     }
     err[0] = '\0';
     if (svc_espcam_configure_json(body, err, sizeof(err)) != 0) {
@@ -1160,12 +1254,14 @@ static esp_err_t service_nas_post(httpd_req_t *req)
     char body[1024];
     char err[160];
     cJSON *resp;
+    int bn;
 
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (read_body(req, body, sizeof(body)) < 0) {
-        return ESP_OK;
+    bn = read_body(req, body, sizeof(body));
+    if (bn < 0) {
+        return body_err_rc(bn);
     }
     err[0] = '\0';
     if (svc_nas_configure_json(body, err, sizeof(err)) != 0) {
@@ -1186,12 +1282,14 @@ static esp_err_t service_zbthread_post(httpd_req_t *req)
     char body[1024];
     char err[160];
     cJSON *resp;
+    int bn;
 
     if (!authorized(req)) {
         return ESP_OK;
     }
-    if (read_body(req, body, sizeof(body)) < 0) {
-        return ESP_OK;
+    bn = read_body(req, body, sizeof(body));
+    if (bn < 0) {
+        return body_err_rc(bn);
     }
     err[0] = '\0';
     if (svc_zbthread_configure_json(body, err, sizeof(err)) != 0) {
@@ -1212,8 +1310,9 @@ static esp_err_t service_zbthread_reset_post(httpd_req_t *req)
         return ESP_OK;
     }
     if (req->content_len > 0) {
-        if (read_body(req, body, sizeof(body)) < 0) {
-            return ESP_OK;
+        int bn = read_body(req, body, sizeof(body));
+        if (bn < 0) {
+            return body_err_rc(bn);
         }
         cJSON *j = cJSON_Parse(body);
         if (cJSON_IsObject(j)) {
@@ -1300,10 +1399,10 @@ esp_err_t web_ui_start(int port)
     cfg.server_port = (uint16_t)port;
     cfg.ctrl_port = (uint16_t)(ESP_HTTPD_DEF_CTRL_PORT + 1); /* 与配网模式的 httpd 错开（两者不同时运行，仅为清晰） */
     cfg.lru_purge_enable = true;
-    /* 浏览器对同一个地址最多并发 6 条保活连接，经网关代理时每条都是网关拨向这里的一条连接。
-     * 名额比这少时，每来一条新连接 LRU 就踢掉一条正在保活的，浏览器发到那条上的请求得不到应答、
-     * 要重新建连接重发（经代理就是再走一遍开流、拨号）。 */
-    cfg.max_open_sockets = OIH_ESP_WEB_MAX_CONNS; /* 网关自己的套接字名额已经扣掉这些 */
+    /* 无 PSRAM 留 7 条连接；有 PSRAM 放宽到 10 条（对应 pal_esp.c 预留名额），
+     * 避免网页 + 小程序或多标签并发访问时被 LRU 频繁踢掉保活连接。 */
+    cfg.max_open_sockets = oih_pal_queue_external() ? OIH_ESP_WEB_MAX_CONNS_PSRAM : OIH_ESP_WEB_MAX_CONNS;
+    cfg.send_wait_timeout = 10;
     cfg.open_fn = web_sock_open;
     /* 栈在 PSRAM 时不占片内直接给 12 KiB；无 PSRAM 时常驻栈收紧到 7 KiB，
      * 耗栈的 /cloud_login（gRPC）改为按需起临时任务，省下 5 KiB 常驻片内堆。 */

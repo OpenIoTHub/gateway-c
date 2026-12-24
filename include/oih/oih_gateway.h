@@ -97,6 +97,10 @@ typedef struct {
     size_t reserve;     /* 始终要剩下的余量，留给协议栈、TLS 握手和系统其余部分 */
     int wait_ms;        /* 见 OIH_MEM_WAIT_MS */
     int stall_ms;       /* 见 OIH_MEM_STALL_MS */
+    /* 大块转发缓冲与协议栈缓冲落在外置内存（如 ESP32 运行期探测到 PSRAM）：
+     * 为 true（或平台 oih_pal_queue_external() 为 true）时，不按片内小内存策略限制并发、
+     * 不抢占 mDNS、不提前拆保活连接，仅防止外置与片内总内存超出系统容量。 */
+    bool external_ram;
 } oih_mem_gate_t;
 
 /* 内存闸门的计数（oih_gateway_mem_stats） */

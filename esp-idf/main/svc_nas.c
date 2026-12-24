@@ -611,16 +611,27 @@ static esp_err_t send_nas_err(httpd_req_t *req, const char *status, const char *
     return send_nas_json(req, status, o);
 }
 
+/* 返回 >=0 长度；-1 参数不合法（已无未读或仅空体）；-2 过长/超时/断连（调用方应返回 ESP_FAIL 关闭连接）。 */
 static int read_small_body(httpd_req_t *req, char *buf, size_t cap)
 {
     int got = 0;
-    if (req->content_len <= 0 || (size_t)req->content_len >= cap) {
+    int timeouts = 0;
+    if (req->content_len <= 0) {
         return -1;
+    }
+    if ((size_t)req->content_len >= cap) {
+        return -2;
     }
     while (got < (int)req->content_len) {
         int n = httpd_req_recv(req, buf + got, (size_t)((int)req->content_len - got));
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
-        if (n <= 0) return -1;
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 3) {
+                return -2;
+            }
+            continue;
+        }
+        if (n <= 0) return -2;
+        timeouts = 0;
         got += n;
     }
     buf[got] = '\0';
@@ -923,27 +934,38 @@ static esp_err_t nas_upload_post(httpd_req_t *req)
         return httpd_resp_send_500(req);
     }
     remaining = (int)req->content_len;
-    while (remaining > 0) {
-        int n = httpd_req_recv(req, buf, remaining < 4096 ? (size_t)remaining : 4096);
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
+    {
+        int timeouts = 0;
+        while (remaining > 0) {
+            int n = httpd_req_recv(req, buf, remaining < 4096 ? (size_t)remaining : 4096);
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                if (++timeouts >= 6) {
+                    free(buf);
+                    fclose(fp);
+                    unlink(full);
+                    oih_mutex_unlock(s_fs_mx);
+                    return ESP_FAIL;
+                }
+                continue;
+            }
+            if (n <= 0) {
+                free(buf);
+                fclose(fp);
+                unlink(full);
+                oih_mutex_unlock(s_fs_mx);
+                return ESP_FAIL;
+            }
+            timeouts = 0;
+            if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+                free(buf);
+                fclose(fp);
+                unlink(full);
+                oih_mutex_unlock(s_fs_mx);
+                return send_nas_err(req, "507 Insufficient Storage", "写入存储失败（空间可能已满）");
+            }
+            written += (uint64_t)n;
+            remaining -= n;
         }
-        if (n <= 0) {
-            free(buf);
-            fclose(fp);
-            unlink(full);
-            oih_mutex_unlock(s_fs_mx);
-            return ESP_FAIL;
-        }
-        if (fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
-            free(buf);
-            fclose(fp);
-            unlink(full);
-            oih_mutex_unlock(s_fs_mx);
-            return send_nas_err(req, "507 Insufficient Storage", "写入存储失败（空间可能已满）");
-        }
-        written += (uint64_t)n;
-        remaining -= n;
     }
     free(buf);
     fclose(fp);
@@ -968,8 +990,14 @@ static esp_err_t nas_mkdir_post(httpd_req_t *req)
     if (s_cfg.read_only) {
         return send_nas_err(req, "403 Forbidden", "当前为只读模式");
     }
-    if (read_small_body(req, body, sizeof(body)) < 0) {
-        return send_nas_err(req, "400 Bad Request", "无效请求体");
+    {
+        int bn = read_small_body(req, body, sizeof(body));
+        if (bn < 0) {
+            if (bn == -2) {
+                return ESP_FAIL;
+            }
+            return send_nas_err(req, "400 Bad Request", "无效请求体");
+        }
     }
     root = cJSON_Parse(body);
     p = root ? cJSON_GetObjectItemCaseSensitive(root, "path") : NULL;
@@ -1008,8 +1036,14 @@ static esp_err_t nas_rename_post(httpd_req_t *req)
     if (s_cfg.read_only) {
         return send_nas_err(req, "403 Forbidden", "当前为只读模式");
     }
-    if (read_small_body(req, body, sizeof(body)) < 0) {
-        return send_nas_err(req, "400 Bad Request", "无效请求体");
+    {
+        int bn = read_small_body(req, body, sizeof(body));
+        if (bn < 0) {
+            if (bn == -2) {
+                return ESP_FAIL;
+            }
+            return send_nas_err(req, "400 Bad Request", "无效请求体");
+        }
     }
     root = cJSON_Parse(body);
     f = root ? cJSON_GetObjectItemCaseSensitive(root, "from") : NULL;
@@ -1094,8 +1128,14 @@ static esp_err_t nas_delete_post(httpd_req_t *req)
     if (s_cfg.read_only) {
         return send_nas_err(req, "403 Forbidden", "当前为只读模式");
     }
-    if (read_small_body(req, body, sizeof(body)) < 0) {
-        return send_nas_err(req, "400 Bad Request", "无效请求体");
+    {
+        int bn = read_small_body(req, body, sizeof(body));
+        if (bn < 0) {
+            if (bn == -2) {
+                return ESP_FAIL;
+            }
+            return send_nas_err(req, "400 Bad Request", "无效请求体");
+        }
     }
     root = cJSON_Parse(body);
     p = root ? cJSON_GetObjectItemCaseSensitive(root, "path") : NULL;

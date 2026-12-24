@@ -385,13 +385,56 @@ static size_t tls_mem_reserve(void)
     return reserve;
 }
 
+/* 有 PSRAM 时每次 TLS 握手在 PSRAM 中预计占用的峰值及系统安全底线（48 KiB 握手 + 64 KiB 底线），
+ * 允许多个 TLS 握手完全并发，仅防止总 PSRAM 或片内安全底线超限。 */
+#define TLS_PSRAM_HANDSHAKE_NEED  (48u * 1024u)
+#define TLS_PSRAM_SAFETY_FLOOR    (64u * 1024u)
+#define TLS_PSRAM_INTERNAL_FLOOR  (8u * 1024u)
+
 static StaticSemaphore_t s_hs_lock_buf;
 static SemaphoreHandle_t s_hs_lock;
 
-/* 排到队并等到内存够用后返回 true（握手结束后调用 handshake_leave）；到 deadline 仍不行返回 false */
-static bool handshake_enter(uint64_t deadline, char *err, size_t errcap)
+/* 有外置 PSRAM 时：不串行化 TLS 握手，允许并发建连，仅确保总 PSRAM 与片内安全底线足够；
+ * 无外置 PSRAM 时：按 s_hs_lock 串行排队并等待片内空闲内存够一次握手加闸门余量。 */
+static bool handshake_enter(uint64_t deadline, bool *locked_out, char *err, size_t errcap)
 {
     uint64_t now;
+
+    if (locked_out) {
+        *locked_out = false;
+    }
+    if (oih_pal_queue_external()) {
+        size_t int_block = oih_pal_thread_stack_external() ? 512u : (size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK;
+        size_t int_need = oih_pal_thread_stack_external()
+                              ? (size_t)TLS_PSRAM_INTERNAL_FLOOR
+                              : ((size_t)CONFIG_OIH_TLS_HANDSHAKE_STACK + (size_t)TLS_PSRAM_INTERNAL_FLOOR);
+        size_t ext_need = (size_t)TLS_PSRAM_HANDSHAKE_NEED + (size_t)TLS_PSRAM_SAFETY_FLOOR;
+
+        for (;;) {
+            size_t ext_free = oih_pal_external_free();
+            size_t int_free = oih_esp_mem_free(int_block);
+
+            if (ext_free < ext_need) {
+                oih_pal_buffer_pool_flush();
+                ext_free = oih_pal_external_free();
+            }
+            if (int_free < int_need) {
+                (void)oih_esp_thread_pool_drain();
+                int_free = oih_esp_mem_free(int_block);
+            }
+            if (ext_free >= ext_need && int_free >= int_need) {
+                return true;
+            }
+            now = oih_pal_now_ms();
+            if (now >= deadline) {
+                if (err && errcap > 0) {
+                    snprintf(err, errcap, "tls: not enough memory for a handshake");
+                }
+                return false;
+            }
+            oih_pal_sleep_ms(deadline - now < 50u ? (uint32_t)(deadline - now) : 50u);
+        }
+    }
 
     if (!s_hs_lock) {
         portENTER_CRITICAL(&s_init_lock);
@@ -416,26 +459,35 @@ static bool handshake_enter(uint64_t deadline, char *err, size_t errcap)
         }
         return false;
     }
+    if (locked_out) {
+        *locked_out = true;
+    }
     return true;
 }
 
-static void handshake_leave(void)
+static void handshake_leave(bool locked)
 {
-    xSemaphoreGive(s_hs_lock);
+    if (locked && s_hs_lock) {
+        xSemaphoreGive(s_hs_lock);
+    }
 }
 
 #else /* 不设内存闸门：握手不排队 */
 
-static bool handshake_enter(uint64_t deadline, char *err, size_t errcap)
+static bool handshake_enter(uint64_t deadline, bool *locked_out, char *err, size_t errcap)
 {
     (void)deadline;
     (void)err;
     (void)errcap;
+    if (locked_out) {
+        *locked_out = false;
+    }
     return true;
 }
 
-static void handshake_leave(void)
+static void handshake_leave(bool locked)
 {
+    (void)locked;
 }
 
 #endif
@@ -446,9 +498,10 @@ static bool tls_setup_and_handshake(tls_stream_t *t, const mbedtls_ssl_config *c
 {
     handshake_arg_t hs;
     oih_thread_t *th;
+    bool hs_locked = false;
     int rc;
 
-    if (!handshake_enter(deadline, err, errcap)) {
+    if (!handshake_enter(deadline, &hs_locked, err, errcap)) {
         return false;
     }
     rc = t->mx ? mbedtls_ssl_setup(&t->ssl, conf) : MBEDTLS_ERR_SSL_ALLOC_FAILED; /* 分配收发缓冲 */
@@ -460,7 +513,7 @@ static bool tls_setup_and_handshake(tls_stream_t *t, const mbedtls_ssl_config *c
         if (err && errcap > 0) {
             snprintf(err, errcap, "tls: setup failed (-0x%04x)", (unsigned)-rc);
         }
-        handshake_leave();
+        handshake_leave(hs_locked);
         return false;
     }
     mbedtls_ssl_set_bio(&t->ssl, t, bio_send, bio_recv, NULL);
@@ -475,11 +528,11 @@ static bool tls_setup_and_handshake(tls_stream_t *t, const mbedtls_ssl_config *c
         if (err && errcap > 0) {
             snprintf(err, errcap, "tls: cannot start handshake thread (out of memory)");
         }
-        handshake_leave();
+        handshake_leave(hs_locked);
         return false;
     }
     oih_thread_join(th);
-    handshake_leave();
+    handshake_leave(hs_locked);
     return hs.ok;
 }
 

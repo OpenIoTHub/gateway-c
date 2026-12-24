@@ -15,9 +15,12 @@
 extern const char oih_page_ota_html_start[] asm("_binary_page_ota_html_start");
 extern const char oih_page_portal_html_start[] asm("_binary_page_portal_html_start");
 
-/* 流式发送单次写入上限（1×TCP MSS），直接从 Flash XIP 或小缓冲分片送入网络，避免瞬时堆与 pbuf 峰值。 */
-#define OIH_WEB_STREAM_CHUNK 1440u
-#define OIH_WEB_STREAM_BUF   1024u
+/* 流式发送单次写入上限（无 PSRAM 时为 1×TCP MSS，有 PSRAM 时放大至 8 KiB），
+ * 直接从 Flash XIP 或小缓冲分片送入网络，避免无 PSRAM 下的瞬时堆与 pbuf 峰值。 */
+#define OIH_WEB_STREAM_CHUNK    1440u
+#define OIH_WEB_STREAM_BUF      1024u
+#define OIH_WEB_STREAM_HEAD_PAD 16u
+#define OIH_WEB_STREAM_TAIL_PAD 2u
 
 typedef struct {
     httpd_req_t *req;
@@ -26,7 +29,9 @@ typedef struct {
     size_t total;
     size_t used;
     esp_err_t err;
-    char buf[OIH_WEB_STREAM_BUF];
+    /* 前留 16 字节、后留 2 字节：chunked 刷出时原地拼 "%x\r\n" + 正文 + "\r\n" 一次 send，
+     * 避免每块 3 次小 send 造成代理回环碎片化。 */
+    char buf[OIH_WEB_STREAM_HEAD_PAD + OIH_WEB_STREAM_BUF + OIH_WEB_STREAM_TAIL_PAD];
 } oih_web_stream_t;
 
 /* 仅统计字节数（不发送），供两遍式精确 Content-Length 流式输出使用。 */

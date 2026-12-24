@@ -474,7 +474,7 @@ static bool expect_msg(oih_stream_t *io, const char *type, int timeout_ms)
 
 static bool p2p_mem_admit_kcp(oih_gateway_t *gw, oih_mem_resv_t *resv)
 {
-    if (!gw->cfg.mem.available || oih_pal_queue_external()) {
+    if (!gw->cfg.mem.available || oih_gw_has_external_ram(gw)) {
         return true;
     }
     size_t fec_enc = (gw->cfg.kcp.data_shards > 0 && gw->cfg.kcp.parity_shards > 0)
@@ -1151,7 +1151,7 @@ static void serve_direct_stream(oih_gateway_t *gw, oih_server_t *srv, oih_stream
     }
     sess = oih_yamux_create(conn, &mux);
     if (is_kcp) {
-        oih_gw_mem_hold(gw, resv, oih_pal_queue_external() ? 0 : oih_kcp_tight_mem(&gw->cfg.kcp));
+        oih_gw_mem_hold(gw, resv, oih_gw_has_external_ram(gw) ? 0 : oih_kcp_tight_mem(&gw->cfg.kcp));
         oih_gw_non_mdns_end(gw, resv);
     } else {
         oih_gw_mem_settle(gw, resv);
@@ -1904,7 +1904,7 @@ void oih_p2p_handle(oih_gateway_t *gw, oih_server_t *srv, oih_stream_t *io, oih_
         mux.ping_timeout_ms = P2P_PING_TIMEOUT_MS;
     }
     sess = oih_yamux_create(kcp, &mux);
-    oih_gw_mem_hold(gw, resv, oih_pal_queue_external() ? 0 : oih_kcp_tight_mem(&gw->cfg.kcp));
+    oih_gw_mem_hold(gw, resv, oih_gw_has_external_ram(gw) ? 0 : oih_kcp_tight_mem(&gw->cfg.kcp));
     oih_gw_non_mdns_end(gw, resv);
     if (!sess) {
         goto fail;

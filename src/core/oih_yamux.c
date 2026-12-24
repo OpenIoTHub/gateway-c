@@ -1471,8 +1471,8 @@ oih_yamux_t *oih_yamux_create(oih_stream_t *conn, const oih_yamux_config_t *cfg)
     s->conn = conn;
     s->next_id = c.client ? 1u : 2u;
     s->sender_idle = true;
-    /* 高并发会话保留更多复用流对象，避免反复建删互斥量与条件变量；小内存会话只留少量 */
-    s->max_free_streams = c.max_streams >= 16 ? 8u : 2u;
+    /* 高并发会话保留更多复用流对象，避免突发网页并发请求反复建删互斥量与条件变量；小内存会话只留少量 */
+    s->max_free_streams = c.max_streams >= 32 ? 16u : (c.max_streams >= 16 ? 8u : 2u);
     s->acceptq = (oih_yamux_stream_t **)calloc(c.accept_backlog, sizeof(*s->acceptq));
     s->rxbuf = (uint8_t *)oih_pal_alloc_buffer(c.read_buf);
     if (!conn->write2) {

@@ -409,6 +409,10 @@ oih_mdns_t *oih_mdns_new(const char *service, const char *domain)
     snprintf(full, sizeof(full), "%s.%s", m->service, m->domain);
     m->enumerate = strcmp(m->service, "_services._dns-sd._udp") == 0;
     m->max = OIH_MDNS_MAX_RESULTS;
+    /* 有外置 PSRAM 时放宽单次发现上限（表按需 0→2→4… 增长，空查询零额外开销），避免大局域网截断。 */
+    if (oih_pal_queue_external() && m->max < 64) {
+        m->max = 64;
+    }
     /* 结果表按需增长（0→2→4→…→max），避免并发多条空 mDNSFind 预占大量堆内存。 */
     if (dname_from_text(full, &m->qname) != 0) {
         oih_mdns_free(m);
@@ -1479,6 +1483,7 @@ static struct {
     oih_sock_t *v4;
     oih_sock_t *v6;
     uint8_t *buf;
+    size_t buf_cap;
     oih_addr_t group;
     bool legacy;
     bool ready;
@@ -1611,6 +1616,7 @@ static void session_close(void)
     s_br.v4 = NULL;
     s_br.v6 = NULL;
     s_br.buf = NULL;
+    s_br.buf_cap = 0;
     s_br.ready = false;
     oih_mutex_unlock(s_br.mx);
 
@@ -1687,7 +1693,12 @@ static int session_open(void)
     if (!prepared) {
         return 0;
     }
-    buf = (uint8_t *)malloc(MDNS_MAX_PKT);
+    size_t buf_cap = MDNS_MAX_PKT;
+    /* 有外置 PSRAM 时用 4608 字节收包缓冲（大于 4 KiB 阈值，直接落入 PSRAM 不占片内），兼容大 TXT/SRV 应答。 */
+    if (oih_pal_queue_external() && buf_cap < 4608u) {
+        buf_cap = 4608u;
+    }
+    buf = (uint8_t *)malloc(buf_cap);
     if (!buf) {
         oih_pal_socket_cancel(want);
         return 0;
@@ -1739,6 +1750,7 @@ static int session_open(void)
     s_br.v4 = v4;
     s_br.v6 = v6;
     s_br.buf = buf;
+    s_br.buf_cap = buf_cap;
     s_br.group = group;
     s_br.legacy = legacy;
     s_br.ready = true;
@@ -1818,16 +1830,18 @@ static void recv_session(oih_sock_t **slot, int wait_ms)
 {
     oih_sock_t *sock;
     uint8_t *buf;
+    size_t buf_cap;
     int got;
 
     oih_mutex_lock(s_br.mx);
     sock = *slot;
     buf = s_br.buf;
+    buf_cap = s_br.buf_cap;
     oih_mutex_unlock(s_br.mx);
-    if (!sock || wait_ms <= 0 || !buf) {
+    if (!sock || wait_ms <= 0 || !buf || buf_cap == 0) {
         return;
     }
-    got = oih_sock_recvfrom(sock, buf, MDNS_MAX_PKT, NULL, wait_ms);
+    got = oih_sock_recvfrom(sock, buf, buf_cap, NULL, wait_ms);
     if (got == OIH_ERR) {
         oih_sock_t *dead = NULL;
         oih_mutex_lock(s_br.mx);

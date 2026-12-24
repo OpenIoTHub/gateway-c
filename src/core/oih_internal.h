@@ -161,10 +161,16 @@ typedef struct {
     bool non_mdns_busy; /* 已计入 gw->non_mdns_busy，进入稳态转发/会话或流结束时归还 */
 } oih_mem_resv_t;
 
+/* 运行期是否具备可用的外置大内存（如已初始化的 PSRAM）：平台与显式配置任一为真即视为有外置内存。 */
+static inline bool oih_gw_has_external_ram(const oih_gateway_t *gw)
+{
+    return oih_pal_queue_external() || (gw && gw->cfg.mem.external_ram);
+}
+
 /* 是否处于无外置 PSRAM 的片内受限模式（桌面与带 PSRAM 板子恒为 false）。 */
 static inline bool oih_gw_is_no_psram(const oih_gateway_t *gw)
 {
-    return gw && ((gw->cfg.mem.available && !oih_pal_queue_external()) || gw->cfg.single_work_session);
+    return gw && ((gw->cfg.mem.available && !oih_gw_has_external_ram(gw)) || gw->cfg.single_work_session);
 }
 
 /* 非 mDNS 请求到来时调用（仅无 PSRAM 生效）：记入 non_mdns_busy 并立刻中断所有在途 mDNSFind，
@@ -196,6 +202,8 @@ void oih_gw_mem_hold(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t keep);
 bool oih_gw_mem_upgrade(oih_gateway_t *gw, oih_mem_resv_t *resv, size_t need, size_t headroom);
 /* 归还全部预留并把 *resv 清零：这条流结束了。*resv 为 0 时什么也不做，所以可以在每条出口上都调用。 */
 void oih_gw_mem_settle(oih_gateway_t *gw, oih_mem_resv_t *resv);
+/* 当前内存闸门是否判定为紧张（无 PSRAM 看片内双流余量；有 PSRAM 仅在触及系统总内存上限时为 true）。 */
+bool oih_gw_mem_tight(oih_gateway_t *gw);
 /* 无外置内存且启用内存闸门时串行化 TLS 握手；有外置内存或未启用闸门时为空操作。 */
 void oih_gw_tls_dial_lock(oih_gateway_t *gw);
 void oih_gw_tls_dial_unlock(oih_gateway_t *gw);

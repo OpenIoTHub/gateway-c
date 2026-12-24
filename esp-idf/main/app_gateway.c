@@ -347,10 +347,11 @@ static size_t effective_mem_reserve(bool psram, size_t free_internal)
 #ifdef CONFIG_OIH_MEM_RESERVE
     reserve = (size_t)CONFIG_OIH_MEM_RESERVE;
 #endif
-    /* 24576 是按 lwIP 收发缓冲还在片内留的。有 PSRAM 时它们在片外，片内只留 12 KiB 给 Wi-Fi 临时分配；
+    /* 24576 是按 lwIP 收发缓冲还在片内留的。有 PSRAM 时大块分配和 lwIP 缓冲均在片外，
+     * 片内仅留 8 KiB 安全底线给 Wi-Fi DMA 与中断（SPIRAM_MALLOC_RESERVE_INTERNAL=32 KiB 会先于此将普通 malloc 导向 PSRAM）；
      * 无 PSRAM 且片内偏紧时收紧到 16 KiB（每条连接的在途 TCP 窗口已单独记在 mem_held），避免误卡新流。 */
-    if (psram && reserve > 12288u) {
-        reserve = 12288u;
+    if (psram && reserve > 8192u) {
+        reserve = 8192u;
     } else if (!psram && free_internal < INTERNAL_TIGHT_THRESHOLD && reserve > INTERNAL_TIGHT_MEM_RESERVE) {
         reserve = INTERNAL_TIGHT_MEM_RESERVE;
     }
@@ -453,8 +454,7 @@ static size_t conn_flow_need(bool psram)
 }
 
 /* 一条转发流占的片内内存：闸门按这个数给新流留位置。
- * 芯片允许时线程栈在 PSRAM，这里不计。放大了的泵缓冲与接收缓冲在外置内存里，
- * lwIP 的收发数据也优先放那边。 */
+ * 芯片允许时线程栈在 PSRAM，这里不计；放大了的泵缓冲、接收缓冲与 lwIP PCB/收发数据均在 PSRAM。 */
 static size_t stream_internal_need(const oih_gateway_config_t *cfg, bool psram)
 {
     /* 处理线程（handler_stack）+ 反方向的泵线程（默认栈）。栈在片外时片内只剩控制块。 */
@@ -463,20 +463,28 @@ static size_t stream_internal_need(const oih_gateway_config_t *cfg, bool psram)
     size_t need = (handler_stack + MEM_PER_THREAD) + (pump_stack + MEM_PER_THREAD);
 
     need += 2u * internal_part(cfg->pump_buf, psram) + internal_part(cfg->mux.stream_buf_max, psram);
-    need += MEM_PER_SOCKET;
+    if (!psram) {
+        need += MEM_PER_SOCKET;
+    }
     need += conn_flow_need(psram);
     return need;
 }
 
 /* 闸门的回调：片内空闲内存。栈在片内时，连一个线程栈都放不下的碎片状态算作没有；
- * 栈在片外时，只要求放得下一个任务控制块。 */
+ * 栈在片外时，只要求放得下一个任务控制块；若跌破 16 KiB 先退掉线程池里的空闲任务再读数。 */
 static size_t mem_available(void *user)
 {
-    return oih_esp_mem_free((size_t)(uintptr_t)user);
+    size_t min_block = (size_t)(uintptr_t)user;
+    size_t avail = oih_esp_mem_free(min_block);
+
+    if (s_ext_pool && avail < 16384u && oih_esp_thread_pool_drain() > 0) {
+        avail = oih_esp_mem_free(min_block);
+    }
+    return avail;
 }
 
 /* 大于片内阈值的接收缓冲在外置 PSRAM（oih_pal_alloc_buffer 不会退回片内）。
- * 片内只扣流对象那一点；PSRAM 空闲盖不住这次分配再加余量时，不扩、新流也不进队。 */
+ * 这类分配不消耗片内内存（返回 0），只校验 PSRAM 空闲能否盖住本次分配再加系统安全余量。 */
 static size_t mem_buffer_charge(void *user, size_t bytes, bool *external_ok)
 {
     size_t free_ext;
@@ -503,7 +511,7 @@ static size_t mem_buffer_charge(void *user, size_t bytes, bool *external_ok)
     if (free_ext < bytes + s_ext_reserve) {
         *external_ok = false;
     }
-    return 1024u;
+    return 0u;
 }
 
 static void apply_mem_gate(oih_gateway_config_t *cfg)
@@ -513,6 +521,7 @@ static void apply_mem_gate(oih_gateway_config_t *cfg)
 
     cfg->mem.available = mem_available;
     cfg->mem.buffer_charge = psram ? mem_buffer_charge : NULL;
+    cfg->mem.external_ram = psram;
     cfg->mem.user = (void *)(uintptr_t)(oih_pal_thread_stack_external() ? MEM_PER_THREAD
                                                                         : cfg->handler_stack + MEM_PER_THREAD);
     cfg->mem.stream_need = stream_internal_need(cfg, psram);
@@ -520,9 +529,10 @@ static void apply_mem_gate(oih_gateway_config_t *cfg)
     free_now = oih_esp_mem_free(0);
     cfg->mem.reserve = effective_mem_reserve(psram, free_now);
     cfg->mem.wait_ms = CONFIG_OIH_MEM_WAIT_MS;
-    ESP_LOGI(TAG, "内存闸门：一条流按 %u 字节算（其中在途数据 %u），余量 %u 字节，新流最多等 %d ms；现在片内空闲 %u 字节（%s）",
-             (unsigned)cfg->mem.stream_need, (unsigned)cfg->mem.flow_need, (unsigned)cfg->mem.reserve,
-             cfg->mem.wait_ms, (unsigned)free_now, oih_pal_thread_stack_external() ? "线程栈在 PSRAM" : "线程栈在片内");
+    ESP_LOGI(TAG, "内存闸门（%s）：一条流按片内 %u 字节算（在途 %u），片内余量 %u 字节，新流最多等 %d ms；现在片内空闲 %u 字节（%s）",
+             psram ? "PSRAM总容量保护" : "无PSRAM片内节流", (unsigned)cfg->mem.stream_need,
+             (unsigned)cfg->mem.flow_need, (unsigned)cfg->mem.reserve, cfg->mem.wait_ms, (unsigned)free_now,
+             oih_pal_thread_stack_external() ? "线程栈在 PSRAM" : "线程栈在片内");
     if (free_now < cfg->mem.stream_need + cfg->mem.reserve) {
         ESP_LOGW(TAG, "片内空闲内存连一条流加余量都不够：转发会一直等不到内存，请调小 OIH_MEM_RESERVE 或线程栈");
     }
@@ -563,17 +573,34 @@ int app_gateway_start(void)
         cfg.handler_stack = INTERNAL_TIGHT_HANDLER_STACK;
     }
     apply_ram_buffers(&cfg);
-    /* Kconfig 的 8 条是按片内内存定的。有外置 PSRAM 时线程栈和转发缓冲都不在片内，
-     * 8 条不够一次网页打开的并行连接，多出来的会被回 RST。套接字名额大约 44，这里留一点给会话本身。 */
+    /* Kconfig 的 8 条是按无 PSRAM 片内内存定的。运行期有外置 PSRAM 时放开并发上限，
+     * 充分利用 PSRAM 与多连接带宽（线程栈可放片外时支持 48 流 / 32 排队，片内栈芯片 24 流 / 16 排队），
+     * 同时把端口扫描并发和 KCP 收发窗口放大到完整性能档位。 */
     if (ext_ram() > 0) {
-        if (cfg.mux.max_streams < 24) {
-            cfg.mux.max_streams = 24;
+        uint32_t want_streams = oih_pal_thread_stack_external() ? 48u : 24u;
+        uint32_t want_backlog = oih_pal_thread_stack_external() ? 32u : 16u;
+        int want_scan = oih_pal_thread_stack_external() ? 8 : 6;
+
+        if (cfg.mux.max_streams < want_streams) {
+            cfg.mux.max_streams = want_streams;
         }
-        if (cfg.mux.accept_backlog < 16) {
-            cfg.mux.accept_backlog = 16;
+        if (cfg.mux.accept_backlog < want_backlog) {
+            cfg.mux.accept_backlog = want_backlog;
         }
-        ESP_LOGI(TAG, "外置内存上每个 yamux 会话最多 %u 条流，未接手的新流可排 %u 条", (unsigned)cfg.mux.max_streams,
-                 (unsigned)cfg.mux.accept_backlog);
+        if (cfg.scan_workers < want_scan) {
+            cfg.scan_workers = want_scan;
+        }
+#if CONFIG_OIH_P2P
+        if (cfg.kcp.snd_wnd < 128u) {
+            cfg.kcp.snd_wnd = 128u;
+        }
+        if (cfg.kcp.rcv_wnd < 256u) {
+            cfg.kcp.rcv_wnd = 256u;
+        }
+#endif
+        ESP_LOGI(TAG, "外置内存并发配置：yamux 最多 %u 流（排队 %u），端口扫描 %d 并发，KCP 窗口 %u/%u",
+                 (unsigned)cfg.mux.max_streams, (unsigned)cfg.mux.accept_backlog, cfg.scan_workers,
+                 (unsigned)cfg.kcp.snd_wnd, (unsigned)cfg.kcp.rcv_wnd);
     }
     cfg.mux.thread_stack = CONFIG_OIH_YAMUX_STACK;
     /* 实测大流量时 yamux 读线程的栈只剩四百多字节（缺省 3584：日志的格式化输出在帧处理里）。
@@ -583,6 +610,9 @@ int app_gateway_start(void)
     }
 #if CONFIG_OIH_P2P
     cfg.kcp.thread_stack = CONFIG_OIH_KCP_STACK;
+    if (oih_pal_thread_stack_external() && cfg.kcp.thread_stack < 6144) {
+        cfg.kcp.thread_stack = 6144;
+    }
     cfg.enable_p2p = true;
 #else
     cfg.enable_p2p = false;

@@ -474,15 +474,22 @@ static esp_err_t cam_control_post(httpd_req_t *req)
         httpd_resp_set_status(req, "400 Bad Request");
         return httpd_resp_send(req, "invalid body", HTTPD_RESP_USE_STRLEN);
     }
-    while (got < (int)req->content_len) {
-        int n = httpd_req_recv(req, body + got, (size_t)((int)req->content_len - got));
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
+    {
+        int timeouts = 0;
+        while (got < (int)req->content_len) {
+            int n = httpd_req_recv(req, body + got, (size_t)((int)req->content_len - got));
+            if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+                if (++timeouts >= 3) {
+                    return ESP_FAIL;
+                }
+                continue;
+            }
+            if (n <= 0) {
+                return ESP_FAIL;
+            }
+            timeouts = 0;
+            got += n;
         }
-        if (n <= 0) {
-            return ESP_FAIL;
-        }
-        got += n;
     }
     body[got] = '\0';
     root = cJSON_Parse(body);

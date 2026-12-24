@@ -6,43 +6,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
+#include "oih/oih_pal.h"
+
 extern const uint8_t oih_web_i18n_js_gz_start[] asm("_binary_web_i18n_js_gz_start");
 extern const uint8_t oih_web_i18n_js_gz_end[] asm("_binary_web_i18n_js_gz_end");
 extern const uint8_t oih_page_index_html_gz_start[] asm("_binary_page_index_html_gz_start");
 extern const uint8_t oih_page_index_html_gz_end[] asm("_binary_page_index_html_gz_end");
 
-/* 正文不超过这么多时和头部拼进同一块栈缓冲一次 send；更大的正文按 OIH_WEB_STREAM_CHUNK 流式送出。 */
-#define WHOLE_INLINE_MAX 512
+/* 无 PSRAM 时正文不超过 512 B 才与头部拼在栈上一次 send；
+ * 有 PSRAM 时正文在 20 KiB 以内走 PSRAM 临时缓冲与头合并一次 send（0 片内堆开销），消除头/体拆包。 */
+#define WHOLE_INLINE_MAX      512u
+#define WHOLE_PSRAM_COALESCE  20480u
+#define WEB_PSRAM_SEND_CHUNK  8192u
 
 static esp_err_t raw_send_all(httpd_req_t *req, const char *p, size_t n)
 {
+    size_t max_step = oih_pal_queue_external() ? WEB_PSRAM_SEND_CHUNK : OIH_WEB_STREAM_CHUNK;
+
     while (n > 0) {
-        size_t step = n > OIH_WEB_STREAM_CHUNK ? OIH_WEB_STREAM_CHUNK : n;
+        size_t step = n > max_step ? max_step : n;
         int w = httpd_send(req, p, step);
         if (w <= 0) {
             return ESP_FAIL; /* 与 httpd_resp_send 相同：发送超时或出错都算失败，httpd 随后关掉这个会话 */
         }
         p += w;
         n -= (size_t)w;
-    }
-    return ESP_OK;
-}
-
-static esp_err_t chunked_send_piece(httpd_req_t *req, const char *p, size_t n)
-{
-    char hdr[16];
-    int hlen;
-
-    if (n == 0) {
-        return ESP_OK;
-    }
-    hlen = snprintf(hdr, sizeof(hdr), "%x\r\n", (unsigned)n);
-    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) {
-        return ESP_FAIL;
-    }
-    if (raw_send_all(req, hdr, (size_t)hlen) != ESP_OK || raw_send_all(req, p, n) != ESP_OK ||
-        raw_send_all(req, "\r\n", 2) != ESP_OK) {
-        return ESP_FAIL;
     }
     return ESP_OK;
 }
@@ -116,12 +105,28 @@ esp_err_t oih_web_stream_begin_chunked(oih_web_stream_t *st, httpd_req_t *req, c
 static void stream_flush(oih_web_stream_t *st)
 {
     esp_err_t rc;
+    char *body = st->buf + OIH_WEB_STREAM_HEAD_PAD;
 
     if (st->count_only || st->err != ESP_OK || st->used == 0) {
         st->used = 0;
         return;
     }
-    rc = st->chunked ? chunked_send_piece(st->req, st->buf, st->used) : raw_send_all(st->req, st->buf, st->used);
+    if (st->chunked) {
+        char hdr[16];
+        int hlen = snprintf(hdr, sizeof(hdr), "%x\r\n", (unsigned)st->used);
+        if (hlen <= 0 || (size_t)hlen > OIH_WEB_STREAM_HEAD_PAD) {
+            st->used = 0;
+            st->err = ESP_ERR_HTTPD_RESP_SEND;
+            return;
+        }
+        char *start = body - (size_t)hlen;
+        memcpy(start, hdr, (size_t)hlen);
+        body[st->used] = '\r';
+        body[st->used + 1] = '\n';
+        rc = raw_send_all(st->req, start, (size_t)hlen + st->used + 2u);
+    } else {
+        rc = raw_send_all(st->req, body, st->used);
+    }
     st->used = 0;
     if (rc != ESP_OK) {
         st->err = ESP_ERR_HTTPD_RESP_SEND;
@@ -131,6 +136,7 @@ static void stream_flush(oih_web_stream_t *st)
 void oih_web_stream_write(oih_web_stream_t *st, const void *data, size_t len)
 {
     const char *p = (const char *)data;
+    char *body = st ? st->buf + OIH_WEB_STREAM_HEAD_PAD : NULL;
 
     if (!st || !p || len == 0 || st->err != ESP_OK) {
         return;
@@ -140,10 +146,10 @@ void oih_web_stream_write(oih_web_stream_t *st, const void *data, size_t len)
         return;
     }
     while (len > 0 && st->err == ESP_OK) {
-        if (st->used == 0 && len >= sizeof(st->buf)) {
-            size_t step = len > OIH_WEB_STREAM_CHUNK ? OIH_WEB_STREAM_CHUNK : len;
-            esp_err_t rc = st->chunked ? chunked_send_piece(st->req, p, step) : raw_send_all(st->req, p, step);
-            if (rc != ESP_OK) {
+        if (!st->chunked && st->used == 0 && len >= OIH_WEB_STREAM_BUF) {
+            size_t max_step = oih_pal_queue_external() ? WEB_PSRAM_SEND_CHUNK : OIH_WEB_STREAM_CHUNK;
+            size_t step = len > max_step ? max_step : len;
+            if (raw_send_all(st->req, p, step) != ESP_OK) {
                 st->err = ESP_ERR_HTTPD_RESP_SEND;
                 return;
             }
@@ -152,13 +158,13 @@ void oih_web_stream_write(oih_web_stream_t *st, const void *data, size_t len)
             continue;
         }
         {
-            size_t room = sizeof(st->buf) - st->used;
+            size_t room = OIH_WEB_STREAM_BUF - st->used;
             size_t take = len < room ? len : room;
-            memcpy(st->buf + st->used, p, take);
+            memcpy(body + st->used, p, take);
             st->used += take;
             p += take;
             len -= take;
-            if (st->used == sizeof(st->buf)) {
+            if (st->used == OIH_WEB_STREAM_BUF) {
                 stream_flush(st);
             }
         }
@@ -271,6 +277,18 @@ esp_err_t oih_web_send_whole(httpd_req_t *req, const char *status, const char *t
             memcpy(buf + n, body, len);
         }
         return raw_send_all(req, buf, (size_t)n + len) == ESP_OK ? ESP_OK : ESP_ERR_HTTPD_RESP_SEND;
+    }
+    if (oih_pal_queue_external() && len <= WHOLE_PSRAM_COALESCE) {
+        /* 有 PSRAM 时把响应头与正文拼进一块片外缓冲一次写出（0 片内内存消耗），避免回环头/体拆包。 */
+        char *joined = (char *)heap_caps_malloc((size_t)n + len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (joined) {
+            esp_err_t rc;
+            memcpy(joined, buf, (size_t)n);
+            memcpy(joined + n, body, len);
+            rc = raw_send_all(req, joined, (size_t)n + len);
+            free(joined);
+            return rc == ESP_OK ? ESP_OK : ESP_ERR_HTTPD_RESP_SEND;
+        }
     }
     if (raw_send_all(req, buf, (size_t)n) != ESP_OK || raw_send_all(req, (const char *)body, len) != ESP_OK) {
         return ESP_ERR_HTTPD_RESP_SEND;

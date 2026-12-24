@@ -3173,6 +3173,200 @@ static void test_mdns_preempt_no_psram(void)
     oih_gateway_free(gw);
 }
 
+/* 有外置 PSRAM 模式下的并发与总内存保护验证：
+ *   1. 多条 mDNSFind 可完全并行，不互相拒收、不占用片内 mem_held、也不会被后到的其他请求抢占；
+ *   2. 即使片内空闲接近片内安全底线（如 ESP-IDF SPIRAM_MALLOC_RESERVE_INTERNAL 稳态），
+ *      并发 ConnectTCP 与 GetGatewayInfo 依然 0 延迟放行且不触发 gw_mem_tight 提前拆保活连接；
+ *   3. 当外置 PSRAM 总容量不足（*external_ok == false）时，内存闸门才介入限流/等待，
+ *      防止总内存超出系统总量，外置内存恢复后立刻恢复正常。 */
+typedef struct {
+    size_t int_avail;
+    size_t ext_avail;
+    size_t ext_reserve;
+    size_t ext_limit;
+} psram_sim_t;
+
+static size_t psram_sim_int_avail(void *user)
+{
+    psram_sim_t *s = (psram_sim_t *)user;
+    return __atomic_load_n(&s->int_avail, __ATOMIC_ACQUIRE);
+}
+
+static size_t psram_sim_buf_charge(void *user, size_t bytes, bool *external_ok)
+{
+    psram_sim_t *s = (psram_sim_t *)user;
+    size_t ext = __atomic_load_n(&s->ext_avail, __ATOMIC_ACQUIRE);
+
+    *external_ok = true;
+    if (bytes <= s->ext_limit) {
+        return bytes;
+    }
+    if (ext < bytes + s->ext_reserve) {
+        *external_ok = false;
+    }
+    return 0u; /* 大块缓冲完全落在 PSRAM，不扣片内内存 */
+}
+
+typedef struct {
+    oih_yamux_t *mux;
+    size_t len;
+    uint8_t seed;
+    bool ok;
+} echo_worker_arg_t;
+
+static void echo_worker_thread(void *p)
+{
+    echo_worker_arg_t *a = (echo_worker_arg_t *)p;
+    a->ok = tcp_echo_via(a->mux, a->len, a->seed);
+}
+
+static void test_psram_full_concurrency(void)
+{
+    oih_gateway_config_t cfg;
+    oih_gateway_t *gw;
+    oih_yamux_t *mux;
+    oih_service_entry_t svc;
+    static const char *const ipv4[] = { "127.0.0.1" };
+    static const char *const txt[] = { "name=esp32-psram" };
+    psram_sim_t sim;
+    mdns_req_arg_t mreqs[4];
+    oih_thread_t *mths[4];
+    echo_worker_arg_t ereqs[4];
+    oih_thread_t *eths[4];
+    oih_mem_stats_t stats;
+    oih_mem_resv_t r_block;
+    oih_msg_t resp;
+    int i, peak_mdns = 0;
+
+    memset(&sim, 0, sizeof(sim));
+    sim.int_avail = 9728u;           /* 略高于 stream_need(1K)+reserve(8K)=9K，低于无 PSRAM 用的 2*stream_need+reserve=10K */
+    sim.ext_avail = 2u * 1024u * 1024u;
+    sim.ext_reserve = 256u * 1024u;
+    sim.ext_limit = 512u;
+
+    oih_gateway_config_init(&cfg);
+    cfg.version = "9.9.9-test";
+    cfg.reconnect_min_ms = 100;
+    cfg.reconnect_max_ms = 400;
+    cfg.single_work_session = false;
+    cfg.mux.max_streams = 48;
+    cfg.mux.accept_backlog = 32;
+    cfg.mux.stream_buf_init = 2048;
+    cfg.mux.stream_buf_max = 32768;
+    cfg.pump_buf = 8192;
+    cfg.mem.available = psram_sim_int_avail;
+    cfg.mem.buffer_charge = psram_sim_buf_charge;
+    cfg.mem.user = &sim;
+    cfg.mem.external_ram = true;
+    cfg.mem.stream_need = 1024u;
+    cfg.mem.flow_need = 0u;
+    cfg.mem.reserve = 8192u;
+    cfg.mem.wait_ms = 2000;
+    cfg.mem.stall_ms = 300;
+    gw = oih_gateway_new(&cfg);
+    REQUIRE(gw != NULL);
+    /* 有 PSRAM 时不应强行启用短 unread_stall_timeout_ms */
+    CHECK(gw->cfg.mux.unread_stall_timeout_ms == 0);
+    /* 片内空闲 9.5 KiB >= 1K+8K 且 PSRAM 充裕：不应误报 oih_gw_mem_tight */
+    CHECK(!oih_gw_mem_tight(gw));
+    /* 提升到 20 KiB（仍低于旧实现 4×4K mDNS mem_held + 9K 的死锁线），覆盖 9 条瞬时并发建流 */
+    __atomic_store_n(&sim.int_avail, 20u * 1024u, __ATOMIC_RELEASE);
+
+    memset(&svc, 0, sizeof(svc));
+    svc.instance = "esp32-psram-web";
+    svc.service = "_oih-psram._tcp";
+    svc.domain = "local";
+    svc.hostname = "esp32s3.local.";
+    svc.port = 34323;
+    svc.text = txt;
+    svc.n_text = 1;
+    svc.ttl = 120;
+    svc.addr_ipv4 = ipv4;
+    svc.n_ipv4 = 1;
+    REQUIRE(oih_gateway_register_service(gw, &svc) == OIH_OK);
+
+    REQUIRE(oih_gateway_add_server(gw, g_token, NULL) == OIH_OK);
+    mux = accept_login(5000);
+    REQUIRE(mux != NULL);
+
+    /* 1. 并发 4 条 mDNSFind（每条 500 ms）同时进行：不互相拒收、不增加片内 mem_held */
+    for (i = 0; i < 4; i++) {
+        memset(&mreqs[i], 0, sizeof(mreqs[i]));
+        mreqs[i].mux = mux;
+        mreqs[i].seconds = 2; /* 500 ms */
+        mths[i] = oih_thread_create(mdns_req_thread, &mreqs[i], 0);
+        REQUIRE(mths[i] != NULL);
+    }
+    for (i = 0; i < 40; i++) {
+        int active;
+        size_t held;
+        oih_mutex_lock(gw->mx);
+        active = gw->mdns_active;
+        oih_mutex_unlock(gw->mx);
+        oih_mutex_lock(gw->mem_mx);
+        held = gw->mem_held;
+        oih_mutex_unlock(gw->mem_mx);
+        CHECK(held == 0);
+        if (active > peak_mdns) {
+            peak_mdns = active;
+        }
+        if (peak_mdns >= 2) {
+            break;
+        }
+        oih_pal_sleep_ms(10);
+    }
+    CHECK(peak_mdns >= 2);
+
+    /* 2. 在 4 条 mDNSFind 运行的同时，并发发起 4 条 ConnectTCP 转发 + GetGatewayInfo：
+     *    全部 0 延迟完成，且不中断在途 mDNSFind */
+    for (i = 0; i < 4; i++) {
+        ereqs[i].mux = mux;
+        ereqs[i].len = 8192;
+        ereqs[i].seed = (uint8_t)(90 + i);
+        ereqs[i].ok = false;
+        eths[i] = oih_thread_create(echo_worker_thread, &ereqs[i], 0);
+        REQUIRE(eths[i] != NULL);
+    }
+    REQUIRE(call(mux, OIH_MT_NEW_SERVICE, service_body("GetGatewayInfo", ""), OIH_MT_JSON_RESPONSE, &resp));
+    CHECK(oih_msg_int(&resp, "Code", -1) == 0);
+    oih_msg_free(&resp);
+
+    for (i = 0; i < 4; i++) {
+        oih_thread_join(eths[i]);
+        CHECK(ereqs[i].ok);
+    }
+    for (i = 0; i < 4; i++) {
+        oih_thread_join(mths[i]);
+        CHECK(mreqs[i].got_reply);
+        CHECK(mreqs[i].code == 0); /* 未被抢占中断 */
+    }
+    oih_gateway_mem_stats(gw, &stats);
+    CHECK(stats.delayed == 0);
+    CHECK(stats.refused == 0);
+    CHECK(stats.denied == 0);
+
+    /* 3. 大块缓冲完全在 PSRAM（cost == 0）时，即使片内读数偏低也能通过 mem_ok */
+    __atomic_store_n(&sim.int_avail, 4096u, __ATOMIC_RELEASE);
+    CHECK(gw->cfg.mux.mem_ok(gw->cfg.mux.mem_user, 16384u));
+    /* 4. 仅当外置 PSRAM 总量不足（触及安全底线）时，mem_ok / oih_gw_mem_tight / mem_admit 才介入防超限 */
+    __atomic_store_n(&sim.int_avail, 16u * 1024u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sim.ext_avail, 64u * 1024u, __ATOMIC_RELEASE); /* 小于 ext_reserve(256K) */
+    CHECK(!gw->cfg.mux.mem_ok(gw->cfg.mux.mem_user, 16384u));
+    CHECK(oih_gw_mem_tight(gw));
+    gw->cfg.mem.wait_ms = 0;
+    CHECK(!oih_gw_mem_admit(gw, NULL, &r_block));
+    /* PSRAM 恢复后立刻放行 */
+    __atomic_store_n(&sim.ext_avail, 2u * 1024u * 1024u, __ATOMIC_RELEASE);
+    CHECK(!oih_gw_mem_tight(gw));
+    CHECK(oih_gw_mem_admit(gw, NULL, &r_block));
+    oih_gw_mem_settle(gw, &r_block);
+    CHECK(tcp_echo_via(mux, 8192, 99));
+
+    oih_yamux_destroy(mux);
+    CHECK(oih_gateway_stop(gw, 10000) == 0);
+    oih_gateway_free(gw);
+}
+
 int main(void)
 {
     oih_gateway_config_t cfg;
@@ -3332,6 +3526,8 @@ int main(void)
     test_single_work_session();
     fprintf(stderr, "[ RUN ] mdns_preempt_no_psram\n");
     test_mdns_preempt_no_psram();
+    fprintf(stderr, "[ RUN ] psram_full_concurrency\n");
+    test_psram_full_concurrency();
 
     tcp_echo_stop(&echo);
     udp_srv_stop(&udp_echo);

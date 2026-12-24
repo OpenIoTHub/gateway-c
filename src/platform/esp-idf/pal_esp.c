@@ -52,18 +52,22 @@
 #define PAL_MIN_STACK 2048
 
 /* 等待分片。已连接的 TCP 套接字在 shutdown() 时 lwIP 会唤醒 select，分片只是兜底；
- * UDP 与监听套接字没有这个机制，只能靠轮询 closed 标志。50 ms 分片可在关闭连接/会话后更快释放任务栈与套接字。 */
-#define PAL_SLICE_MS     50
-/* 桥接结束只置关闭标志，不调用会阻塞的 shutdown。对端线程靠这个分片看见标志后退出，再真正 close。 */
-#define PAL_SLICE_TCP_MS 50
+ * UDP 与监听套接字没有这个机制，只能靠轮询 closed 标志。
+ * 无 PSRAM 用 50 ms 加快关闭后的栈与套接字回收；有 PSRAM 时已建立 TCP 用 200 ms，
+ * 把空闲保活连接的 lwip_select 唤醒与内核锁竞争降低 4 倍。 */
+#define PAL_SLICE_MS           50
+#define PAL_SLICE_TCP_MS       50
+#define PAL_SLICE_TCP_PSRAM_MS 200
 
 /* 2020-01-01 之前的墙上时间视为"尚未校时" */
 #define PAL_TIME_VALID_AFTER 1577836800
 
 /* 小块分配和 TCB 落在这类内存里。网关线程的栈在芯片允许时放在 PSRAM，不在这里。 */
 #define PAL_MEM_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
-/* 片内空闲低于此阈值时不往线程池留空闲任务，把控制块还给堆 */
-#define PAL_THREAD_POOL_MIN_INTERNAL 32768u
+/* 片内空闲低于此阈值时不往线程池留空闲任务，把控制块还给堆。
+ * CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL 为 32 KiB，日常稳态下片内空闲常落在 24–32 KiB；
+ * 阈值收至 12 KiB 避免无谓停用线程池而反复走 vTaskDeleteWithCaps 起清理任务。 */
+#define PAL_THREAD_POOL_MIN_INTERNAL 12288u
 
 #if defined(configTASK_NOTIFICATION_ARRAY_ENTRIES) && (configTASK_NOTIFICATION_ARRAY_ENTRIES >= 2)
 /* 索引 0 留给 ESP-IDF / FreeRTOS StreamBuffer / lwIP / pthread；索引 1 专供条件变量与线程池。
@@ -298,10 +302,18 @@ static int running_part_job(void *p)
     return 0;
 }
 
+/* 运行中的 app 分区开机后不会再变：首次经片内栈查出后缓存，避免 /status 每次轮询都争用 oih_iram。 */
 const esp_partition_t *oih_esp_running_partition(void)
 {
-    const esp_partition_t *part = NULL;
-    oih_esp_call_internal(running_part_job, &part);
+    static const esp_partition_t *s_cached;
+    const esp_partition_t *part = __atomic_load_n(&s_cached, __ATOMIC_ACQUIRE);
+
+    if (!part) {
+        oih_esp_call_internal(running_part_job, &part);
+        if (part) {
+            __atomic_store_n(&s_cached, part, __ATOMIC_RELEASE);
+        }
+    }
     return part;
 }
 
@@ -860,6 +872,11 @@ void oih_esp_thread_pool_stats(uint32_t *idle, uint32_t *reused, uint32_t *creat
         *created = s_pool_created;
     }
     reg_unlock();
+}
+
+int oih_esp_thread_pool_drain(void)
+{
+    return pool_drain_idle();
 }
 
 oih_thread_t *oih_thread_create(oih_thread_fn fn, void *arg, size_t stack_size)
@@ -1527,7 +1544,8 @@ static void slot_init(void)
 int oih_pal_socket_budget(void)
 {
     /* 留给内置网页（监听、控制口的收发、它的连接）和固件更新的 HTTPS 客户端 */
-    int budget = CONFIG_LWIP_MAX_SOCKETS - (OIH_ESP_WEB_FIXED_SOCKS + OIH_ESP_WEB_MAX_CONNS + OIH_ESP_FW_CLIENT_SOCKS);
+    int web_conns = oih_pal_queue_external() ? OIH_ESP_WEB_MAX_CONNS_PSRAM : OIH_ESP_WEB_MAX_CONNS;
+    int budget = CONFIG_LWIP_MAX_SOCKETS - (OIH_ESP_WEB_FIXED_SOCKS + web_conns + OIH_ESP_FW_CLIENT_SOCKS);
     if (budget < 2) {
         budget = 2;
     }
@@ -1599,7 +1617,14 @@ bool oih_pal_socket_scarce(void)
         return false;
     }
     oih_mutex_lock(s_slot_mx);
-    scarce = s_slot_waiting > 0 || (budget - s_slot_live) * 4 < budget;
+    if (oih_pal_queue_external()) {
+        /* 有 PSRAM 时只在有线程等名额或剩余名额极少（不足 1/8 且不足 6 个）时才判紧缺，
+         * 避免多连接并发访问网页 API 时过早拆掉空闲保活连接。 */
+        int left = budget - s_slot_live;
+        scarce = s_slot_waiting > 0 || (left * 8 < budget && left < 6);
+    } else {
+        scarce = s_slot_waiting > 0 || (budget - s_slot_live) * 4 < budget;
+    }
     oih_mutex_unlock(s_slot_mx);
     return scarce;
 }
@@ -2282,7 +2307,7 @@ oih_sock_t *oih_sock_tcp_connect_from(const oih_addr_t *bind_addr, const oih_add
         }
     }
     s->connected = 1;
-    s->slice_ms = PAL_SLICE_TCP_MS;
+    s->slice_ms = oih_pal_queue_external() ? PAL_SLICE_TCP_PSRAM_MS : PAL_SLICE_TCP_MS;
     return s;
 }
 
@@ -2410,7 +2435,8 @@ oih_sock_t *oih_sock_tcp_accept(oih_sock_t *l, int timeout_ms, oih_addr_t *peer)
             from_sockaddr((struct sockaddr *)&ss, peer);
         }
         {
-            oih_sock_t *cs = sock_wrap(fd, 0, 0, PAL_SLICE_TCP_MS);
+            oih_sock_t *cs =
+                sock_wrap(fd, 0, 0, oih_pal_queue_external() ? PAL_SLICE_TCP_PSRAM_MS : PAL_SLICE_TCP_MS);
             if (cs) {
                 cs->connected = 1;
             }
